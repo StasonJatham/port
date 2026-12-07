@@ -16,7 +16,7 @@ const QUIC_PROBE_VERSION: u32 = 0x1a2a3a4a;
 const QUIC_MAX_VERSIONS: usize = 16;
 
 pub(crate) fn supports_udp_probe(port: u16) -> bool {
-    matches!(port, 53 | 123 | 443 | 5060)
+    matches!(port, 53 | 123 | 443 | 5060 | 5683)
 }
 
 pub(crate) async fn probe_udp(socket: &UdpSocket, port: u16) -> io::Result<Service> {
@@ -42,11 +42,27 @@ pub(crate) async fn probe_udp(socket: &UdpSocket, port: u16) -> io::Result<Servi
         }
         443 => return quic_versions(socket).await,
         5060 => return sip_options(socket).await,
+        5683 => return coap_ping(socket).await,
         _ => return Err(io::Error::from(io::ErrorKind::InvalidInput)),
     };
     exchange(socket, &request[..size], |reply| match port {
         53 => dns_reply(&request, reply),
         _ => ntp_reply(&request, reply),
+    })
+    .await
+}
+
+async fn coap_ping(socket: &UdpSocket) -> io::Result<Service> {
+    let id = Uuid::new_v4();
+    let [first, second, ..] = *id.as_bytes();
+    let request = [0x40, 0, first, second];
+    let reset = [0x70, 0, first, second];
+    exchange(socket, &request, |reply| {
+        (reply == reset).then(|| {
+            let mut service = observed("coap", "CoAPv1 reset matched the empty ping".into());
+            service.version = Some("1".into());
+            service
+        })
     })
     .await
 }
@@ -244,6 +260,47 @@ mod tests {
     use super::*;
     use crate::report::Confidence;
     use std::time::Duration;
+
+    #[tokio::test]
+    async fn coap_ping_matches_only_the_empty_reset_for_its_message_id() {
+        let server = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        client.connect(server.local_addr().unwrap()).await.unwrap();
+        let respond = async {
+            let mut request = [0; 5];
+            let (size, peer) = server.recv_from(&mut request).await.unwrap();
+            assert_eq!(size, 4);
+            let [0x40, 0, first, second, _] = request else {
+                panic!("expected an empty CoAP confirmable message");
+            };
+            for invalid in [
+                [0x70, 0, first, second ^ 1],
+                [0x60, 0, first, second],
+                [0x70, 1, first, second],
+                [0xb0, 0, first, second],
+            ] {
+                server.send_to(&invalid, peer).await.unwrap();
+            }
+            server
+                .send_to(&[0x70, 0, first, second, 0], peer)
+                .await
+                .unwrap();
+            server
+                .send_to(&[0x70, 0, first, second], peer)
+                .await
+                .unwrap();
+        };
+        let (service, ()) = tokio::time::timeout(Duration::from_secs(1), async {
+            tokio::join!(probe_udp(&client, 5683), respond)
+        })
+        .await
+        .unwrap();
+        let service = service.unwrap();
+        assert_eq!(service.name, "coap");
+        assert_eq!(service.confidence, Confidence::Observed);
+        assert_eq!(service.version.as_deref(), Some("1"));
+        assert!(service.product.is_none());
+    }
 
     #[tokio::test]
     async fn udp_checks_ignore_unmatched_responses() {

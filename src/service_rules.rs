@@ -27,6 +27,7 @@ pub(crate) struct RuleSet {
     excluded_tcp: Vec<u16>,
     excluded_udp: Vec<u16>,
     passive_wait: Option<Duration>,
+    tcpwrapped_wait: Option<Duration>,
 }
 
 impl PartialEq for RuleSet {
@@ -118,6 +119,7 @@ impl RuleSet {
         let mut header_seen = false;
         let mut excluded = None;
         let mut passive_wait = None;
+        let mut tcpwrapped_wait = None;
         for (index, line) in source.lines().enumerate() {
             let line = line.trim();
             if line.is_empty() || line.starts_with('#') {
@@ -151,14 +153,19 @@ impl RuleSet {
                     }
                     header_seen = true;
                 }
-                "totalwaitms" => {
-                    let millis = value.trim().parse::<u32>().ok().filter(|&value| value != 0);
-                    if !header_seen || passive_wait.is_some() || millis.is_none() {
-                        return Err(line_error(invalid(
-                            "totalwaitms needs a positive duration and can appear once after the TCP NULL header",
-                        )));
+                "totalwaitms" | "tcpwrappedms" => {
+                    let wait = if directive == "totalwaitms" {
+                        &mut passive_wait
+                    } else {
+                        &mut tcpwrapped_wait
+                    };
+                    let millis = value.trim().parse::<u32>().ok().filter(|&value| value > 0);
+                    if !header_seen || wait.is_some() || millis.is_none() {
+                        return Err(line_error(invalid(format!(
+                            "{directive} needs a positive duration and can appear once after the TCP NULL header",
+                        ))));
                     }
-                    passive_wait = millis
+                    *wait = millis
                         .map(|value| Duration::from_millis(value.min(MAX_PASSIVE_WAIT_MS).into()));
                 }
                 _ => {
@@ -182,6 +189,7 @@ impl RuleSet {
             excluded_tcp,
             excluded_udp,
             passive_wait,
+            tcpwrapped_wait,
         })
     }
 
@@ -196,6 +204,10 @@ impl RuleSet {
 
     pub(crate) fn passive_wait(&self) -> Option<Duration> {
         self.passive_wait
+    }
+
+    pub(crate) fn tcpwrapped_wait(&self) -> Option<Duration> {
+        self.tcpwrapped_wait
     }
 
     pub(crate) fn identify_tcp(&self, greeting: &[u8]) -> Option<Service> {
@@ -487,11 +499,12 @@ mod tests {
 
     #[test]
     fn passive_directives_scope_port_exclusions_and_cap_wait() {
-        let source = "Exclude T:9100-9102,U:5060\nProbe TCP NULL q||\ntotalwaitms 5000\nmatch sample m|^Sample|\n";
+        let source = "Exclude T:9100-9102,U:5060\nProbe TCP NULL q||\ntotalwaitms 5000\ntcpwrappedms 2000\nmatch sample m|^Sample|\n";
         let rules = Arc::new(RuleSet::parse(source.into()).unwrap());
         let mut options = Options::parse(&["-sV".into(), "-p".into(), "9101".into()]).unwrap();
         options.service_rules = Some(Arc::clone(&rules));
         assert_eq!(rules.passive_wait(), Some(Duration::from_secs(1)));
+        assert_eq!(rules.tcpwrapped_wait(), Some(Duration::from_secs(1)));
         assert!(options.has_service_exclusions());
         assert!(!options.service_allowed(Protocol::Tcp, 9101));
         assert!(options.service_allowed(Protocol::Udp, 9101));
@@ -505,6 +518,9 @@ mod tests {
             "totalwaitms 200\nmatch sample m|^Sample|",
             "Probe TCP NULL q||\ntotalwaitms 0\nmatch sample m|^Sample|",
             "Probe TCP NULL q||\ntotalwaitms 200\ntotalwaitms 300\nmatch sample m|^Sample|",
+            "tcpwrappedms 200\nmatch sample m|^Sample|",
+            "Probe TCP NULL q||\ntcpwrappedms 0\nmatch sample m|^Sample|",
+            "Probe TCP NULL q||\ntcpwrappedms 200\ntcpwrappedms 300\nmatch sample m|^Sample|",
         ] {
             assert!(RuleSet::parse(invalid.into()).is_err(), "{invalid}");
         }

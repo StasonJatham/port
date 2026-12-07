@@ -30,7 +30,7 @@ port --details -p http,https -oJ inventory.json 127.0.0.1
 | --- | --- |
 | Select ports | `-p` accepts numbers, common service names, and ranges. A `T:` or `U:` selector applies to the following ports until a new selector. `-p-` checks 1–65,535 on the selected protocols. `--exclude-ports` omits a selection. The defaults are 34 TCP and 12 UDP ports. |
 | Select transport | `-sT` uses unprivileged TCP connect and is the default. `-sU` selects UDP. Pass both to scan both protocols. `-6` selects IPv6. `-n` and `-Pn` are accepted since reverse DNS and host discovery are already disabled. |
-| Identify services | `-sV` enables service identification and version evidence. Supported checks include SSH, POP3, and IMAP greetings, HTTP headers and TLS peer fingerprints on selected ports, MySQL, MariaDB, Redis, and Memcached. UDP supports DNS on 53, NTP on 123, QUIC version advertisements on 443, and read-only SIP OPTIONS on 5060. `--allports` overrides service exclusions in the loaded rule file. |
+| Identify services | `-sV` enables service identification and version evidence. TCP checks include SSH, POP3, IMAP, rsync, and VNC greetings, HTTP headers and TLS peer fingerprints on selected ports, MySQL, MariaDB, Redis, and Memcached. UDP checks cover DNS on 53, NTP on 123, QUIC on 443, SIP on 5060, and CoAP on 5683. `--allports` overrides service exclusions in the loaded rule file. |
 | Run inventory checks | Use `-sC` for the default read-only checks. `--script` accepts comma-separated `banner`, `http-title`, `http-server-header`, `ssl-cert`, `http-headers`, `ssh-greeting`, `default`, and `safe` selectors. `--details` combines service identification with the default checks. |
 | Add host context | `-O` reports a service-derived OS hint and, where available, a kernel TCP fingerprint from one established connection per address. The fingerprint includes the port, send MSS, timestamps, and negotiated SACK and window scale where available. `--traceroute` uses the operating system's route utility. `-A` combines service identification, default checks, OS diagnostics, and traceroute. |
 | Control scan timing | `--tcp-timeout` and `--udp-timeout` take a duration in `ms`, `s`, or `m`, with bare numbers in milliseconds. Defaults are 500 ms TCP and 300 ms UDP per attempt. `--max-retries` retries timed-out discovery probes. `--max-rate` caps discovery starts per second across both protocols. |
@@ -38,7 +38,7 @@ port --details -p http,https -oJ inventory.json 127.0.0.1
 
 For automation, check the exit code and `status` and compare `coverage.completed` with `coverage.total`. Preserve the address, protocol, and reason when reporting a finding. TCP timeouts are inconclusive. UDP silence can be `open|filtered`. Only a finding with `state: open` confirms an open port. A service with `confidence: hint` carries less evidence than `observed`.
 
-QUIC lists advertised versions in `service.evidence`. Implicit TLS POP3 and IMAP greetings are read after the native TLS handshake verifies the peer.
+Rsync, VNC, and CoAP report protocol versions. QUIC lists advertised versions in `service.evidence`. Implicit TLS POP3 and IMAP greetings are read after the native TLS handshake verifies the peer.
 
 ### Built-in inventory checks
 
@@ -56,11 +56,14 @@ The default set used by `-sC`, `--script default`, and `--script safe` includes 
 Exclude T:9100
 Probe TCP NULL q||
 totalwaitms 500
+tcpwrappedms 100
 match example m|^Example/([0-9_]+)| p/Example/ v/$SUBST(1,"_",".")/ i/passive greeting/ cpe:/a:example:example:$SUBST(1,"_",".")/
 softmatch example m|^Example|
 ```
 
 The optional `Probe TCP NULL q||` header declares a passive rule set. Rules use Rust byte regexes with optional `i` and `s` flags and accept Nmap-style `\0` byte escapes. Generic TCP captures stop at 512 bytes, EOF, or the passive wait deadline. That wait defaults to 150 ms. A `totalwaitms` directive in the TCP NULL section sets it up to a one-second limit. The matcher also sees the initial bounded MySQL packet on ports 3306 and 3307. A `match` supplies observed evidence. A `softmatch` supplies a hint when built-in identification has no result. A file can contain up to 64 rules in 32 KiB. [Nmap service probe format](https://nmap.org/book/vscan-fileformat.html)
+
+`tcpwrappedms` in the TCP NULL section adds a `tcpwrapped` hint when the peer closes promptly without sending greeting bytes. The close must fall within both the configured threshold and the passive capture window. The threshold is capped at one second. The port remains open in the report. [Nmap directive](https://nmap.org/book/vscan-fileformat.html#vscan-tcpwrappedms)
 
 An initial `Exclude` uses `-p` syntax with optional TCP and UDP qualifiers. The scanner still discovers those ports and skips their service probes and matches. Supply `--allports` with `-sV` to include them in service identification. [Nmap version detection options](https://nmap.org/book/man-version-detection.html)
 

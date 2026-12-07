@@ -10,7 +10,7 @@ use tokio::io::{
     AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader,
 };
 use tokio::net::TcpStream;
-use tokio::time::timeout;
+use tokio::time::{Instant, timeout};
 use tokio_native_tls::{TlsConnector, TlsStream, native_tls};
 
 mod certificate;
@@ -90,7 +90,20 @@ pub(crate) async fn identify(
                 let wait = rules
                     .and_then(RuleSet::passive_wait)
                     .unwrap_or(GREETING_WAIT);
-                let _ = timeout(wait, limited.read_to_end(&mut banner)).await;
+                let close_cutoff = rules
+                    .and_then(RuleSet::tcpwrapped_wait)
+                    .map(|duration| Instant::now() + duration.min(wait));
+                let read = timeout(wait, limited.read_to_end(&mut banner)).await;
+                if matches!(read, Ok(Ok(0)))
+                    && close_cutoff.is_some_and(|cutoff| Instant::now() < cutoff)
+                {
+                    let mut service = observed(
+                        "tcpwrapped",
+                        "Peer closed the TCP connection promptly without a greeting".into(),
+                    );
+                    service.confidence = Confidence::Hint;
+                    hint = Some(service);
+                }
                 if !banner.is_empty() {
                     hint = rules.and_then(|rules| rules.identify_tcp(&banner));
                     if grab_banner {
@@ -580,6 +593,66 @@ match example m|^\x00\xffhello\r\nVersion ([0-9.]+)$| v/$1/",
         assert_eq!(service.confidence, Confidence::Observed);
         assert_eq!(service.version.as_deref(), Some("1.23"));
         server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn tcpwrapped_hint_requires_prompt_peer_eof_without_bytes() {
+        use crate::options::Options;
+        use std::io::Write;
+
+        let mut rules = tempfile::NamedTempFile::new().unwrap();
+        rules
+            .write_all(
+                b"Probe TCP NULL q||\ntotalwaitms 250\ntcpwrappedms 50\nmatch fixture m|^Fixture|\n",
+            )
+            .unwrap();
+        let mut options = Options::parse(&[]).unwrap();
+        options.load_service_matches(rules.path()).unwrap();
+
+        for (banner, close_after, expected) in [
+            ("", Some(0), Some(("tcpwrapped", Confidence::Hint))),
+            ("", Some(100), None),
+            ("", None, None),
+            ("\0", Some(0), None),
+            (
+                "Fixture stream",
+                Some(0),
+                Some(("fixture", Confidence::Observed)),
+            ),
+            (
+                "SSH-2.0-OpenSSH_9.4\r\n",
+                Some(0),
+                Some(("ssh", Confidence::Observed)),
+            ),
+        ] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            let server = tokio::spawn(async move {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                stream.write_all(banner.as_bytes()).await.unwrap();
+                if let Some(delay) = close_after {
+                    tokio::time::sleep(Duration::from_millis(delay)).await;
+                    stream.shutdown().await.unwrap();
+                }
+                assert_eq!(stream.read(&mut [0]).await.unwrap(), 0);
+            });
+            let service = identify(
+                address,
+                "localhost",
+                true,
+                &[],
+                options.service_rules.as_deref(),
+            )
+            .await
+            .unwrap();
+            assert_eq!(
+                service
+                    .as_ref()
+                    .map(|service| (service.name.as_str(), service.confidence)),
+                expected
+            );
+            server.await.unwrap();
+        }
     }
 
     #[tokio::test]

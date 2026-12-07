@@ -304,6 +304,7 @@ fn named_port(name: &str) -> (Option<u16>, Option<u16>) {
         "submission" => tcp(587),
         "ldaps" => tcp(636),
         "ipp" => tcp(631),
+        "rsync" => tcp(873),
         "imaps" => tcp(993),
         "pop3s" => tcp(995),
         "ms-sql-s" | "mssql" => tcp(1433),
@@ -318,6 +319,7 @@ fn named_port(name: &str) -> (Option<u16>, Option<u16>) {
         "mdns" => udp(5353),
         "postgresql" => tcp(5432),
         "amqp" => tcp(5672),
+        "coap" => both(5683),
         "vnc" => tcp(5900),
         "redis" => tcp(6379),
         "http-alt" => tcp(8080),
@@ -374,14 +376,14 @@ mod tests {
         let flags = [
             "-sT",
             "-sU",
-            "-pHTTP,domain,http-alt,sip,U:ntp",
+            "-pHTTP,domain,http-alt,sip,rsync,U:ntp,coap",
             "--exclude-ports=T:domain",
             "-A",
             "--script=safe",
         ];
         let options = Options::parse(&flags.map(str::to_owned)).unwrap();
-        assert_eq!(options.tcp, [80, 5060, 8080]);
-        assert_eq!(options.udp, [53, 123, 5060]);
+        assert_eq!(options.tcp, [80, 873, 5060, 8080]);
+        assert_eq!(options.udp, [53, 123, 5060, 5683]);
         assert!(options.version && options.os && options.traceroute);
         assert_eq!(options.checks, DEFAULT_CHECKS);
     }

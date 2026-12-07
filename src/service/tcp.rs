@@ -28,18 +28,53 @@ pub(super) async fn identify(
 }
 
 pub(super) fn parse_banner(line: &[u8]) -> Option<Service> {
-    let version = line.strip_prefix(b"RFB ")?.strip_suffix(b"\n")?;
-    let [major @ .., b'.', a, b, c] = version else {
-        return None;
-    };
-    if major.len() != 3 || !major.iter().chain([a, b, c]).all(u8::is_ascii_digit) {
+    if let [b'R', b'F', b'B', b' ', a, b, c, b'.', d, e, f, b'\n'] = line {
+        let major = protocol_number(&[*a, *b, *c])?;
+        let minor = protocol_number(&[*d, *e, *f])?;
+        let version = format!("{major}.{minor}");
+        let mut service = observed("vnc", format!("RFB advertised protocol {version}"));
+        service.version = Some(version);
+        return Some(service);
+    }
+    rsync_greeting(line)
+}
+
+fn rsync_greeting(line: &[u8]) -> Option<Service> {
+    let body = line.strip_prefix(b"@RSYNCD: ")?.strip_suffix(b"\n")?;
+    let body = body.strip_suffix(b"\r").unwrap_or(body);
+    let mut fields = body
+        .split(|&byte| byte == b' ')
+        .filter(|field| !field.is_empty());
+    let mut revision = fields.next()?.splitn(2, |&byte| byte == b'.');
+    let major = protocol_number(revision.next()?)?;
+    if major == 0 {
         return None;
     }
-    let major = str::from_utf8(major).ok()?.parse::<u16>().ok()?;
-    let minor = str::from_utf8(&[*a, *b, *c]).ok()?.parse::<u16>().ok()?;
-    let mut service = observed("vnc", format!("RFB protocol {major}.{minor}"));
-    service.version = Some(format!("{major}.{minor}"));
+    let version = match revision.next() {
+        Some(minor) => format!("{major}.{}", protocol_number(minor)?),
+        None if major < 30 => major.to_string(),
+        None => return None,
+    };
+    let mut digests = fields.peekable();
+    if (major >= 32 && digests.peek().is_none())
+        || !digests.all(|digest| {
+            digest
+                .iter()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+        })
+    {
+        return None;
+    }
+    let mut service = observed("rsync", format!("rsync advertised protocol {version}"));
+    service.version = Some(version);
     Some(service)
+}
+
+fn protocol_number(bytes: &[u8]) -> Option<u16> {
+    if !bytes.iter().all(u8::is_ascii_digit) {
+        return None;
+    }
+    str::from_utf8(bytes).ok()?.parse().ok()
 }
 
 fn version(value: &[u8]) -> Option<&str> {
@@ -294,7 +329,16 @@ mod tests {
             (vnc.name.as_str(), vnc.version.as_deref()),
             ("vnc", Some("3.8"))
         );
-        assert!(parse_banner(b"RFB 003.A08\n").is_none());
+        assert_eq!(vnc.evidence.as_deref(), Some("RFB advertised protocol 3.8"));
+        assert!(vnc.product.is_none());
+        for malformed in [
+            b"RFB 003.A08\n".as_slice(),
+            b"RFB 003.008",
+            b"RFB 3.008\n",
+            b"RFB 003.008\r\n",
+        ] {
+            assert!(parse_banner(malformed).is_none());
+        }
         let banner = b"\x0a5.5.5-10.11.6-MariaDB\0\x01\0\0\0abcdefgh\0\0\0";
         let mysql = mysql_banner(banner).unwrap();
         assert_eq!(
@@ -316,6 +360,64 @@ mod tests {
             ("smtp", Some("Postfix"), None)
         );
         assert!(mail_banner("220 smtp.example service ready".into()).is_none());
+    }
+
+    #[test]
+    fn rsync_daemon_greetings_preserve_advertised_revisions() {
+        for (banner, expected_version) in [
+            (b"@RSYNCD: 29\n".as_slice(), "29"),
+            (b"@RSYNCD: 31.0\n", "31.0"),
+            (b"@RSYNCD: 31.2 sha512 md5\n", "31.2"),
+            (b"@RSYNCD: 32.0 sha512\r\n", "32.0"),
+        ] {
+            let rsync = parse_banner(banner).unwrap();
+            assert_eq!(rsync.name, "rsync");
+            assert_eq!(rsync.confidence, Confidence::Observed);
+            assert_eq!(rsync.version.as_deref(), Some(expected_version));
+            assert!(rsync.product.is_none());
+        }
+        for malformed in [
+            b"@RSYNCD: OK\n".as_slice(),
+            b"@RSYNCD: 30\n",
+            b"@RSYNCD: 31.\n",
+            b"@RSYNCD: 31.0.1\n",
+            b"@RSYNCD: 31.+1\n",
+            b"@RSYNCD: 65536.0\n",
+            b"@RSYNCD: 31.0\0 sha512\n",
+            b"@RSYNCD: 31.0",
+            b"@RSYNCD: 32.0\n",
+        ] {
+            assert!(parse_banner(malformed).is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn rfb_and_rsync_are_identified_on_alternate_ports_without_writes() {
+        for (banner, expected_name, expected_version) in [
+            (b"RFB 003.889\n".as_slice(), "vnc", "3.889"),
+            (b"@RSYNCD: 31.0 sha512 md5\n", "rsync", "31.0"),
+        ] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            let server = async {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let (prefix, rest) = banner.split_at(4);
+                stream.write_all(prefix).await.unwrap();
+                tokio::task::yield_now().await;
+                stream.write_all(rest).await.unwrap();
+                assert_eq!(stream.read(&mut [0]).await.unwrap(), 0);
+            };
+            let client = crate::service::identify(address, "localhost", true, &[], None);
+            let ((), service) = timeout(std::time::Duration::from_secs(1), async {
+                tokio::join!(server, client)
+            })
+            .await
+            .unwrap();
+            let service = service.unwrap().unwrap();
+            assert_eq!(service.name, expected_name);
+            assert_eq!(service.confidence, Confidence::Observed);
+            assert_eq!(service.version.as_deref(), Some(expected_version));
+        }
     }
 
     #[tokio::test]

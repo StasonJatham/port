@@ -59,6 +59,10 @@ All three used a 300 ms deadline and one attempt per port. `port` and RustScan u
 
 With seven samples, p95 is the slowest run. An earlier seven-pair comparison measured medians of 0.618 s wall, 0.0137 s CPU, and 2.97 MiB peak RSS for `port`, and 0.620 s, 0.0143 s, and 6.84 MiB for RustScan. Nmap's UDP scan required elevated privileges on this host.
 
+### CoAP discovery
+
+Three macOS loopback trials used aiocoap 0.4.17 on UDP/5683, one attempt, and a 300 ms deadline. `port -sU -sV` observed CoAPv1 in all three trials. RustScan and Naabu with `-uP` each found the open port in all three. The prior `port` release and Naabu's standard UDP mode found no confirmed open port. This measures protocol detection on a server that ignores empty datagrams. [CoAP specification](https://www.rfc-editor.org/rfc/rfc7252.html#section-4.2) · [aiocoap server documentation](https://aiocoap.readthedocs.io/en/latest/module/aiocoap.protocol.html)
+
 ## Reproduce the TCP tests
 
 Start the four loopback listeners and run the standalone executables with their working directories free of scan configuration overrides. The Naabu run used an empty YAML configuration file. Rotate the command order between rounds and compare the reported open ports to the independent reference.
@@ -78,6 +82,8 @@ rustscan --no-config --greppable --scripts none -a 127.0.0.1 -r 1-65535 -b 512 -
 Masscan 1.3.9-integration passed its self-test. A one-port run on `lo0` failed when macOS denied access to the packet-capture device. Its offline run sent zero packets, so the charts contain live measurements for the connect scanners only. [Masscan offline mode](https://github.com/robertdavidgraham/masscan/blob/8e6b3b0c07a81e8ea61d557c06134a21a6881614/README.md#L584)
 
 ## Performance history
+
+Five alternating pairs compared the CoAP, rsync, and `tcpwrappedms` build with `4accb52` on full-range loopback TCP discovery. Median wall time was 0.737 s versus 0.748 s, median CPU time was 0.719 s versus 0.727 s, and median peak RSS was 3.23 MiB versus 3.17 MiB. All ten runs completed 65,535 probes and matched the reference open set. Service identification was disabled.
 
 Five alternating pairs compared the mail, QUIC, and service-exclusion build with `1f0ae3b` on full-range loopback TCP discovery. Median wall time was 0.737 s versus 0.758 s, median CPU time was 0.724 s versus 0.705 s, and both used 3.17 MiB median peak RSS. All ten runs completed 65,535 probes and matched the reference open set. Service identification was disabled.
 
