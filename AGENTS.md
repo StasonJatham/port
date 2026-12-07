@@ -3,6 +3,7 @@
 Read [the project plan](docs/PLAN.md) before changing behavior. The order of priorities is discovery speed, resource usage, and feature depth. Correct port states and scan coverage are required for every performance comparison.
 
 - Keep the scanner in Rust with one shared library and one `port` executable. Keep terminal formatting and HTTP out of the scan engine. Implement the next milestone before adding a new dependency or interface.
+- Use one full build and the same scanner on macOS, Windows, and Linux. Embed runtime assets in the executable. Benchmark on macOS ARM and verify compilation for the Windows and Linux targets.
 - Keep work and memory bounded. Treat local socket exhaustion as a scan error. Preserve uncertainty when TCP times out or UDP is silent. Cancel and release resources from every entry point.
 - Keep interactive banners and progress on stderr. Preserve parseable JSON on stdout and use a shared, versioned result model for files and the HTTP API. Cap terminal update frequency and restore terminal state on exit.
 - Support Nmap flag semantics where documented. Record deliberate differences in the compatibility table. Use upstream code as a reference and keep local checkouts in the ignored `.references/` directory. Review licensing before integrating Nmap data, scripts, or subprocess output.

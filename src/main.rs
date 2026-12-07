@@ -1,32 +1,39 @@
-mod cli;
-#[cfg(feature = "full")]
-mod full;
-#[cfg(all(target_os = "macos", not(feature = "full")))]
-mod lean;
-
-use std::io;
+use port::{api, options, report::ScanReport, report::Status, scan, tui};
+use std::io::{self, IsTerminal};
+use std::net::{IpAddr, SocketAddr};
+use std::path::PathBuf;
 use std::process::ExitCode;
+use std::sync::{Arc, Mutex};
+use tokio_util::sync::CancellationToken;
 
-#[cfg(feature = "full")]
+const HELP: &str = "port — TCP and UDP service inventory
+
+Usage:
+  port [options] <host>
+  port serve --allow <ip> [--allow <ip> ...] [--bind <loopback:port>]
+
+Scan options:
+  -p <ports>, -p-             Numeric ports, ranges, or all ports
+  --exclude-ports <ports>     Omit these ports
+  -sT / -sU                   TCP connect / UDP discovery (TCP by default)
+  -6                          Use IPv6
+  -sV                         Identify services and versions
+  -sC                         Run default read-only inventory checks
+  --script <names>            Select http-headers or ssh-greeting
+  --details                   Identify services and run default checks
+  --open                      Include only confirmed open ports
+  --plain                     Disable the live terminal view
+  --json                      Print a JSON report to stdout
+  -oN <file> / -oJ <file>      Write native text / JSON to a file
+  -h, --help                  Show help
+  -V, --version               Show version";
+
+const LOGO: &str = include_str!("../assets/port-banner.txt");
+
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> ExitCode {
     let args = std::env::args().skip(1).collect::<Vec<_>>();
-    finish(full::command(&args).await)
-}
-
-#[cfg(all(target_os = "macos", not(feature = "full")))]
-fn main() -> ExitCode {
-    let args = std::env::args().skip(1).collect::<Vec<_>>();
-    finish(lean::command(&args))
-}
-
-#[cfg(all(not(target_os = "macos"), not(feature = "full")))]
-compile_error!(
-    "The discovery-only build requires macOS. Build with the full feature on other systems."
-);
-
-fn finish(result: io::Result<ExitCode>) -> ExitCode {
-    match result {
+    match command(&args).await {
         Ok(code) => code,
         Err(err) if err.kind() == io::ErrorKind::BrokenPipe => ExitCode::SUCCESS,
         Err(err) => {
@@ -34,4 +41,197 @@ fn finish(result: io::Result<ExitCode>) -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+async fn command(args: &[String]) -> io::Result<ExitCode> {
+    match args.first().map(String::as_str) {
+        None | Some("-h" | "--help") => println!("{HELP}"),
+        Some("-V" | "--version") => println!("port {}", env!("CARGO_PKG_VERSION")),
+        Some("serve") => {
+            if matches!(args.get(1).map(String::as_str), Some("-h" | "--help")) {
+                println!(
+                    "Usage: port serve --allow <ip> [--allow <ip> ...] [--bind <loopback:port>]"
+                );
+            } else {
+                let (bind, allow) = server_options(&args[1..])?;
+                api::serve(bind, allow).await?;
+            }
+        }
+        Some(_)
+            if args
+                .iter()
+                .any(|arg| matches!(arg.as_str(), "-h" | "--help")) =>
+        {
+            println!("{HELP}")
+        }
+        Some(_) => return scan_command(args).await,
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+fn server_options(args: &[String]) -> io::Result<(SocketAddr, Vec<IpAddr>)> {
+    let mut args = args.iter();
+    let mut bind = SocketAddr::from(([127, 0, 0, 1], 8080));
+    let mut allow = Vec::new();
+    while let Some(flag) = args.next() {
+        let value = args
+            .next()
+            .ok_or_else(|| invalid(format!("{flag:?} needs an address")))?;
+        match flag.as_str() {
+            "--bind" => {
+                bind = value
+                    .parse()
+                    .map_err(|_| invalid("expected a loopback socket address"))?
+            }
+            "--allow" => allow.push(
+                value
+                    .parse()
+                    .map_err(|_| invalid("expected an IP address for --allow"))?,
+            ),
+            _ => return Err(invalid(format!("unknown server option {flag:?}"))),
+        }
+    }
+    if !bind.ip().is_loopback() {
+        return Err(invalid("the API must bind to a loopback address"));
+    }
+    if allow.is_empty() {
+        return Err(invalid("provide an explicit --allow IP address"));
+    }
+    Ok((bind, allow))
+}
+
+async fn scan_command(args: &[String]) -> io::Result<ExitCode> {
+    let command = ScanCommand::parse(args)?;
+    let stdout_is_json = command.json
+        || command
+            .json_file
+            .as_ref()
+            .is_some_and(|p| p.as_os_str() == "-");
+    let request = scan::resolve(
+        &command.target,
+        options::Options::parse(&command.flags).map_err(invalid)?,
+    )
+    .await
+    .map_err(invalid)?;
+    let state = Arc::new(Mutex::new(ScanReport::new(&request)));
+    let cancel = CancellationToken::new();
+    let sigint = tokio::spawn({
+        let cancel = cancel.clone();
+        async move {
+            if tokio::signal::ctrl_c().await.is_ok() {
+                cancel.cancel();
+            }
+        }
+    });
+    let interactive = !stdout_is_json && io::stderr().is_terminal() && io::stdout().is_terminal();
+    let live =
+        interactive && !command.plain && std::env::var_os("TERM").is_none_or(|term| term != "dumb");
+    if interactive && !command.plain {
+        if crossterm::terminal::size().is_ok_and(|(width, _)| width >= 16) {
+            eprintln!("{LOGO}port\n");
+        } else {
+            eprintln!("port");
+        }
+    }
+    let display = live.then(|| {
+        let state = state.clone();
+        let monochrome = std::env::var_os("NO_COLOR").is_some();
+        tokio::spawn(async move {
+            let _ = tui::watch(state, monochrome).await;
+        })
+    });
+    scan::run(request, state.clone(), cancel.clone()).await;
+    if let Some(task) = display {
+        let _ = task.await;
+    }
+    sigint.abort();
+
+    let report = state.lock().unwrap_or_else(|e| e.into_inner());
+    for (path, json) in [(command.text_file, false), (command.json_file, true)] {
+        if let Some(path) = path.filter(|p| p.as_os_str() != "-") {
+            report.write_file(&path, json)?;
+        }
+    }
+    let mut stdout = io::BufWriter::new(io::stdout().lock());
+    report.write(&mut stdout, stdout_is_json)?;
+    std::io::Write::flush(&mut stdout)?;
+    Ok(match report.status {
+        Status::Completed => ExitCode::SUCCESS,
+        Status::Cancelled => ExitCode::from(130),
+        _ => ExitCode::FAILURE,
+    })
+}
+
+struct ScanCommand {
+    target: String,
+    flags: Vec<String>,
+    plain: bool,
+    json: bool,
+    text_file: Option<PathBuf>,
+    json_file: Option<PathBuf>,
+}
+
+impl ScanCommand {
+    fn parse(args: &[String]) -> io::Result<Self> {
+        let mut command = Self {
+            target: String::new(),
+            flags: Vec::new(),
+            plain: false,
+            json: false,
+            text_file: None,
+            json_file: None,
+        };
+        let mut args = args.iter();
+        while let Some(arg) = args.next() {
+            match arg.as_str() {
+                "--json" => command.json = true,
+                "--plain" => command.plain = true,
+                "-oN" | "-oJ" => {
+                    let path = args
+                        .next()
+                        .ok_or_else(|| invalid(format!("{arg} needs a path")))?;
+                    let slot = if arg == "-oJ" {
+                        &mut command.json_file
+                    } else {
+                        &mut command.text_file
+                    };
+                    if slot.is_some() {
+                        return Err(invalid(format!("{arg} can only be specified once")));
+                    }
+                    *slot = Some(PathBuf::from(path));
+                }
+                flag if flag.starts_with('-') => {
+                    command.flags.push(arg.clone());
+                    if options::takes_value(flag) {
+                        command.flags.push(
+                            args.next()
+                                .ok_or_else(|| invalid(format!("{flag} needs a value")))?
+                                .clone(),
+                        );
+                    }
+                }
+                _ if command.target.is_empty() => command.target.clone_from(arg),
+                _ => return Err(invalid("provide exactly one scan target")),
+            }
+        }
+        if command.target.is_empty() {
+            return Err(invalid("provide exactly one scan target"));
+        }
+        if command.text_file.is_some() && command.text_file == command.json_file {
+            return Err(invalid("text and JSON require different output paths"));
+        }
+        if command.json
+            && command
+                .text_file
+                .as_ref()
+                .is_some_and(|p| p.as_os_str() == "-")
+        {
+            return Err(invalid("choose one output format for stdout"));
+        }
+        Ok(command)
+    }
+}
+
+fn invalid(message: impl Into<String>) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidInput, message.into())
 }

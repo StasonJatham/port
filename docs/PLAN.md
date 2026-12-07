@@ -1,6 +1,6 @@
 # port project plan
 
-Build a Rust CLI that quickly answers two questions for an authorized host. Which ports are open, and what is listening? Optimize full-range TCP discovery first, keep UDP evidence explicit, and make deeper identification opt-in. The initial release targets Linux and macOS with TCP and UDP discovery, service hints, text and JSON, a live Ratatui view, and a small loopback HTTP API.
+Build a Rust CLI that quickly answers two questions for an authorized host. Which ports are open, and what is listening? Optimize full-range TCP discovery first, keep UDP evidence explicit, and make deeper identification opt-in. The release targets macOS on Apple silicon, Windows x86 and x86-64, and Linux x86, x86-64, ARMv7, and ARM64 with TCP and UDP discovery, service hints, text and JSON, a live Ratatui view, and a small loopback HTTP API.
 
 ## Source review
 
@@ -80,8 +80,8 @@ Nmap service fingerprints (`nmap-service-probes`) and network-stack OS fingerpri
 
 ### 6. Performance release gate
 
-- [ ] Benchmark on an isolated Linux test host and repeat the socket baseline on macOS. Cover a full TCP range of 65,535 ports with known open listeners, mostly closed ports, and a filtered case. Record UDP separately because silence and rate-limited errors affect its completion time.
+- [ ] Benchmark on macOS ARM and verify compilation for the Windows and Linux targets. Cover a full TCP range of 65,535 ports with known open listeners, mostly closed ports, and a filtered case. Record UDP separately because silence and rate-limited errors affect its completion time.
 - [ ] Compare discovery to RustScan, Naabu, Nmap, and Masscan on the same fixtures, recording each tool's version, scan method, timeout, and coverage. Report time to first open port, time to all known open ports, total time, CPU time, and peak RSS. Measure service enrichment and interactive rendering separately.
 - [ ] Require zero missed known listeners and zero falsely confirmed open ports in the reference fixtures before comparing timings. Treat Masscan as the single-target TCP discovery speed reference. Publish performance claims only for measured results with comparable coverage and clearly stated test conditions.
 
-The first macOS result is recorded in [the benchmark report](BENCHMARKS.md). A live Masscan run, Linux results, and a filtered-network comparison remain open.
+The first macOS result is recorded in [the benchmark report](BENCHMARKS.md). A live Masscan run and a filtered-network comparison remain open.

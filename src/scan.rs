@@ -91,7 +91,7 @@ pub async fn run(request: ScanRequest, state: Arc<Mutex<ScanReport>>, cancel: Ca
 
 async fn discover(
     request: &ScanRequest,
-    state: &Arc<Mutex<ScanReport>>,
+    state: &Mutex<ScanReport>,
     cancel: &CancellationToken,
     start: Instant,
 ) -> Result<(), String> {
@@ -99,26 +99,6 @@ async fn discover(
         crate::request::socket_budget().map_err(|e| format!("cannot read socket budget: {e}"))?;
     if budget == 0 {
         return Err("descriptor limit is too low to open scan sockets".into());
-    }
-    #[cfg(target_os = "macos")]
-    if let [IpAddr::V4(ip)] = request.addresses.as_slice()
-        && request.options.open_only
-        && request.options.udp.is_empty()
-        && request.options.tcp.len() >= 1024
-        && budget >= 64
-    {
-        let (state, cancel, ports, ip) = (
-            state.clone(),
-            cancel.clone(),
-            request.options.tcp.clone(),
-            *ip,
-        );
-        return tokio::task::spawn_blocking(move || {
-            crate::macos_tcp::discover(ip, &ports, budget, || cancel.is_cancelled(), &state)
-        })
-        .await
-        .map_err(|err| err.to_string())?
-        .map_err(|err| format!("TCP scan of {ip} failed: {err}"));
     }
     let attempted = AtomicUsize::new(0);
     let mut completed = 0;

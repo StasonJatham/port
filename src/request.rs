@@ -10,6 +10,8 @@ pub struct ScanRequest {
 }
 
 pub fn socket_budget() -> io::Result<usize> {
-    let (soft_limit, _) = rlimit::Resource::NOFILE.get()?;
-    Ok(soft_limit.saturating_sub(32).min(512) as usize)
+    let budget = 512;
+    #[cfg(unix)]
+    let budget = budget.min(rlimit::Resource::NOFILE.get()?.0.saturating_sub(32));
+    Ok(budget as usize)
 }

@@ -19,14 +19,13 @@ With no port list, TCP checks 34 common ports and UDP checks 12 common ports. `-
 
 UDP reports a nonempty reply as open and a connection refusal as closed when the OS delivers it. Silence and empty replies are reported as `open|filtered`. The latter also avoids counting the scanner's own empty datagrams on loopback.
 
-## macOS discovery-only build
+## Portability
 
-```sh
-cargo build --release --locked --no-default-features --target-dir target/discovery
-target/discovery/release/port --json -sT -p- 127.0.0.1
-```
+Each supported platform uses one build with the full CLI, service checks, Ratatui view, and HTTP API. The same TCP and UDP scanner runs on Apple silicon, Windows x86 and x86-64, and Linux x86, x86-64, ARMv7, and ARM64. The startup logo is embedded, and the executable can run from any directory.
 
-This build reports confirmed open TCP ports for one explicit IPv4 address. It supports text, JSON, files, and Ctrl-C. The default build provides hostname resolution, UDP, IPv6, service identification, Ratatui, and the HTTP API. On macOS, the default build also uses the native TCP engine for `--open` scans of at least 1,024 TCP ports on one IPv4 address with a sufficient descriptor limit. [Benchmark report](docs/BENCHMARKS.md)
+Build with `cargo build --release --locked`. On Linux, install your distribution's OpenSSL development package and `pkg-config` before building. Windows uses the MSVC Rust toolchain. [Native TLS backends](https://docs.rs/native-tls/latest/native_tls/)
+
+Windows x86 and x86-64, plus Linux x86, x86-64, ARMv7, and ARM64, pass `cargo check --all-targets`. Runtime tests and benchmarks run on macOS ARM.
 
 ## HTTP API
 
