@@ -13,6 +13,7 @@ use std::time::{Duration, SystemTime};
 use tokio::sync::OnceCell;
 
 pub(crate) mod active;
+mod catalog;
 mod http;
 mod import;
 pub(crate) mod nse;
@@ -54,6 +55,7 @@ const UPDATE_TIMEOUT: Duration = Duration::from_secs(30);
 #[derive(Debug)]
 pub(crate) struct RuleSet {
     source: String,
+    catalog_source_path: Option<PathBuf>,
     passive: Option<Matcher>,
     http_rules: Option<HttpRules>,
     redis_rules: Option<Matcher>,
@@ -93,7 +95,7 @@ pub(crate) enum HttpTransport {
 
 impl PartialEq for RuleSet {
     fn eq(&self, other: &Self) -> bool {
-        self.source == other.source
+        self.source == other.source && self.catalog_source_path == other.catalog_source_path
     }
 }
 
@@ -274,6 +276,20 @@ impl Options {
     pub fn update_port_frequencies() -> io::Result<()> {
         ports::update()
     }
+
+    pub fn update_catalogs() -> io::Result<(usize, usize)> {
+        let cache = Self::service_match_cache()
+            .ok_or_else(|| invalid("could not find the Nmap catalog cache directory"))?;
+        let counts = catalog::update(&cache)?;
+        nse::Script::update()?;
+        Ok(counts)
+    }
+
+    pub fn catalog_report_path() -> io::Result<PathBuf> {
+        let cache = Self::service_match_cache()
+            .ok_or_else(|| invalid("could not find the Nmap catalog cache directory"))?;
+        catalog::report_path(&cache)
+    }
 }
 
 fn cache_directory(cache: &Path) -> &Path {
@@ -374,6 +390,14 @@ impl RuleSet {
         previous: Option<&Arc<Self>>,
         prepare_tcp: bool,
     ) -> io::Result<Arc<Self>> {
+        if let Some(snapshot) = catalog::snapshot_path(path)? {
+            return Self::cached(
+                &snapshot,
+                previous,
+                prepare_tcp,
+                catalog::probe_source(&snapshot),
+            );
+        }
         Self::refresh_with(path, previous, prepare_tcp, |path| {
             import::update(path, SCAN_REFRESH_TIMEOUT, prepare_tcp).map(|(rules, _)| rules)
         })
@@ -387,7 +411,7 @@ impl RuleSet {
     ) -> io::Result<Arc<Self>> {
         refresh_data(
             path,
-            || Self::cached(path, previous, prepare_tcp),
+            || Self::cached(path, previous, prepare_tcp, None),
             || download(path).map(Arc::new),
         )
     }
@@ -396,14 +420,19 @@ impl RuleSet {
         path: &Path,
         previous: Option<&Arc<Self>>,
         prepare_tcp: bool,
+        catalog_source_path: Option<PathBuf>,
     ) -> io::Result<Arc<Self>> {
         let source = read_source(path, MAX_FILE_BYTES, "service match rules exceed 2 MiB")?;
         if let Some(previous) = previous.filter(|previous| {
-            previous.source == source && (!prepare_tcp || previous.passive.is_some())
+            previous.source == source
+                && (!prepare_tcp || previous.passive.is_some())
+                && previous.catalog_source_path == catalog_source_path
         }) {
             return Ok(Arc::clone(previous));
         }
-        Self::parse_for(source, prepare_tcp).map(Arc::new)
+        let mut rules = Self::parse_for(source, prepare_tcp)?;
+        rules.catalog_source_path = catalog_source_path;
+        Ok(Arc::new(rules))
     }
 
     #[cfg(test)]
@@ -527,6 +556,7 @@ impl RuleSet {
         let (excluded_tcp, excluded_udp) = excluded.unwrap_or_default();
         Ok(Self {
             source,
+            catalog_source_path: None,
             passive: prepare_tcp.then(|| Matcher::build(rules)).transpose()?,
             http_rules,
             redis_rules,
@@ -579,8 +609,18 @@ impl RuleSet {
         Some(service)
     }
 
-    pub(crate) fn probes(&self, port: u16, intensity: u8) -> impl Iterator<Item = &active::Probe> {
-        active::select(&self.probes, port, intensity)
+    pub(crate) fn probes(&self, port: u16) -> impl Iterator<Item = &active::Probe> {
+        active::select(&self.probes, port)
+    }
+
+    pub(crate) fn probe_eligible(
+        &self,
+        probe: &active::Probe,
+        port: u16,
+        intensity: u8,
+        soft_service: Option<&str>,
+    ) -> bool {
+        probe.eligible(&self.source, port, intensity, soft_service)
     }
 
     pub(crate) async fn identify_probe(
@@ -588,41 +628,67 @@ impl RuleSet {
         probe: &active::Probe,
         response: &[u8],
     ) -> Option<Service> {
-        let mut hint = None;
-        for name in probe.names() {
+        if let Some(service) = self.identify_reviewed_response(probe, response).await {
+            return Some(service);
+        }
+        for fallback in &probe.fallbacks {
+            let name = fallback.name.as_str();
             let service = match name {
                 "NULL" => self.identify_tcp(response),
                 "GetRequest" => self.identify_http(response).await,
-                _ => {
-                    let Some(probe) = active::by_name(&self.probes, name) else {
-                        continue;
-                    };
-                    let matcher = probe
-                        .matcher
-                        .get_or_init(|| async {
-                            let source = probe.source.clone();
-                            let rules = Arc::clone(self);
-                            tokio::task::spawn_blocking(move || {
-                                Matcher::parse(&rules.source[source])
-                            })
-                            .await
-                            .ok()
-                            .and_then(Result::ok)
-                        })
-                        .await;
-                    matcher
-                        .as_ref()
-                        .and_then(|matcher| matcher.identify(response))
+                "redis-server" => self.identify_redis(response),
+                _ if let Some(probe) = active::by_name(&self.probes, name) => {
+                    self.identify_reviewed_response(probe, response).await
                 }
+                _ if let Some(probe) = udp::fallback(&self.udp_rules, &self.source, name) => {
+                    probe.match_response(response)
+                }
+                _ => self.identify_archived_response(fallback, response).await,
             };
-            if let Some(service) = service {
-                if service.confidence == Confidence::Observed {
-                    return Some(service);
-                }
-                hint.get_or_insert(service);
+            if service.is_some() {
+                return service;
             }
         }
-        self.identify_tcp(response).or(hint)
+        self.identify_tcp(response)
+    }
+
+    async fn identify_reviewed_response(
+        self: &Arc<Self>,
+        probe: &active::Probe,
+        response: &[u8],
+    ) -> Option<Service> {
+        let matcher = probe
+            .matcher
+            .get_or_init(|| async {
+                let source = probe.source.clone();
+                let rules = Arc::clone(self);
+                tokio::task::spawn_blocking(move || Matcher::parse(&rules.source[source]))
+                    .await
+                    .ok()
+                    .and_then(Result::ok)
+            })
+            .await;
+        matcher.as_ref()?.identify(response)
+    }
+
+    async fn identify_archived_response(
+        &self,
+        fallback: &active::Fallback,
+        response: &[u8],
+    ) -> Option<Service> {
+        let path = self.catalog_source_path.as_ref()?;
+        let matcher = fallback
+            .matcher
+            .get_or_init(|| async {
+                let path = path.clone();
+                let name = fallback.name.clone();
+                tokio::task::spawn_blocking(move || archived_matcher(&path, &name))
+                    .await
+                    .ok()
+                    .flatten()
+            })
+            .await;
+        matcher.as_ref()?.identify(response)
     }
 
     pub(crate) fn udp_probe(&self, port: u16, all_ports: bool) -> Option<udp::Inventory<'_>> {
@@ -651,6 +717,53 @@ impl RuleSet {
             .await;
         matcher.as_ref()?.identify(response)
     }
+}
+
+fn archived_matcher(path: &Path, name: &str) -> Option<Matcher> {
+    let source = read_source(path, MAX_PROBE_FILE_BYTES, "Nmap probes exceed 8 MiB").ok()?;
+    let mut matching_body = None;
+    for (index, section) in source.split("\nProbe ").enumerate() {
+        let section = if index == 0 {
+            let Some(section) = section.strip_prefix("Probe ") else {
+                continue;
+            };
+            section
+        } else {
+            section
+        };
+        let Some((header, body)) = section.split_once('\n') else {
+            continue;
+        };
+        let mut fields = header.split_ascii_whitespace();
+        let protocol = fields.next();
+        if fields.next() != Some(name) {
+            continue;
+        }
+        if protocol == Some("TCP") {
+            matching_body = Some(body);
+            break;
+        }
+        matching_body.get_or_insert(body);
+    }
+    let validator = PatternValidator::new();
+    let mut rules = String::new();
+    for (index, line) in matching_body?
+        .lines()
+        .map(str::trim)
+        .filter(|line| active::match_line(line))
+        .enumerate()
+    {
+        if index >= active::MAX_MATCHES {
+            return None;
+        }
+        if line.len() <= MAX_LINE_BYTES
+            && Rule::parse(line).is_ok_and(|rule| validator.supports(rule.pattern))
+        {
+            rules.push_str(line);
+            rules.push('\n');
+        }
+    }
+    Matcher::parse(&rules).ok()
 }
 
 fn validate_match_lines(
@@ -1041,6 +1154,59 @@ fn invalid(message: impl Into<String>) -> io::Error {
 mod tests {
     use super::*;
     use std::fmt::Write as _;
+
+    #[tokio::test]
+    async fn tcp_probes_use_retained_and_archived_fallbacks_in_order() {
+        let source = format!(
+            "{}\nProbe UDP {}\nports 53\n{}\n",
+            r"match other m|^DNS fixture|
+Probe TCP DNSVersionBindReqTCP q|\0\x1E\0\x06\x01\0\0\x01\0\0\0\0\0\0\x07version\x04bind\0\0\x10\0\x03|
+fallback DNSVersionBindReq
+softmatch domain m|^DNS fixture, ambiguous|
+Probe TCP DNSStatusRequestTCP q|\0\x0C\0\0\x10\0\0\0\0\0\0\0\0\0|
+fallback DNSStatusRequest",
+            udp::PROBES[0].header,
+            r"match domain m|^DNS fixture, (?:ambiguous )?version ([0-9.]+)| p/Fixture DNS/ v/$1/ cpe:/a:example:dns:$1/",
+        );
+        let archive = tempfile::NamedTempFile::new().unwrap();
+        fs::write(
+            archive.path(),
+            r"Probe UDP DNSStatusRequest q||
+match domain m|^DNS fixture, version ([0-9.]+)| p/Fixture UDP DNS/ v/$1/
+Probe TCP DNSStatusRequest q||
+match domain m|^DNS fixture, version ([0-9.]+)| p/Fixture TCP DNS/ v/$1/
+",
+        )
+        .unwrap();
+        let mut rules = RuleSet::parse(source).unwrap();
+        rules.catalog_source_path = Some(archive.path().into());
+        let rules = Arc::new(rules);
+        let version = active::by_name(&rules.probes, "DNSVersionBindReqTCP").unwrap();
+        let service = rules
+            .identify_probe(version, b"DNS fixture, version 9.4")
+            .await
+            .unwrap();
+        assert_eq!(service.name, "domain");
+        assert_eq!(service.version.as_deref(), Some("9.4"));
+        assert_eq!(
+            service.fingerprint.unwrap().cpes,
+            ["cpe:/a:example:dns:9.4"]
+        );
+        assert_eq!(
+            rules
+                .identify_probe(version, b"DNS fixture, ambiguous version 9.4")
+                .await
+                .unwrap()
+                .confidence,
+            Confidence::Hint
+        );
+        let status = active::by_name(&rules.probes, "DNSStatusRequestTCP").unwrap();
+        let service = rules
+            .identify_probe(status, b"DNS fixture, version 9.4")
+            .await
+            .unwrap();
+        assert_eq!(service.product.as_deref(), Some("Fixture TCP DNS"));
+    }
 
     #[test]
     fn bounded_tcp_match_rules_prefer_observed_captures() {

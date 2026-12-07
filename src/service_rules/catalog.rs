@@ -1,0 +1,356 @@
+use super::{
+    MAX_FILE_BYTES, MAX_PROBE_FILE_BYTES, SCAN_REFRESH_TIMEOUT, UPDATE_TIMEOUT, cache_directory,
+    cache_recent, import, invalid, mark_attempt, os, persist_rules, ports, read_source,
+    refresh_data, refresh_lock,
+};
+use ring::digest::{SHA256, digest};
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet};
+use std::io;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+const REVISION_URL: &str = "https://api.github.com/repos/nmap/nmap/commits/master";
+const RAW_BASE: &str = "https://raw.githubusercontent.com/nmap/nmap";
+const POINTER: &str = "nmap-catalog.current";
+const GENERATION_PREFIX: &str = "nmap-catalog-";
+const REPORT: &str = "coverage.json";
+const SERVICES: &str = "nmap-services";
+const SERVICE_PROBES: &str = "nmap-service-probes";
+const OS_DB: &str = "nmap-os-db";
+const PROJECTION: &str = "service-matches";
+const MAX_REPORT_BYTES: usize = 512 * 1024;
+
+#[derive(Deserialize)]
+struct UpstreamCommit {
+    sha: String,
+}
+
+#[derive(Deserialize, Serialize)]
+struct Coverage {
+    schema_version: u32,
+    upstream_revision: String,
+    generation: String,
+    files: BTreeMap<String, FileCoverage>,
+    runtime_projection_sha256: String,
+    passive_imported: usize,
+    passive_unsupported: usize,
+    service_probe_runtime_omissions: Vec<Omission>,
+}
+
+#[derive(Deserialize, PartialEq, Serialize)]
+struct FileCoverage {
+    sha256: String,
+    bytes: usize,
+    records: BTreeMap<String, usize>,
+}
+
+#[derive(Deserialize, Serialize)]
+struct Omission {
+    probe: String,
+    directive: String,
+    count: usize,
+    reason: String,
+    source_lines: Vec<usize>,
+}
+
+pub(super) fn snapshot_path(path: &Path) -> io::Result<Option<PathBuf>> {
+    let pointer = cache_directory(path).join(POINTER);
+    if !pointer.exists() && cache_recent(path) {
+        return Ok(None);
+    }
+    match refresh_data(
+        &pointer,
+        || current(&pointer),
+        || download_snapshot(&pointer, SCAN_REFRESH_TIMEOUT),
+    ) {
+        Ok(snapshot) => Ok(Some(
+            snapshot.join(
+                path.file_name()
+                    .ok_or_else(|| invalid("missing catalog file name"))?,
+            ),
+        )),
+        Err(_) if path.is_file() => Ok(Some(path.to_owned())),
+        Err(error) => Err(error),
+    }
+}
+
+pub(super) fn update(path: &Path) -> io::Result<(usize, usize)> {
+    let pointer = cache_directory(path).join(POINTER);
+    let lock = refresh_lock(&pointer)?;
+    mark_attempt(&lock)?;
+    let coverage = read_coverage(&download_snapshot(&pointer, UPDATE_TIMEOUT)?)?;
+    Ok((coverage.passive_imported, coverage.passive_unsupported))
+}
+
+pub(super) fn report_path(path: &Path) -> io::Result<PathBuf> {
+    let pointer = cache_directory(path).join(POINTER);
+    Ok(current(&pointer)?.join(REPORT))
+}
+
+pub(super) fn probe_source(path: &Path) -> Option<PathBuf> {
+    let snapshot = path.parent()?;
+    if !generation_name(snapshot.file_name()?.to_str()?) {
+        return None;
+    }
+    let source = snapshot.join(SERVICE_PROBES);
+    source.is_file().then_some(source)
+}
+
+fn current(pointer: &Path) -> io::Result<PathBuf> {
+    let generation = read_source(pointer, 128, "invalid Nmap catalog pointer")?;
+    let generation = generation.trim_end();
+    if !generation_name(generation) {
+        return Err(invalid("invalid Nmap catalog generation"));
+    }
+    let snapshot = cache_directory(pointer).join(generation);
+    if ![REPORT, SERVICES, SERVICE_PROBES, OS_DB, PROJECTION]
+        .iter()
+        .all(|file| snapshot.join(file).is_file())
+    {
+        return Err(invalid("incomplete Nmap catalog generation"));
+    }
+    Ok(snapshot)
+}
+
+fn generation_name(name: &str) -> bool {
+    name.strip_prefix(GENERATION_PREFIX).is_some_and(|suffix| {
+        !suffix.is_empty() && suffix.bytes().all(|byte| byte.is_ascii_alphanumeric())
+    })
+}
+
+fn read_coverage(snapshot: &Path) -> io::Result<Coverage> {
+    let source = read_source(
+        &snapshot.join(REPORT),
+        MAX_REPORT_BYTES,
+        "Nmap catalog report exceeds 512 KiB",
+    )?;
+    serde_json::from_str(&source).map_err(io::Error::other)
+}
+
+fn download_snapshot(pointer: &Path, timeout: Duration) -> io::Result<PathBuf> {
+    let revision: UpstreamCommit =
+        serde_json::from_str(&import::download(REVISION_URL, 128 * 1024, timeout)?)
+            .map_err(io::Error::other)?;
+    if revision.sha.len() != 40 || !revision.sha.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return Err(invalid("invalid Nmap upstream revision"));
+    }
+    let fetch = |file, limit| {
+        import::download(
+            &format!("{RAW_BASE}/{}/{file}", revision.sha),
+            limit,
+            timeout,
+        )
+    };
+    let services = fetch(SERVICES, MAX_FILE_BYTES)?;
+    let probes = fetch(SERVICE_PROBES, MAX_PROBE_FILE_BYTES)?;
+    let os = fetch(OS_DB, MAX_PROBE_FILE_BYTES)?;
+    publish(pointer, revision.sha.as_str(), &services, &probes, &os)
+}
+
+fn publish(
+    pointer: &Path,
+    revision: &str,
+    services: &str,
+    probes: &str,
+    os: &str,
+) -> io::Result<PathBuf> {
+    ports::validate_snapshot(services)?;
+    os::validate_snapshot(os)?;
+    let (runtime, (passive_imported, passive_unsupported)) = import::compile(probes, false)?;
+    let sources = [(SERVICES, services), (SERVICE_PROBES, probes), (OS_DB, os)];
+    let files = sources
+        .iter()
+        .map(|&(file, source)| (file.to_owned(), file_coverage(file, source)))
+        .collect::<BTreeMap<_, _>>();
+    let runtime_sha256 = sha256(&runtime.source);
+    if let Ok(previous) = current(pointer)
+        && let Ok(old) = read_coverage(&previous)
+        && old.upstream_revision == revision
+        && old.files == files
+        && old.runtime_projection_sha256 == runtime_sha256
+        && let Ok(existing) = read_source(
+            &previous.join(PROJECTION),
+            MAX_FILE_BYTES,
+            "invalid cached service projection",
+        )
+        && existing == runtime.source
+        && sources.iter().all(|&(name, data)| {
+            read_source(
+                &previous.join(name),
+                data.len(),
+                "invalid cached catalog data",
+            )
+            .is_ok_and(|contents| contents == data)
+        })
+    {
+        persist_rules(pointer, &old.generation)?;
+        return Ok(previous);
+    }
+
+    let staging = tempfile::Builder::new()
+        .prefix(GENERATION_PREFIX)
+        .tempdir_in(cache_directory(pointer))?;
+    let directory = staging.path();
+    let generation = directory
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or_else(|| invalid("invalid Nmap catalog staging path"))?;
+    let report = Coverage {
+        schema_version: 1,
+        upstream_revision: revision.into(),
+        generation: generation.into(),
+        files,
+        runtime_projection_sha256: runtime_sha256,
+        passive_imported,
+        passive_unsupported,
+        service_probe_runtime_omissions: probe_omissions(probes, &runtime.source),
+    };
+    let serialized = serde_json::to_string(&report).map_err(io::Error::other)?;
+    if serialized.len() > MAX_REPORT_BYTES {
+        return Err(invalid("Nmap catalog report exceeds 512 KiB"));
+    }
+    for (name, source) in sources.into_iter().chain([
+        (PROJECTION, runtime.source.as_str()),
+        (REPORT, serialized.as_str()),
+    ]) {
+        persist_rules(&directory.join(name), source)?;
+    }
+    persist_rules(pointer, generation)?;
+    Ok(staging.keep())
+}
+
+fn sha256(source: &str) -> String {
+    digest(&SHA256, source.as_bytes())
+        .as_ref()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+fn file_coverage(name: &str, source: &str) -> FileCoverage {
+    let mut records = BTreeMap::new();
+    for line in data_lines(source) {
+        let mut fields = line.split_whitespace();
+        let directive = fields.next().unwrap_or_default();
+        let key = if name == SERVICES {
+            fields
+                .next()
+                .and_then(|service| service.split_once('/'))
+                .map_or("unknown", |(_, protocol)| protocol)
+        } else if name == OS_DB {
+            directive.split('(').next().unwrap_or_default()
+        } else {
+            directive
+        };
+        *records.entry(key.to_owned()).or_default() += 1;
+    }
+    FileCoverage {
+        sha256: sha256(source),
+        bytes: source.len(),
+        records,
+    }
+}
+
+fn data_lines(source: &str) -> impl Iterator<Item = &str> {
+    source
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty() && !line.starts_with('#'))
+}
+
+fn probe_omissions(upstream: &str, projection: &str) -> Vec<Omission> {
+    let mut runtime = BTreeMap::new();
+    let mut executable = BTreeSet::new();
+    for (_, probe, line) in probe_lines(projection) {
+        if line.starts_with("Probe ") {
+            executable.insert(probe.clone());
+        }
+        *runtime.entry((probe, line)).or_insert(0usize) += 1;
+    }
+    let mut omissions = BTreeMap::<(String, &str), Vec<usize>>::new();
+    for (number, probe, line) in probe_lines(upstream) {
+        let key = (probe, line);
+        if let Some(count) = runtime.get_mut(&key)
+            && *count > 0
+        {
+            *count -= 1;
+            continue;
+        }
+        let directive = line.split_whitespace().next().unwrap_or_default();
+        omissions
+            .entry((key.0, directive))
+            .or_default()
+            .push(number);
+    }
+    omissions
+        .into_iter()
+        .map(|((probe, directive), source_lines)| {
+            let reason = match (executable.contains(&probe), directive) {
+                (false, _) if !probe.is_empty() => {
+                    "probe outside the reviewed execution projection"
+                }
+                (_, "match" | "softmatch") => {
+                    "match unsupported by bounded importer or outside reviewed matching scope"
+                }
+                _ => "directive unused by the current runtime projection",
+            };
+            Omission {
+                probe,
+                directive: directive.into(),
+                count: source_lines.len(),
+                reason: reason.into(),
+                source_lines,
+            }
+        })
+        .collect()
+}
+
+fn probe_lines(source: &str) -> impl Iterator<Item = (usize, String, &str)> {
+    let mut probe = String::new();
+    source
+        .lines()
+        .enumerate()
+        .filter_map(move |(number, line)| {
+            let line = line.trim();
+            if line.is_empty() || line.starts_with('#') {
+                return None;
+            }
+            if let Some(header) = line.strip_prefix("Probe ") {
+                probe = header
+                    .split_whitespace()
+                    .take(2)
+                    .collect::<Vec<_>>()
+                    .join(" ");
+            }
+            Some((number + 1, probe.clone(), line))
+        })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn invalid_snapshot_keeps_current_generation() {
+        let directory = tempfile::tempdir().unwrap();
+        let pointer = directory.path().join(POINTER);
+        let services = "example 123/tcp 0.1\nexample 123/udp 0.1\n";
+        let probes = "Probe TCP NULL q||\nmatch fixture m|^Fixture|\nProbe TCP Outside q|unused|\nmatch unused m|^Unused|\n";
+        let os = "MatchPoints\nFingerprint Fixture\nClass Vendor | FixtureOS | 1 | server\n";
+        let first = publish(&pointer, "fixture", services, probes, os).unwrap();
+        let unchanged = publish(&pointer, "fixture", services, probes, os).unwrap();
+        assert_eq!(first, unchanged);
+        assert!(publish(&pointer, "invalid", services, probes, "broken").is_err());
+        assert_eq!(current(&pointer).unwrap(), first);
+        assert_eq!(
+            std::fs::read_to_string(first.join(SERVICE_PROBES)).unwrap(),
+            probes
+        );
+        let report = read_coverage(&first).unwrap();
+        assert_eq!(report.files[SERVICE_PROBES].records["Probe"], 2);
+        assert_eq!(report.service_probe_runtime_omissions.len(), 2);
+        assert_eq!(report.service_probe_runtime_omissions[0].source_lines, [3]);
+        assert_eq!(report.passive_imported, 1);
+    }
+}

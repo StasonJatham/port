@@ -1,6 +1,6 @@
 use port::{api, nmap_report, options, report::ScanReport, report::Status, scan, tui};
 use std::ffi::{OsStr, OsString};
-use std::io::{self, IsTerminal};
+use std::io::{self, IsTerminal, Read, Write};
 use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -12,7 +12,8 @@ const HELP: &str = "port — TCP and UDP service inventory
 Usage:
   port [options] <host>
   port serve [--bind <loopback:port>] [--allow <ip> ...]
-  port -update
+  port update
+  port match-os <fingerprint|->
   port import-nmap [--json] <report.xml|->
 
 Scan options:
@@ -66,6 +67,7 @@ fn command(args: &[OsString]) -> io::Result<ExitCode> {
         None | Some("-h" | "--help") => println!("{HELP}"),
         Some("-V" | "--version") => println!("port {}", env!("CARGO_PKG_VERSION")),
         Some("-update" | "update") => update_cache(&args[1..])?,
+        Some("match-os") => match_os(&args[1..])?,
         Some("import-nmap") => import_nmap(&args[1..])?,
         Some("serve") => {
             if matches!(
@@ -96,6 +98,38 @@ fn runtime() -> io::Result<tokio::runtime::Runtime> {
         .build()
 }
 
+fn match_os(args: &[OsString]) -> io::Result<()> {
+    const USAGE: &str = "Usage: port match-os <fingerprint|->";
+    const MAX_SUBJECT_BYTES: u64 = 64 * 1024;
+    let path = match args {
+        [help] if matches!(help.to_str(), Some("-h" | "--help")) => {
+            println!("{USAGE}");
+            return Ok(());
+        }
+        [path] => path,
+        _ => return Err(invalid(USAGE)),
+    };
+    let input: Box<dyn Read> = if path == "-" {
+        Box::new(io::stdin().lock())
+    } else {
+        Box::new(std::fs::File::open(path)?)
+    };
+    let mut subject = String::new();
+    input
+        .take(MAX_SUBJECT_BYTES + 1)
+        .read_to_string(&mut subject)?;
+    if subject.len() as u64 > MAX_SUBJECT_BYTES {
+        return Err(invalid("OS fingerprint exceeds 64 KiB"));
+    }
+    write_json(&options::Options::match_os_fingerprint(&subject)?)
+}
+
+fn write_json(value: &impl serde::Serialize) -> io::Result<()> {
+    let mut output = io::stdout().lock();
+    serde_json::to_writer(&mut output, value)?;
+    writeln!(output)
+}
+
 fn import_nmap(args: &[OsString]) -> io::Result<()> {
     const USAGE: &str = "Usage: port import-nmap [--json] <report.xml|->";
     let (path, json) = match args {
@@ -117,7 +151,7 @@ fn import_nmap(args: &[OsString]) -> io::Result<()> {
 }
 
 fn update_cache(args: &[OsString]) -> io::Result<()> {
-    const USAGE: &str = "Usage: port -update";
+    const USAGE: &str = "Usage: port update";
     match args {
         [help] if matches!(help.to_str(), Some("-h" | "--help")) => {
             println!("{USAGE}");
@@ -126,12 +160,12 @@ fn update_cache(args: &[OsString]) -> io::Result<()> {
         [] => {}
         _ => return Err(invalid(USAGE)),
     }
-    let (imported, unsupported) = options::Options::update_fingerprints()?;
-    options::Options::update_port_frequencies()?;
-    options::Options::update_inventory()?;
+    let (imported, unsupported) = options::Options::update_catalogs()?;
     println!(
         "Updated service probes, port frequencies, OS reference data, and the reviewed NSE script. Imported {imported} passive fingerprints ({unsupported} unsupported)."
     );
+    let report = options::Options::catalog_report_path()?;
+    println!("Catalog coverage report saved to {}", report.display());
     Ok(())
 }
 

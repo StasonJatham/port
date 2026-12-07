@@ -174,7 +174,7 @@ components:
             Ranked scans use cached Nmap service frequencies. Exclusions apply before ranking.
             HTTP and HTTPS fingerprints can include the Server header and page title.
             Version detection uses reviewed TCP queries with upstream port registration, rarity, and fallback rules. Intensity defaults to 9.
-            Registered version probes remain eligible at every level of `--version-intensity`, including `--version-light` and `--version-all`.
+            Registered TCP version probes start eligible at every intensity. Below intensity 9, a soft match narrows follow-up probes to those that can identify the tentative service.
             Open endpoints without a match can be labeled with an upstream service-catalog hint.
             Port selections and exclusions accept cached service names, `*` and `?` wildcards, and bracketed service ranges such as `[1-1024]`.
             `--allports` overrides exclusions from the service match rules.

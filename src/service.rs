@@ -51,9 +51,9 @@ pub(crate) async fn identify(
         _ => None,
     };
     if explicit_http.is_some()
-        || service
-            .as_ref()
-            .is_some_and(|known| known.version.is_some())
+        || service.as_ref().is_some_and(|known| {
+            known.confidence == Confidence::Observed && known.version.is_some()
+        })
     {
         return Ok(service);
     }
@@ -63,9 +63,16 @@ pub(crate) async fn identify(
     } else {
         deadline
     };
-    for probe in rules.probes(address.port(), intensity) {
+    for probe in rules.probes(address.port()) {
         if Instant::now() >= deadline {
             break;
+        }
+        let soft_service = service
+            .as_ref()
+            .filter(|known| known.confidence == Confidence::Hint && known.name != "tcpwrapped")
+            .map(|known| known.name.as_str());
+        if !rules.probe_eligible(probe, address.port(), intensity, soft_service) {
+            continue;
         }
         let mut response = Vec::new();
         let result = timeout_at((Instant::now() + probe.wait).min(deadline), async {
@@ -330,7 +337,7 @@ mod tests {
             file.path(),
             r"Probe TCP NULL q||
 totalwaitms 10
-match fixture m|^Other greeting|
+softmatch fixture m|^Greeting|
 Probe TCP GenericLines q|\r\n\r\n|
 ports 25
 rarity 9
@@ -341,18 +348,22 @@ match fixture m|^Fixture ([0-9.]+)| p/Fixture service/ v/$1/
         let rules = Arc::new(RuleSet::read(file.path()).unwrap());
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
-        assert_eq!(rules.probes(address.port(), 2).count(), 0);
-        assert_eq!(rules.probes(25, 2).count(), 1);
+        let probe = rules.probes(address.port()).next().unwrap();
+        assert!(!rules.probe_eligible(probe, address.port(), 2, None));
+        assert!(rules.probe_eligible(probe, 25, 2, None));
+        assert!(!rules.probe_eligible(probe, 25, 2, Some("unrelated")));
+        assert!(rules.probe_eligible(probe, address.port(), 9, Some("unrelated")));
         let fixture = tokio::spawn(async move {
             let (mut passive, _) = listener.accept().await.unwrap();
-            assert_eq!(passive.read(&mut [0]).await.unwrap(), 0);
+            passive.write_all(b"Greeting\r\n").await.unwrap();
+            drop(passive);
             let (mut probe, _) = listener.accept().await.unwrap();
             let mut query = [0; 4];
             probe.read_exact(&mut query).await.unwrap();
             assert_eq!(query, *b"\r\n\r\n");
             probe.write_all(b"Fixture 42.7\r\n").await.unwrap();
         });
-        let service = identify(address, "127.0.0.1", &rules, None, None, None, 9)
+        let service = identify(address, "127.0.0.1", &rules, None, None, None, 2)
             .await
             .unwrap()
             .unwrap();

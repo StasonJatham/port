@@ -80,8 +80,14 @@ pub(crate) struct Probe {
     sslports: Vec<u16>,
     rarity: u8,
     pub wait: Duration,
-    fallback: Vec<String>,
+    pub(super) fallbacks: Vec<Fallback>,
     pub(super) source: Range<usize>,
+    pub(super) matcher: OnceCell<Option<Matcher>>,
+}
+
+#[derive(Debug)]
+pub(super) struct Fallback {
+    pub(super) name: String,
     pub(super) matcher: OnceCell<Option<Matcher>>,
 }
 
@@ -94,8 +100,22 @@ impl Probe {
         self.tls(port) || self.ports.binary_search(&port).is_ok()
     }
 
-    pub(super) fn names(&self) -> impl Iterator<Item = &str> {
-        std::iter::once(self.name).chain(self.fallback.iter().map(String::as_str))
+    pub(super) fn eligible(
+        &self,
+        source: &str,
+        port: u16,
+        intensity: u8,
+        soft_service: Option<&str>,
+    ) -> bool {
+        if intensity == 9 {
+            return true;
+        }
+        if let Some(name) = soft_service {
+            return source[self.source.clone()]
+                .lines()
+                .any(|line| line.split_ascii_whitespace().nth(1) == Some(name));
+        }
+        self.registered(port) || self.rarity <= intensity
     }
 }
 
@@ -177,9 +197,9 @@ pub(super) fn parse(tcp: &str, prepare_tcp: bool) -> io::Result<(&str, Vec<Probe
             request,
             ports: Vec::new(),
             sslports: Vec::new(),
-            rarity: 9,
+            rarity: 5,
             wait: Duration::from_millis(180),
-            fallback: Vec::new(),
+            fallbacks: Vec::new(),
             source: offset..offset,
             matcher: OnceCell::new(),
         };
@@ -206,11 +226,14 @@ pub(super) fn parse(tcp: &str, prepare_tcp: bool) -> io::Result<(&str, Vec<Probe
                     .map_err(|_| invalid("invalid active probe wait"))?;
                 probe.wait = Duration::from_millis(millis.clamp(1, 180));
             } else if let Some(value) = line.strip_prefix("fallback ") {
-                probe.fallback = value
+                probe.fallbacks = value
                     .split(',')
                     .map(str::trim)
                     .take(REVIEWED.len())
-                    .map(str::to_owned)
+                    .map(|name| Fallback {
+                        name: name.into(),
+                        matcher: OnceCell::new(),
+                    })
                     .collect();
             } else {
                 return Err(invalid("invalid active probe metadata"));
@@ -226,15 +249,11 @@ pub(super) fn parse(tcp: &str, prepare_tcp: bool) -> io::Result<(&str, Vec<Probe
     Ok((earlier, probes))
 }
 
-pub(super) fn select(probes: &[Probe], port: u16, intensity: u8) -> impl Iterator<Item = &Probe> {
+pub(super) fn select(probes: &[Probe], port: u16) -> impl Iterator<Item = &Probe> {
     probes
         .iter()
         .filter(move |probe| probe.registered(port))
-        .chain(
-            probes
-                .iter()
-                .filter(move |probe| !probe.registered(port) && probe.rarity <= intensity),
-        )
+        .chain(probes.iter().filter(move |probe| !probe.registered(port)))
 }
 
 pub(super) fn by_name<'a>(probes: &'a [Probe], name: &str) -> Option<&'a Probe> {

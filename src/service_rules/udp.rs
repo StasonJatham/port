@@ -233,6 +233,18 @@ pub(crate) struct Inventory<'a> {
     source: &'a str,
 }
 
+pub(super) fn fallback<'a>(
+    rules: &'a [Rules],
+    source: &'a str,
+    name: &str,
+) -> Option<Inventory<'a>> {
+    let rules = rules.iter().find(|rules| rules.probe.name == name)?;
+    Some(Inventory {
+        rules,
+        source: &source[rules.source.clone()],
+    })
+}
+
 impl Inventory<'_> {
     pub(crate) fn request(self) -> &'static [u8] {
         self.rules.probe.request
@@ -243,23 +255,24 @@ impl Inventory<'_> {
         if !probe.correlates(response) {
             return None;
         }
-        let matcher = self
-            .rules
-            .matcher
-            .get_or_init(|| Matcher::parse(self.source).ok());
-        matcher
-            .as_ref()
-            .and_then(|matcher| matcher.identify(response))
-            .or_else(|| {
-                (probe.kind == Kind::Dns).then(|| Service {
-                    name: "domain".into(),
-                    confidence: Confidence::Observed,
-                    product: None,
-                    version: None,
-                    evidence: Some("DNS version query response".into()),
-                    fingerprint: None,
-                })
+        self.match_response(response).or_else(|| {
+            (probe.kind == Kind::Dns).then(|| Service {
+                name: "domain".into(),
+                confidence: Confidence::Observed,
+                product: None,
+                version: None,
+                evidence: Some("DNS version query response".into()),
+                fingerprint: None,
             })
+        })
+    }
+
+    pub(super) fn match_response(self, response: &[u8]) -> Option<Service> {
+        self.rules
+            .matcher
+            .get_or_init(|| Matcher::parse(self.source).ok())
+            .as_ref()?
+            .identify(response)
     }
 }
 

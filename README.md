@@ -37,9 +37,11 @@ port -sT -sU -sV -p T:8080,U:53 --json 127.0.0.1
 port -sC --http-ports 8080 -p 8080 --json 127.0.0.1
 ```
 
-`--details` and `-sV` match passive TCP fingerprints and use reviewed upstream probes, including HTTP, HTTPS, Redis, and Remote Desktop. For web services on nonstandard ports, pass `--http-ports` or `--https-ports` with the selected TCP ports. UDP inventory uses upstream DNS, NTP, SIP, CoAP, rpcbind, XDMCP, and OpenAFS probes on their supported ports. The executable fetches rules on first use and refreshes them after seven days. Run `port -update` to refresh an older cache. [Nmap probe data](https://github.com/nmap/nmap/blob/master/nmap-service-probes)
+`--details` and `-sV` match passive TCP fingerprints and use reviewed upstream probes, including HTTP, HTTPS, Redis, and Remote Desktop. For web services on nonstandard ports, pass `--http-ports` or `--https-ports` with the selected TCP ports. UDP inventory uses upstream DNS, NTP, SIP, CoAP, rpcbind, XDMCP, and OpenAFS probes on their supported ports. The executable fetches rules on first use and refreshes them after seven days. [Nmap probe data](https://github.com/nmap/nmap/blob/master/nmap-service-probes)
 
-Version detection defaults to intensity 9 (`--version-all`) for the reviewed TCP queries. It prioritizes probes registered for each open port, then tries other probes by rarity. `--version-light` and `--version-intensity` adjust that rarity limit. An upstream `softmatch` can identify a service from its response while leaving its exact version unknown. Unidentified open TCP and UDP endpoints can receive a service-name hint from the full cached upstream catalog. [Nmap probe selection](https://nmap.org/book/vscan-fileformat.html)
+Version detection defaults to intensity 9 (`--version-all`) for the reviewed TCP queries. It prioritizes the probes registered for each open port, then tries other probes by rarity. Below intensity 9, an upstream `softmatch` narrows follow-up probes to those that can identify the tentative service. A soft match can identify a service while leaving its exact version unknown. Unidentified open TCP and UDP endpoints can receive a service-name hint from the full cached upstream catalog. [Nmap probe selection](https://nmap.org/book/vscan-fileformat.html)
+
+`port update` refreshes all upstream data and the reviewed NSE script. It installs the complete service-name, service-probe, and OS-reference files from one Nmap revision and prints the path to a JSON coverage report with digests, record counts, and live inventory omissions. Live requests use reviewed upstream payloads. Archived rules can supply response matches through upstream fallbacks. [Nmap data](https://github.com/nmap/nmap)
 
 `-sC` and `--script http-title` run the reviewed upstream NSE script in Port using the HTTP response it already collected. Port caches the exact reviewed script revision and verifies its SHA-256 digest. Redirect locations are reported in the script results. [Nmap http-title](https://nmap.org/nsedoc/scripts/http-title.html)
 
@@ -50,6 +52,8 @@ The live view and default text report show confirmed open and closed ports. Use 
 `--scan-delay 50ms` spaces discovery attempts. `--host-timeout 2s` stops a running scan at its deadline and preserves partial results in a `failed` report. `--traceroute` uses native ICMP. Linux reports a notice if the host denies unprivileged ICMP sockets. [Hoptrace permission behavior](https://docs.rs/hoptrace/0.1.0/hoptrace/#permissions)
 
 `-O` reports the local OS on loopback. For other hosts it uses OS names and unambiguous operating-system CPEs from observed service fingerprints. The result is `unknown` when the service evidence is missing or conflicting. Port records TCP socket characteristics separately. `nmap_os_reference` lists the published vendors and device types for a recognized family. [Nmap OS database format](https://nmap.org/book/osdetect-fingerprint-format.html)
+
+`port match-os fingerprint.txt` compares saved Nmap IPv4 OS observations with upstream reference weights and prints JSON. It reports `unknown` for sparse or ambiguous evidence and for IPv6 inputs. This command works offline with an installed catalog and sends no scan traffic. [Nmap OS database format](https://nmap.org/book/osdetect-fingerprint-format.html)
 
 ### Nmap reports
 

@@ -9,6 +9,8 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+mod fingerprint;
+
 const DATABASE_URL: &str = "https://raw.githubusercontent.com/nmap/nmap/master/nmap-os-db";
 const MAX_DATABASE_BYTES: usize = 8 * 1024 * 1024;
 
@@ -33,8 +35,43 @@ impl OsCatalog {
     }
 }
 
+impl Options {
+    pub fn match_os_fingerprint(input: &str) -> io::Result<impl serde::Serialize> {
+        if input.len() > 64 * 1024 {
+            return Err(invalid("OS subject fingerprint exceeds 64 KiB"));
+        }
+        let wrapped: String = input
+            .lines()
+            .filter_map(|line| line.trim().strip_prefix("OS:"))
+            .collect();
+        let subject =
+            fingerprint::Subject::parse(if wrapped.is_empty() { input } else { &wrapped })?;
+        if subject.ipv6 {
+            return Ok(fingerprint::OsMatch::unknown(
+                "IPv6 fingerprints require Nmap's separate IPv6 model",
+            ));
+        }
+        with_database(|source| subject.classify(source))
+    }
+}
+
 pub(crate) fn load() -> io::Result<OsCatalog> {
+    with_database(parse)
+}
+
+pub(super) fn validate_snapshot(source: &str) -> io::Result<()> {
+    parse(source).map(|_| ())
+}
+
+fn with_database<T>(parse: impl Fn(&str) -> io::Result<T>) -> io::Result<T> {
     let path = cache()?;
+    if let Some(source) = super::catalog::snapshot_path(&path)? {
+        return parse(&read_source(
+            &source,
+            MAX_DATABASE_BYTES,
+            "Nmap OS database exceeds 8 MiB",
+        )?);
+    }
     refresh_data(
         &path,
         || {
@@ -44,7 +81,7 @@ pub(crate) fn load() -> io::Result<OsCatalog> {
                 "Nmap OS database exceeds 8 MiB",
             )?)
         },
-        || fetch(&path, SCAN_REFRESH_TIMEOUT),
+        || fetch(&path, SCAN_REFRESH_TIMEOUT, &parse),
     )
 }
 
@@ -52,7 +89,7 @@ pub(crate) fn update() -> io::Result<()> {
     let path = cache()?;
     let lock = refresh_lock(&path)?;
     mark_attempt(&lock)?;
-    fetch(&path, UPDATE_TIMEOUT).map(|_| ())
+    fetch(&path, UPDATE_TIMEOUT, validate_snapshot)
 }
 
 fn cache() -> io::Result<PathBuf> {
@@ -61,7 +98,11 @@ fn cache() -> io::Result<PathBuf> {
         .ok_or_else(|| io::Error::other("could not find the Nmap OS reference cache directory"))
 }
 
-fn fetch(path: &Path, timeout: Duration) -> io::Result<OsCatalog> {
+fn fetch<T>(
+    path: &Path,
+    timeout: Duration,
+    parse: impl FnOnce(&str) -> io::Result<T>,
+) -> io::Result<T> {
     let source = download(DATABASE_URL, MAX_DATABASE_BYTES, timeout)?;
     let catalog = parse(&source)?;
     persist_rules(path, &source)?;

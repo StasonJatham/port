@@ -20,7 +20,7 @@ const REPORT_INTERVAL: Duration = Duration::from_millis(75);
 
 pub use crate::request::ScanRequest;
 
-const MISSING_FINGERPRINTS: &str = "Service fingerprints are required. Run port -update.";
+const MISSING_FINGERPRINTS: &str = "Service fingerprints are required. Run port update.";
 
 pub async fn resolve(input: &str, options: Options) -> Result<ScanRequest, String> {
     let mut request = resolve_target(input, options).await?;

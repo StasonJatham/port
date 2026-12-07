@@ -55,10 +55,17 @@ pub(super) fn install(
     cache: &Path,
     prepare_tcp: bool,
 ) -> io::Result<(RuleSet, (usize, usize))> {
-    let (source, imported, unsupported) = passive_rules(source)?;
-    let rules = RuleSet::parse_for(source, prepare_tcp)?;
+    let (rules, counts) = compile(source, prepare_tcp)?;
     persist_rules(cache, &rules.source)?;
-    Ok((rules, (imported, unsupported)))
+    Ok((rules, counts))
+}
+
+pub(super) fn compile(source: &str, prepare_tcp: bool) -> io::Result<(RuleSet, (usize, usize))> {
+    let (source, imported, unsupported) = passive_rules(source)?;
+    Ok((
+        RuleSet::parse_for(source, prepare_tcp)?,
+        (imported, unsupported),
+    ))
 }
 
 enum Section {

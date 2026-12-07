@@ -70,6 +70,13 @@ pub(crate) fn with_catalog<T>(select: impl FnOnce(&Catalog) -> io::Result<T>) ->
 
 pub(crate) fn load() -> io::Result<Catalog> {
     let path = cache()?;
+    if let Some(source) = super::catalog::snapshot_path(&path)? {
+        return parse(read_source(
+            &source,
+            MAX_FILE_BYTES,
+            "Nmap services exceed 2 MiB",
+        )?);
+    }
     refresh_data(
         &path,
         || {
@@ -83,7 +90,7 @@ pub(crate) fn load() -> io::Result<Catalog> {
     )
     .map_err(|error| {
         io::Error::other(format!(
-            "could not load Nmap services: {error}. Run port -update."
+            "could not load Nmap services: {error}. Run port update."
         ))
     })
 }
@@ -221,6 +228,10 @@ fn parse(source: String) -> io::Result<Catalog> {
     }
     catalog.source = source;
     Ok(catalog)
+}
+
+pub(super) fn validate_snapshot(source: &str) -> io::Result<()> {
+    parse(source.to_owned()).map(|_| ())
 }
 
 fn choose(

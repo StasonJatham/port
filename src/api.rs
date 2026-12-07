@@ -280,7 +280,7 @@ impl FingerprintCache {
             io::ErrorKind::NotFound => fingerprints_required(),
             _ => ApiError(
                 StatusCode::SERVICE_UNAVAILABLE,
-                format!("Cannot load the service fingerprint cache ({error}). Run port -update."),
+                format!("Cannot load the service fingerprint cache ({error}). Run port update."),
             ),
         })
     }
@@ -289,7 +289,7 @@ impl FingerprintCache {
 fn fingerprints_required() -> ApiError {
     ApiError(
         StatusCode::SERVICE_UNAVAILABLE,
-        "Version scans require a service fingerprint cache. Run port -update.".into(),
+        "Version scans require a service fingerprint cache. Run port update.".into(),
     )
 }
 

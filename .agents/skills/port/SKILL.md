@@ -8,7 +8,7 @@ description: Use port to check TCP or UDP ports and identify services on an expl
 ## Choose how to run the scan
 
 1. Confirm the authorized host and port scope. Use loopback for examples and tests. Ask for the missing scope if the target or permitted ports are unclear.
-2. Run `port --version` and `port --help` to check the installed version and supported flags. Read `port serve --help` when starting the API and `port -update --help` when refreshing rules. If the binary is missing, see the [Quickstart](../../../README.md#quickstart).
+2. Run `port --version` and `port --help` to check the installed version and supported flags. Read `port serve --help` when starting the API. If the binary is missing, see the [Quickstart](../../../README.md#quickstart).
 3. Use CLI JSON for a one-off answer. Use the REST API when the caller needs progress, partial findings, a job ID, or cancellation.
 
 ## CLI
@@ -20,9 +20,11 @@ port --json -sT -sU -sV -p T:8080,U:53 127.0.0.1
 
 - Choose `-sT` for TCP and `-sU` for UDP. With both, qualify separate port lists with `T:` and `U:`. Use `-6` for IPv6 and `-p-` when the entire port range is in scope.
 - Use `-F` for the 100 most common ports per protocol, `--top-ports <count>` for a different count, or `--port-ratio <ratio>` for a frequency threshold above 0 and below 1. Use `-p` for an explicit scope. Quote service selectors such as `'http*'` and `'[1-1024]'` in shell commands.
-- Add `-sV` for TCP fingerprints, Remote Desktop and Redis identification, web headers and titles, and DNS, NTP, SIP, CoAP, rpcbind, XDMCP, and OpenAFS identification on supported UDP ports. Use `--http-ports <ports>` or `--https-ports <ports>` for web services on nonstandard ports within the TCP scan scope. Run `port -update` to refresh upstream data.
-- Version detection defaults to intensity 9 for reviewed TCP queries. `--version-light` limits fallback probes to rarity 2. Open ports without a fingerprint can receive a name from the full upstream TCP or UDP catalog. Treat those names as registration hints.
+- Add `-sV` for TCP fingerprints, Remote Desktop and Redis identification, web headers and titles, and DNS, NTP, SIP, CoAP, rpcbind, XDMCP, and OpenAFS identification on supported UDP ports. Use `--http-ports <ports>` or `--https-ports <ports>` for web services on nonstandard ports within the TCP scan scope.
+- Version detection defaults to intensity 9 for reviewed TCP queries. `--version-light` limits the rarity of unregistered probes to 2 before a soft match. Below intensity 9, a soft match narrows probes to those that can identify the tentative service. Open ports without a fingerprint can receive a name from the full upstream TCP or UDP catalog. Treat those names as registration hints.
+- Run `port update` to refresh all upstream data. Read the resulting JSON coverage report at the printed path for the installed revision, digests, record counts, and live inventory omissions.
 - Use `-sC` or `--script http-title` for the reviewed upstream title script. Read `service.fingerprint.scripts["http-title"]` for the result, redirect location, or script error. Use `-O` for local OS identification on loopback or service-derived OS evidence on other hosts. Read `host_diagnostics[].os.evidence` for the source and `nmap_os_reference` for the matching database family when present.
+- Use `port match-os <fingerprint|->` to score saved Nmap IPv4 OS observations against the cached upstream weights. It returns JSON. Treat insufficient, ambiguous, or unsupported observations as `unknown`.
 - Use `--scan-delay <time>` to space discovery attempts. Use `--host-timeout <time>` to cap work on the resolved target. A timeout ends with a `failed` report and retains partial findings. Both options accept seconds by default or `ms`, `s`, `m`, and `h` suffixes.
 - Use `--traceroute` for native ICMP route diagnostics. Read `host_diagnostics[].route.notice` when the route is incomplete or ICMP is restricted.
 - The live view and default text report show confirmed open and closed ports. Add `--open` to show only confirmed open ports or `--reason` to include uncertain states and reasons in the text report. JSON and API results include uncertain states by default. Use `-oJ <file>` or `-oN <file>` to save a JSON or text report.
