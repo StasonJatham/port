@@ -12,6 +12,9 @@ const UDP_COMMON: &[u16] = &[53, 67, 68, 69, 123, 137, 161, 500, 514, 1900, 4500
 pub enum Check {
     HttpHeaders,
     SshGreeting,
+    Banner,
+    HttpTitle,
+    SslCert,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -94,16 +97,19 @@ impl Options {
                 "--max-rate" => set_once(&mut max_rate, number(required()?, name)?, name)?,
                 "--script" => {
                     for script in required()?.split(',') {
-                        match script {
-                            "http-headers" => {
-                                checks.insert(Check::HttpHeaders);
+                        let check = match script {
+                            "http-headers" | "http-server-header" => Check::HttpHeaders,
+                            "ssh-greeting" => Check::SshGreeting,
+                            "banner" => Check::Banner,
+                            "http-title" => Check::HttpTitle,
+                            "ssl-cert" => Check::SslCert,
+                            "default" | "safe" => {
+                                checks.extend(DEFAULT_CHECKS);
+                                continue;
                             }
-                            "ssh-greeting" => {
-                                checks.insert(Check::SshGreeting);
-                            }
-                            "default" | "safe" => checks.extend(DEFAULT_CHECKS),
                             _ => return Err(format!("unknown inventory check {script:?}")),
-                        }
+                        };
+                        checks.insert(check);
                     }
                 }
                 _ => return Err(format!("unknown scan option {flag:?}")),
@@ -160,7 +166,12 @@ pub fn takes_value(flag: &str) -> bool {
     )
 }
 
-const DEFAULT_CHECKS: [Check; 2] = [Check::HttpHeaders, Check::SshGreeting];
+const DEFAULT_CHECKS: [Check; 4] = [
+    Check::HttpHeaders,
+    Check::SshGreeting,
+    Check::HttpTitle,
+    Check::SslCert,
+];
 
 fn set_once<T>(slot: &mut Option<T>, value: T, flag: &str) -> Result<(), String> {
     if slot.is_some() {
@@ -369,5 +380,33 @@ mod tests {
         assert_eq!(options.udp, [53, 123, 5060]);
         assert!(options.version && options.os && options.traceroute);
         assert_eq!(options.checks, DEFAULT_CHECKS);
+    }
+
+    #[test]
+    fn inventory_selectors_deduplicate_aliases_and_preserve_explicit_checks() {
+        let flags = [
+            "--script=banner,http-headers,http-title",
+            "--script",
+            "ssl-cert,http-server-header,banner",
+            "-sC",
+        ];
+        let options = Options::parse(&flags.map(str::to_owned)).unwrap();
+        assert_eq!(
+            options.checks,
+            [
+                Check::HttpHeaders,
+                Check::Banner,
+                Check::HttpTitle,
+                Check::SslCert
+            ]
+        );
+        assert_eq!(
+            Options::parse(&["--script=default,safe,http-server-header".into()])
+                .unwrap()
+                .checks,
+            DEFAULT_CHECKS
+        );
+        assert!(Options::parse(&["--script=*.nse".into()]).is_err());
+        assert!(Options::parse(&["--script-args=key=value".into()]).is_err());
     }
 }

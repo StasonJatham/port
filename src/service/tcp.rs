@@ -1,4 +1,4 @@
-use super::{GREETING_WAIT, clean, observed};
+use super::{GREETING_WAIT, clean, observed, printable_banner, with_banner};
 use crate::report::{Confidence, Service};
 use crate::service_rules::RuleSet;
 use std::io;
@@ -17,9 +17,10 @@ pub(super) async fn identify(
     mut stream: BufReader<TcpStream>,
     port: u16,
     rules: Option<&RuleSet>,
+    banner: bool,
 ) -> io::Result<Option<Service>> {
     match port {
-        3306 | 3307 => mysql(&mut stream, rules).await,
+        3306 | 3307 => mysql(&mut stream, rules, port, banner).await,
         6379 => redis(&mut stream).await,
         11211 => memcached(&mut stream).await,
         _ => Ok(None),
@@ -110,23 +111,31 @@ fn mail_protocol(line: &str) -> Option<&'static str> {
 async fn mysql(
     stream: &mut BufReader<TcpStream>,
     rules: Option<&RuleSet>,
+    port: u16,
+    banner: bool,
 ) -> io::Result<Option<Service>> {
     let mut packet = [0; 516];
     stream.read_exact(&mut packet[..4]).await?;
     let size = u32::from_le_bytes([packet[0], packet[1], packet[2], 0]) as usize;
-    if packet[3] != 0 || !(1..=512).contains(&size) || (rules.is_none() && size < 17) {
+    if packet[3] != 0 || !(1..=512).contains(&size) || (!banner && rules.is_none() && size < 17) {
         return Ok(None);
     }
     let packet = &mut packet[..4 + size];
     stream.read_exact(&mut packet[4..]).await?;
     let hint = rules.and_then(|rules| rules.identify_tcp(packet));
-    if hint
+    let service = if hint
         .as_ref()
         .is_some_and(|service| service.confidence == Confidence::Observed)
     {
-        return Ok(hint);
-    }
-    Ok(mysql_banner(&packet[4..]).or(hint))
+        hint
+    } else {
+        mysql_banner(&packet[4..]).or(hint)
+    };
+    Ok(with_banner(
+        service,
+        port,
+        banner.then(|| printable_banner(packet)).flatten(),
+    ))
 }
 
 fn mysql_banner(body: &[u8]) -> Option<Service> {
@@ -283,7 +292,7 @@ mod tests {
         };
         let client = async {
             let stream = TcpStream::connect(address).await.unwrap();
-            mysql(&mut BufReader::new(stream), Some(&rules))
+            mysql(&mut BufReader::new(stream), Some(&rules), 3306, false)
                 .await
                 .unwrap()
                 .unwrap()

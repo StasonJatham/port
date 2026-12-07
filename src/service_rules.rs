@@ -198,6 +198,7 @@ impl Rule {
                 .filter(|value| valid_cpe(value))
                 .map(|value| format!("cpe:/{value}"))
                 .collect(),
+            ..ServiceFingerprint::default()
         };
         let has_fingerprint = fingerprint.info.is_some()
             || fingerprint.hostname.is_some()

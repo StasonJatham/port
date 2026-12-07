@@ -65,6 +65,12 @@ pub struct Service {
     pub fingerprint: Option<Box<ServiceFingerprint>>,
 }
 
+impl Service {
+    pub(crate) fn fingerprint_mut(&mut self) -> &mut ServiceFingerprint {
+        self.fingerprint.get_or_insert_with(Default::default)
+    }
+}
+
 #[derive(Clone, Debug, Default, Serialize)]
 pub struct ServiceFingerprint {
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -77,6 +83,28 @@ pub struct ServiceFingerprint {
     pub device: Option<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub cpes: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub banner: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub http_title: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tls_certificate: Option<TlsCertificate>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct TlsCertificate {
+    pub sha256: String,
+    pub verified: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub subject: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub issuer: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub not_before: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub not_after: Option<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub sans: Vec<String>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -267,6 +295,8 @@ impl ScanReport {
                     ("Hostname", fingerprint.hostname.as_deref()),
                     ("Service OS", fingerprint.os.as_deref()),
                     ("Device", fingerprint.device.as_deref()),
+                    ("Banner", fingerprint.banner.as_deref()),
+                    ("HTTP title", fingerprint.http_title.as_deref()),
                 ] {
                     if let Some(value) = value {
                         writeln!(out, "  {label}  {}", display_safe(value))?;
@@ -274,6 +304,21 @@ impl ScanReport {
                 }
                 for cpe in &fingerprint.cpes {
                     writeln!(out, "  CPE  {}", display_safe(cpe))?;
+                }
+                if let Some(certificate) = &fingerprint.tls_certificate {
+                    for (label, value) in [
+                        ("Certificate subject", certificate.subject.as_deref()),
+                        ("Certificate issuer", certificate.issuer.as_deref()),
+                        ("Certificate not before", certificate.not_before.as_deref()),
+                        ("Certificate not after", certificate.not_after.as_deref()),
+                    ] {
+                        if let Some(value) = value {
+                            writeln!(out, "  {label}  {}", display_safe(value))?;
+                        }
+                    }
+                    for san in &certificate.sans {
+                        writeln!(out, "  Certificate alternative name  {}", display_safe(san))?;
+                    }
                 }
             }
         }

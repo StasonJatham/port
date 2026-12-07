@@ -145,6 +145,19 @@ Five alternating pairs per output mode compared `2ffd3cc` with the passive rule 
 
 Median peak RSS grew by 0.58 MiB in all-ports JSON. The finding layout has an extra optional metadata pointer, so retaining every closed port exposes that cost. Timing reflects five samples per build per output mode.
 
+## Inventory check discovery control
+
+The build with HTTP title, banner, and certificate checks was compared with `9b61516` on macOS ARM. Startup used 21 alternating `--version` pairs. A seven-pair confirmation used `--json --open -sT -p-` against the loopback fixture. Software identification and inventory checks were disabled in the measured scans. Both full-range series, the initial five pairs and the seven-pair confirmation, matched the reference open set in all 24 runs.
+
+| Workload | Build | Median wall | p95 wall | Median CPU | Median peak RSS |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Startup | Baseline | 2.648 ms | 2.886 ms | 1.673 ms | 2.02 MiB |
+| Startup | Inventory checks | 2.680 ms | 2.902 ms | 1.697 ms | 2.08 MiB |
+| Full TCP range | Baseline | 0.729 s | 1.160 s | 0.722 s | 3.05 MiB |
+| Full TCP range | Inventory checks | 0.738 s | 0.832 s | 0.722 s | 3.19 MiB |
+
+The initial five pairs measured 0.710 s and 0.761 s median wall times for the baseline and inventory builds respectively. The confirmation showed a 9 ms median wall difference and nearly identical median CPU time. The executable grew from 3,447,344 to 3,996,208 bytes.
+
 ## Reproduce locally
 
 Start the four loopback listeners and run the standalone executables with their working directories free of scan configuration overrides. The Naabu run used an empty YAML configuration file. Rotate the command order between rounds and compare the reported open ports to the independent reference.

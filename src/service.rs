@@ -1,5 +1,5 @@
 use crate::options::Check;
-use crate::report::{Confidence, Service};
+use crate::report::{Confidence, Protocol, Service, hint as port_hint};
 use crate::service_rules::RuleSet;
 use sha2::{Digest, Sha256};
 use std::io;
@@ -13,6 +13,8 @@ use tokio::net::TcpStream;
 use tokio::time::timeout;
 use tokio_native_tls::{TlsConnector, TlsStream, native_tls};
 
+mod certificate;
+mod http_title;
 mod tcp;
 mod udp;
 
@@ -22,6 +24,13 @@ const SERVICE_DEADLINE: Duration = Duration::from_secs(2);
 const GREETING_WAIT: Duration = Duration::from_millis(150);
 const GREETING_BYTES: u64 = 512;
 const HEADER_BYTES: u64 = 8192;
+const TITLE_DEADLINE: Duration = Duration::from_millis(250);
+
+#[derive(Clone, Copy)]
+enum HttpProbe {
+    Head,
+    Title,
+}
 
 pub(crate) async fn identify(
     address: SocketAddr,
@@ -30,25 +39,37 @@ pub(crate) async fn identify(
     checks: &[Check],
     rules: Option<&RuleSet>,
 ) -> io::Result<Option<Service>> {
-    let headers = version || checks.contains(&Check::HttpHeaders);
-    let greetings = version || checks.contains(&Check::SshGreeting);
+    let http = if checks.contains(&Check::HttpTitle) {
+        Some(HttpProbe::Title)
+    } else if version || checks.contains(&Check::HttpHeaders) {
+        Some(HttpProbe::Head)
+    } else {
+        None
+    };
+    let certificate = checks.contains(&Check::SslCert);
+    let grab_banner = checks.contains(&Check::Banner);
+    let greetings = version || grab_banner || checks.contains(&Check::SshGreeting);
     let mut hint = None;
-    timeout(SERVICE_DEADLINE, async {
+    let mut captured_banner = None;
+    let service = timeout(SERVICE_DEADLINE, async {
         let host = safe_host(host, address.ip());
         match address.port() {
-            443 | 8443 | 9443 if headers => return identify_tls(address, &host, true).await,
-            465 | 636 | 853 | 993 | 995 if version => {
-                return identify_tls(address, &host, false).await;
+            443 | 8443 | 9443 if http.is_some() || certificate => {
+                return identify_tls(address, &host, http, certificate).await;
+            }
+            465 | 636 | 853 | 993 | 995 if version || certificate => {
+                return identify_tls(address, &host, None, certificate).await;
             }
             _ => {}
         }
 
-        let http = headers
-            && matches!(
+        let http = http.filter(|_| {
+            matches!(
                 address.port(),
                 80 | 3000 | 5000 | 8000 | 8008 | 8080 | 8081 | 8888
-            );
-        if !http && !greetings {
+            )
+        });
+        if http.is_none() && !greetings {
             return Ok(None);
         }
         let Some(stream) = open(address).await? else {
@@ -56,7 +77,7 @@ pub(crate) async fn identify(
         };
         let mut stream = BufReader::new(stream);
         if version && tcp::has_check(address.port()) {
-            return Ok(tcp::identify(stream, address.port(), rules)
+            return Ok(tcp::identify(stream, address.port(), rules, grab_banner)
                 .await
                 .ok()
                 .flatten());
@@ -65,10 +86,13 @@ pub(crate) async fn identify(
         let mut http_prefix: &[u8] = &[];
         if greetings {
             let mut limited = (&mut stream).take(GREETING_BYTES);
-            let line = if let Some(rules) = rules {
+            let line = if rules.is_some() || grab_banner {
                 let _ = timeout(GREETING_WAIT, limited.read_to_end(&mut banner)).await;
                 if !banner.is_empty() {
-                    hint = rules.identify_tcp(&banner);
+                    hint = rules.and_then(|rules| rules.identify_tcp(&banner));
+                    if grab_banner {
+                        captured_banner = printable_banner(&banner);
+                    }
                 }
                 if hint
                     .as_ref()
@@ -93,17 +117,43 @@ pub(crate) async fn identify(
                 return Ok(Some(service));
             }
         }
-        if http {
-            return Ok(read_http(stream, address, &host, "http", http_prefix)
-                .await
-                .ok()
-                .flatten()
-                .or_else(|| hint.take()));
+        if let Some(probe) = http {
+            return Ok(
+                read_http(stream, address, &host, "http", http_prefix, probe)
+                    .await
+                    .ok()
+                    .flatten()
+                    .or_else(|| hint.take()),
+            );
         }
         Ok(hint.take())
     })
     .await
-    .unwrap_or(Ok(hint))
+    .unwrap_or(Ok(hint))?;
+    Ok(with_banner(service, address.port(), captured_banner))
+}
+
+fn printable_banner(bytes: &[u8]) -> Option<String> {
+    let mut banner = String::new();
+    for &byte in bytes {
+        let escaped = std::ascii::escape_default(byte);
+        if banner.len() + escaped.len() > 256 {
+            break;
+        }
+        banner.extend(escaped.map(char::from));
+    }
+    (!banner.is_empty()).then_some(banner)
+}
+
+fn with_banner(service: Option<Service>, port: u16, banner: Option<String>) -> Option<Service> {
+    let Some(banner) = banner else {
+        return service;
+    };
+    let mut service = service
+        .or_else(|| port_hint(Protocol::Tcp, port))
+        .unwrap_or_else(|| observed("unknown", "Unsolicited TCP banner".into()));
+    service.fingerprint_mut().banner = Some(banner);
+    Some(service)
 }
 
 async fn open(address: SocketAddr) -> io::Result<Option<TcpStream>> {
@@ -209,12 +259,20 @@ async fn read_http(
     host: &str,
     name: &str,
     prefix: &[u8],
+    probe: HttpProbe,
 ) -> io::Result<Option<Service>> {
     let authority = match host.parse::<IpAddr>() {
         Ok(ip) => SocketAddr::new(ip, address.port()).to_string(),
         Err(_) => format!("{host}:{}", address.port()),
     };
-    let request = format!("HEAD / HTTP/1.1\r\nHost: {authority}\r\nConnection: close\r\n\r\n");
+    let request = match probe {
+        HttpProbe::Head => {
+            format!("HEAD / HTTP/1.1\r\nHost: {authority}\r\nConnection: close\r\n\r\n")
+        }
+        HttpProbe::Title => format!(
+            "GET / HTTP/1.1\r\nHost: {authority}\r\nAccept-Encoding: identity\r\nConnection: close\r\n\r\n"
+        ),
+    };
     stream.write_all(request.as_bytes()).await?;
     stream.flush().await?;
     let mut buffer = prefix.chain(stream).take(HEADER_BYTES);
@@ -225,10 +283,20 @@ async fn read_http(
             return Ok(None);
         }
         if response.ends_with(b"\r\n\r\n") || response.ends_with(b"\n\n") {
-            let Some((code, service)) = parse_http(&response, name) else {
+            let Some((code, mut service)) = parse_http(&response, name) else {
                 return Ok(None);
             };
             if code == 101 || code >= 200 {
+                if matches!(probe, HttpProbe::Title)
+                    && (200..300).contains(&code)
+                    && let Ok(Some(title)) = timeout(
+                        TITLE_DEADLINE,
+                        http_title::read_title(buffer.into_inner(), &response),
+                    )
+                    .await
+                {
+                    service.fingerprint_mut().http_title = Some(title);
+                }
                 return Ok(Some(service));
             }
             response.clear();
@@ -302,26 +370,42 @@ async fn connect_tls(
     Ok(connector.connect(host, stream).await.ok())
 }
 
-async fn identify_tls(address: SocketAddr, host: &str, http: bool) -> io::Result<Option<Service>> {
-    if http
+async fn identify_tls(
+    address: SocketAddr,
+    host: &str,
+    http: Option<HttpProbe>,
+    certificate: bool,
+) -> io::Result<Option<Service>> {
+    if (http.is_some() || certificate)
         && let Some(stream) = timeout(Duration::from_secs(1), connect_tls(address, host, true))
             .await
             .unwrap_or(Ok(None))?
     {
-        let metadata = tls_metadata(&stream, true);
+        let metadata = tls_metadata(&stream, true, certificate);
+        let Some(probe) = http else {
+            return Ok(metadata);
+        };
         return Ok(
             match timeout(
                 Duration::from_millis(750),
-                read_http(BufReader::new(stream), address, host, "https", &[]),
+                read_http(BufReader::new(stream), address, host, "https", &[], probe),
             )
             .await
             {
                 Ok(Ok(Some(mut service))) => {
-                    if let Some(certificate) = metadata.and_then(|tls| tls.evidence)
-                        && let Some(headers) = &mut service.evidence
-                    {
-                        headers.push_str(" | ");
-                        headers.push_str(&certificate);
+                    if let Some(tls) = metadata {
+                        if let Some(evidence) = tls.evidence
+                            && let Some(headers) = &mut service.evidence
+                        {
+                            headers.push_str(" | ");
+                            headers.push_str(&evidence);
+                        }
+                        if let Some(certificate) = tls
+                            .fingerprint
+                            .and_then(|fingerprint| fingerprint.tls_certificate)
+                        {
+                            service.fingerprint_mut().tls_certificate = Some(certificate);
+                        }
                     }
                     Some(service)
                 }
@@ -332,17 +416,23 @@ async fn identify_tls(address: SocketAddr, host: &str, http: bool) -> io::Result
 
     Ok(connect_tls(address, host, false)
         .await?
-        .and_then(|stream| tls_metadata(&stream, false)))
+        .and_then(|stream| tls_metadata(&stream, false, certificate)))
 }
 
-fn tls_metadata(stream: &TlsStream<TcpStream>, verified: bool) -> Option<Service> {
+fn tls_metadata(stream: &TlsStream<TcpStream>, verified: bool, describe: bool) -> Option<Service> {
     let certificate = stream.get_ref().peer_certificate().ok()??;
-    let hash = Sha256::digest(certificate.to_der().ok()?);
+    let der = certificate.to_der().ok()?;
+    let sha256 = format!("{:x}", Sha256::digest(&der));
     let trust = if verified { "verified" } else { "unverified" };
-    Some(observed(
+    let mut service = observed(
         "tls",
-        format!("Peer certificate SHA-256 {hash:x} ({trust})"),
-    ))
+        format!("Peer certificate SHA-256 {sha256} ({trust})"),
+    );
+    if describe {
+        service.fingerprint_mut().tls_certificate =
+            Some(certificate::describe(&der, sha256, verified));
+    }
+    Some(service)
 }
 
 #[cfg(test)]
@@ -425,11 +515,57 @@ match example m|^\x00\xffhello\r\nVersion ([0-9.]+)$| v/$1/",
             "localhost",
             "http",
             b"HTTP/1.1 103 Early Hints\r\n",
+            HttpProbe::Head,
         )
         .await
         .unwrap()
         .unwrap();
         assert_eq!(service.version.as_deref(), Some("1.5"));
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn http_title_and_server_version_share_one_get_request() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut stream = BufReader::new(stream);
+            let mut request = Vec::new();
+            while !request.ends_with(b"\r\n\r\n") {
+                assert!(stream.read_until(b'\n', &mut request).await.unwrap() > 0);
+            }
+            assert!(request.starts_with(b"GET / HTTP/1.1\r\n"));
+            assert!(
+                request
+                    .windows(b"Accept-Encoding: identity".len())
+                    .any(|bytes| bytes == b"Accept-Encoding: identity")
+            );
+            let body = b"<html><head><TITLE>Edge &amp; Lab</TITLE></head></html>";
+            let header = format!(
+                "HTTP/1.1 200 OK\r\nServer: example/2.0\r\nContent-Type: text/html\r\nContent-Length: {}\r\n\r\n",
+                body.len()
+            );
+            stream.write_all(header.as_bytes()).await.unwrap();
+            stream.write_all(body).await.unwrap();
+        });
+        let client = TcpStream::connect(address).await.unwrap();
+        let service = read_http(
+            BufReader::new(client),
+            address,
+            "localhost",
+            "http",
+            &[],
+            HttpProbe::Title,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(service.version.as_deref(), Some("2.0"));
+        assert_eq!(
+            service.fingerprint.unwrap().http_title.as_deref(),
+            Some("Edge & Lab")
+        );
         server.await.unwrap();
     }
 }

@@ -36,6 +36,8 @@ port -sT -sU -p T:8080,U:53 --json 127.0.0.1
 
 Run `port --help` for the full menu. Use `-p-` to select all 65,535 ports, `-sV` for service identification, `-sC` for built-in read-only checks, and `-O` for TCP fingerprints and OS hints. [Agent skill and CLI reference](.agents/skills/port/SKILL.md)
 
+Select individual inventory checks with `--script`, such as `banner`, `http-title`, `http-server-header`, or `ssl-cert`.
+
 ### API
 
 Start the API with an explicit target allowlist.

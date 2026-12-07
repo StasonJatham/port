@@ -22,12 +22,20 @@ port --details -p http,https -oJ inventory.json 127.0.0.1
 | Select ports | `-p` accepts numbers, common service names, and ranges. A `T:` or `U:` selector applies to the following ports until a new selector. `-p-` checks 1–65,535 on the selected protocols. `--exclude-ports` omits a selection. The defaults are 34 TCP and 12 UDP ports. |
 | Select transport | `-sT` uses unprivileged TCP connect and is the default. `-sU` selects UDP. Pass both to scan both protocols. `-6` selects IPv6. `-n` and `-Pn` are accepted since reverse DNS and host discovery are already disabled. |
 | Identify services | `-sV` enables service identification and version evidence. Supported checks include SSH and other greetings, HTTP response headers and TLS peer fingerprints on selected ports, MySQL, MariaDB, Redis, and Memcached. UDP supports DNS on 53, NTP on 123, and read-only SIP OPTIONS on 5060 (`-sU -sV -p sip`). |
-| Run inventory checks | Use `-sC` for the default read-only checks or `--script` to select comma-separated built-in `http-headers`, `ssh-greeting`, `default`, and `safe` checks. `--details` combines service identification with the default checks. |
+| Run inventory checks | Use `-sC` for the default read-only checks. `--script` accepts comma-separated `banner`, `http-title`, `http-server-header`, `ssl-cert`, `http-headers`, `ssh-greeting`, `default`, and `safe` selectors. `--details` combines service identification with the default checks. |
 | Add host context | `-O` reports a service-derived OS hint and, where available, a kernel TCP fingerprint from one established connection per address. The fingerprint includes the port, send MSS, timestamps, and negotiated SACK and window scale where available. `--traceroute` uses the operating system's route utility. `-A` combines service identification, default checks, OS diagnostics, and traceroute. |
 | Control scan timing | `--tcp-timeout` and `--udp-timeout` take a duration in `ms`, `s`, or `m`, with bare numbers in milliseconds. Defaults are 500 ms TCP and 300 ms UDP per attempt. `--max-retries` retries timed-out discovery probes. `--max-rate` caps discovery starts per second across both protocols. |
 | Read and save results | `--json` writes JSON to stdout. `-oJ <file>` writes JSON and `-oN <file>` writes native text. `--open` restricts the report to confirmed open ports. `--plain` disables the live terminal view. |
 
 For automation, check the exit code and `status` and compare `coverage.completed` with `coverage.total`. Preserve the address, protocol, and reason when reporting a finding. TCP timeouts are inconclusive. UDP silence can be `open|filtered`. Only a finding with `state: open` confirms an open port. A service with `confidence: hint` carries less evidence than `observed`.
+
+### Built-in inventory checks
+
+- `banner` records unsolicited TCP bytes as an escaped string. It uses the existing 150 ms, 512-byte limit on generic TCP ports and can report the initial MySQL packet during service identification. [Nmap banner reference](https://nmap.org/nsedoc/scripts/banner.html)
+- `http-server-header` and `http-headers` read the `Server` header on recognized HTTP and HTTPS ports. `http-title` uses one `GET /` on the pinned endpoint and returns the title alongside the server evidence. The body reader supports identity-encoded UTF-8 or US-ASCII HTML with content-length, close-delimited, or chunked framing, and reads up to 16 KiB of body data. [Nmap server header reference](https://nmap.org/nsedoc/scripts/http-server-header.html) · [Nmap HTTP title reference](https://nmap.org/nsedoc/scripts/http-title.html)
+- `ssl-cert` reports the peer certificate SHA-256 digest, native TLS verification status, subject, issuer, UTC validity dates, and bounded DNS and IP subject alternative names on recognized TLS ports. On an unverified connection, collection stops at certificate metadata. [Nmap certificate reference](https://nmap.org/nsedoc/scripts/ssl-cert.html)
+
+The default set used by `-sC`, `--script default`, and `--script safe` includes HTTP headers and titles, SSH greetings, and TLS certificates. Select `banner` explicitly. JSON places the optional results in `service.fingerprint.banner`, `service.fingerprint.http_title`, and `service.fingerprint.tls_certificate`.
 
 ### Passive service match files
 

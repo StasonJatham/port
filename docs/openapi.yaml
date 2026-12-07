@@ -160,6 +160,7 @@ components:
             Individual CLI tokens. Supported scan options include `-p`, `-p-`,
             `--exclude-ports`, `-sT`, `-sU`, `-6`, `-sV`, `-sC`,
             `--script` for built-in inventory checks, `--details`, and `--open`.
+            Explicit check names include `banner`, `http-title`, `http-server-header`, and `ssl-cert`.
             `--tcp-timeout`, `--udp-timeout`, `--max-retries`, and `--max-rate`
             control discovery. `-O` adds TCP fingerprints and service-derived OS hints, `--traceroute`
             adds route diagnostics, and `-A` combines these with service checks.
@@ -264,7 +265,7 @@ components:
             evidence: {type: string}
             fingerprint:
               type: object
-              description: Optional metadata supplied by a passive service match rule.
+              description: Optional metadata supplied by a passive match rule or built-in inventory check.
               properties:
                 info: {type: string}
                 hostname: {type: string}
@@ -273,6 +274,22 @@ components:
                 cpes:
                   type: array
                   items: {type: string}
+                banner: {type: string, maxLength: 256, description: Escaped unsolicited TCP banner.}
+                http_title: {type: string, maxLength: 256}
+                tls_certificate:
+                  type: object
+                  required: [sha256, verified]
+                  properties:
+                    sha256: {type: string, pattern: '^[a-f0-9]{64}$'}
+                    verified: {type: boolean, description: The native TLS handshake verified the certificate and target name.}
+                    subject: {type: string}
+                    issuer: {type: string}
+                    not_before: {type: string, format: date-time}
+                    not_after: {type: string, format: date-time}
+                    sans:
+                      type: array
+                      maxItems: 32
+                      items: {type: string}
     Error:
       type: object
       required: [message]
