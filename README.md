@@ -41,7 +41,7 @@ port -sC --http-ports 8080 -p 8080 --json 127.0.0.1
 
 Version detection defaults to intensity 9 (`--version-all`). TCP prioritizes the probes registered for each open port, then tries other reviewed probes by rarity. UDP selects reviewed probes by upstream port registrations and uses their fallback rules to identify replies. Below intensity 9, a `softmatch` narrows follow-up probes to those that can identify the tentative service. Unidentified open TCP and UDP endpoints can receive a service-name hint from the full cached upstream catalog. [Nmap probe selection](https://nmap.org/book/vscan-fileformat.html)
 
-`port update` refreshes all upstream data and the reviewed NSE script. It installs the complete service-name, service-probe, and OS-reference files from one Nmap revision and prints the path to a JSON coverage report with digests, record counts, and live inventory omissions. Each scan keeps its starting revision through completion. Live requests use reviewed upstream payloads, and archived rules can supply response matches through upstream fallbacks. [Nmap data](https://github.com/nmap/nmap)
+`port update` publishes the complete service-name, service-probe, and OS-reference files together with the reviewed NSE script. Each scan uses one verified cache generation throughout. The update prints the path to its coverage report, including upstream revisions, digests, record counts, and live inventory omissions. Live requests use reviewed upstream payloads, and archived rules can supply response matches through upstream fallbacks. [Nmap data](https://github.com/nmap/nmap)
 
 `-sC` and `--script http-title` run the reviewed upstream NSE script in Port using the HTTP response it already collected. Port caches the exact reviewed script revision and verifies its SHA-256 digest. Redirect locations are reported in the script results. [Nmap http-title](https://nmap.org/nsedoc/scripts/http-title.html)
 
@@ -53,7 +53,7 @@ The live view and default text report show confirmed open and closed ports. Use 
 
 `-O` reports the local OS on loopback. For other hosts it uses OS names and unambiguous operating-system CPEs from observed service fingerprints. The result is `unknown` when the service evidence is missing or conflicting. Port records TCP socket characteristics separately. `nmap_os_reference` lists the published vendors and device types for a recognized family. [Nmap OS database format](https://nmap.org/book/osdetect-fingerprint-format.html)
 
-`port match-os fingerprint.txt` or `port match-os scan.xml` compares a saved Nmap IPv4 subject against upstream reference weights and prints JSON. XML input must contain one host and one OS fingerprint. The command works offline with a cached catalog. Sparse, ambiguous, and IPv6 subjects return `unknown`. A reference label describes the matched network stack. Use guest inventory to verify the installed OS release. [Nmap OS database format](https://nmap.org/book/osdetect-fingerprint-format.html)
+`port match-os fingerprint.txt` or `port match-os scan.xml` compares a saved Nmap IPv4 subject against upstream reference weights and prints JSON. Pass up to 16 files for an ordered JSON array. Each XML file must contain one host and one OS fingerprint. The report includes up to five ranked family candidates when enough comparable evidence is available. Sparse, ambiguous, and IPv6 subjects return `unknown`. The command works offline with a cached catalog. A reference label describes the matched network stack. Use guest inventory to verify the installed OS release. [Nmap OS database format](https://nmap.org/book/osdetect-fingerprint-format.html)
 
 ### Nmap reports
 
@@ -85,11 +85,13 @@ curl -fsS 'http://127.0.0.1:8080/v1/scans/SCAN_ID'
 
 Poll `GET /v1/scans/{id}` for status, coverage, and current findings. `DELETE /v1/scans/{id}` requests cancellation. Equivalent requests share an active job and reuse the newest completed result for up to 30 minutes. Add `"ignore_cache": true` to the POST body to request a fresh scan. [OpenAPI spec](docs/openapi.yaml) · [Rust web UI example](examples/web-ui/README.md)
 
-Each snapshot includes `stats` with elapsed time, phase durations, scan rate, outcome counts, process CPU time, peak resident memory, and probe traffic. `port_timings` gives discovery duration, attempts, and separate TCP service timing when available. Traffic measures socket data from TCP service probes and UDP discovery. [Metrics schema](docs/openapi.yaml)
+Submit one saved Nmap subject as `{"fingerprint":"..."}` to `POST /v1/os/match`. It returns the same JSON as `port match-os` using the installed catalog. [OS matching endpoint](docs/openapi.yaml)
+
+Each snapshot includes `stats` with elapsed time, phase durations, scan rate, outcome counts, process CPU time, peak resident memory, and probe traffic. `port_timings` gives discovery duration and attempts plus separate timing for TCP service probes or completed UDP response matching when available. Traffic measures socket data from TCP service probes and UDP discovery. [Metrics schema](docs/openapi.yaml)
 
 ## Benchmarks
 
-The current catalog build completed the matched detailed TCP inventory in 2.455 s, versus 14.244 s for Nmap and 12.496 s for RustScan with its Nmap follow-up. [Catalog rollout benchmarks and coverage checks](docs/BENCHMARKS.md#revision-pinned-nmap-catalog-rollout)
+See the latest matched TCP discovery and service inventory results for wall time, CPU time, peak memory, and coverage. [Benchmark results](docs/BENCHMARKS.md)
 
 These Apple M4 measurements cover discovery and service identification. [Methods, versions, and results](docs/BENCHMARKS.md)
 

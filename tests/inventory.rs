@@ -108,6 +108,60 @@ fn local_api_accepts_a_target_without_a_startup_allowlist() {
 }
 
 #[test]
+fn saved_os_api_uses_the_cli_matcher() {
+    let binary = env!("CARGO_BIN_EXE_port");
+    let cache = tempfile::tempdir().unwrap();
+    std::fs::write(
+        cache.path().join("nmap-os-db"),
+        "MatchPoints\nSEQ(SP=100)\nOPS(O1=80)\nWIN(W1=80)\n\nFingerprint Fixture\nClass Vendor | Linux | 1 | server\nSEQ(SP=15)\nOPS(O1=M180)\nWIN(W1=8000)\n",
+    )
+    .unwrap();
+    let (_server, scans) = Server::start(
+        Command::new(binary)
+            .env("PORT_CACHE_DIR", cache.path())
+            .args(["serve", "--bind", "127.0.0.1:0"]),
+    );
+    let endpoint = scans.strip_suffix("/scans").unwrap().to_owned() + "/os/match";
+    let agent = ureq::Agent::config_builder()
+        .proxy(None)
+        .http_status_as_error(false)
+        .timeout_global(Some(Duration::from_secs(3)))
+        .build()
+        .new_agent();
+    let source = r#"<osfingerprint fingerprint="SCAN(E=4)SEQ(SP=15)OPS(O1=M180)WIN(W1=8000)"/>"#;
+    let mut cli = Command::new(binary)
+        .env("PORT_CACHE_DIR", cache.path())
+        .args(["match-os", "-"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    cli.stdin
+        .take()
+        .unwrap()
+        .write_all(source.as_bytes())
+        .unwrap();
+    let output = cli.wait_with_output().unwrap();
+    assert!(output.status.success());
+    let expected: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(expected["family"], "Linux");
+    assert_eq!(expected["candidates"][0]["reference"], "Fixture");
+    assert_eq!(
+        request(&agent, "POST", &endpoint, json!({"fingerprint": source})),
+        (200, expected)
+    );
+    assert_eq!(
+        request(&agent, "POST", &endpoint, json!({"fingerprint": "invalid"})).0,
+        400
+    );
+    std::fs::write(cache.path().join("nmap-os-db"), "invalid").unwrap();
+    assert_eq!(
+        request(&agent, "POST", &endpoint, json!({"fingerprint": source})).0,
+        503
+    );
+}
+
+#[test]
 fn cli_text_displays_confirmed_states_and_can_show_uncertain_results() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let transient = TcpListener::bind("127.0.0.1:0").unwrap();

@@ -278,9 +278,13 @@ impl Options {
     }
 
     pub fn update_catalogs() -> io::Result<(usize, usize)> {
+        Self::update_catalogs_with_report()
+            .map(|(imported, unsupported, _)| (imported, unsupported))
+    }
+
+    pub fn update_catalogs_with_report() -> io::Result<(usize, usize, PathBuf)> {
         let cache = Self::service_match_cache()
             .ok_or_else(|| invalid("could not find the Nmap catalog cache directory"))?;
-        nse::Script::update()?;
         catalog::update(&cache)
     }
 
@@ -968,11 +972,12 @@ impl Rule {
             .trim_start()
             .split_once(char::is_whitespace)
             .ok_or_else(syntax_error)?;
-        if name.is_empty()
-            || name.len() > 32
-            || !name
+        let service = name.strip_prefix("ssl/").unwrap_or(name);
+        if service.is_empty()
+            || service.len() > 32
+            || !service
                 .bytes()
-                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
         {
             return Err(invalid("invalid service name"));
         }
@@ -1128,19 +1133,24 @@ fn valid_cpe_part(value: &str) -> bool {
 
 fn valid_cpe(value: &str) -> bool {
     let mut components = value.split(':');
-    if !matches!(components.next(), Some("a" | "o" | "h")) {
+    let part = components.next();
+    if !matches!(part, Some("a" | "o" | "h")) {
         return false;
     }
-    let (Some(vendor), Some(product)) = (components.next(), components.next()) else {
+    let Some(vendor) = components.next() else {
         return false;
     };
-    !vendor.is_empty()
-        && !product.is_empty()
-        && [vendor, product]
-            .into_iter()
+    if vendor.is_empty() || !valid_cpe_component(vendor.as_bytes()) {
+        return false;
+    }
+    let Some(product) = components.next() else {
+        return part == Some("h");
+    };
+    !product.is_empty()
+        && std::iter::once(product)
             .chain(components)
             .enumerate()
-            .all(|(index, component)| index < 6 && valid_cpe_component(component.as_bytes()))
+            .all(|(index, component)| index < 5 && valid_cpe_component(component.as_bytes()))
 }
 
 fn valid_cpe_component(mut component: &[u8]) -> bool {
@@ -1271,6 +1281,24 @@ match domain m|^DNS fixture, version ([0-9.]+)| p/Fixture TCP DNS/ v/$1/
             Confidence::Hint
         );
         assert!(RuleSet::parse("Probe TCP example q||".into()).is_err());
+    }
+
+    #[test]
+    fn preserves_qualified_service_names_and_hardware_vendor_cpes() {
+        let source = concat!(
+            "Probe TCP NULL q||\n",
+            "match fixture.323 m|^Device fixture| cpe:/h:example/\n",
+            "match ssl/fixture m|^Secured fixture ([0-9.]+)| v/$1/\n",
+        );
+        let (rules, counts) = import::compile(source, true).unwrap();
+        assert_eq!(counts, (2, 0));
+        let hardware = rules.identify_tcp(b"Device fixture").unwrap();
+        assert_eq!(hardware.name, "fixture.323");
+        assert_eq!(hardware.fingerprint.unwrap().cpes, ["cpe:/h:example"]);
+        let secured = rules.identify_tcp(b"Secured fixture 3.2").unwrap();
+        assert_eq!(secured.name, "ssl/fixture");
+        assert_eq!(secured.version.as_deref(), Some("3.2"));
+        assert!(Rule::parse("match arbitrary/service m|^Fixture|").is_err());
     }
 
     #[test]

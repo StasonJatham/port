@@ -127,6 +127,38 @@ paths:
           $ref: '#/components/responses/UnknownScan'
         '503':
           $ref: '#/components/responses/ShuttingDown'
+  /v1/os/match:
+    post:
+      operationId: matchSavedOs
+      summary: Score a saved Nmap OS fingerprint
+      description: Compares one saved IPv4 subject with the installed upstream weights. Ambiguous, insufficient, and IPv6 subjects return unknown.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [fingerprint]
+              additionalProperties: false
+              properties:
+                fingerprint: {type: string, description: One saved text subject or one-host Nmap XML containing an OS fingerprint.}
+      responses:
+        '200':
+          description: The same result model as port match-os.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/OsMatch'
+        '400':
+          description: Invalid JSON or OS subject.
+        '403':
+          $ref: '#/components/responses/RestrictedOrigin'
+        '409':
+          description: Another offline fingerprint match is active.
+        '413':
+          description: Request body exceeds 16 KiB.
+        '503':
+          description: Matching data is unavailable or the API is shutting down.
 components:
   responses:
     RestrictedOrigin:
@@ -148,6 +180,34 @@ components:
           schema:
             $ref: '#/components/schemas/Error'
   schemas:
+    OsScore:
+      type: object
+      required: [matched_points, compared_points, observed_points, compared_groups]
+      properties:
+        matched_points: {type: integer, minimum: 0}
+        compared_points: {type: integer, minimum: 0}
+        observed_points: {type: integer, minimum: 0}
+        compared_groups: {type: integer, minimum: 0}
+    OsMatch:
+      type: object
+      required: [family, evidence]
+      properties:
+        family: {type: string}
+        evidence: {type: string}
+        reference: {type: string}
+        score:
+          $ref: '#/components/schemas/OsScore'
+        candidates:
+          type: array
+          maxItems: 5
+          items:
+            type: object
+            required: [family, reference, score]
+            properties:
+              family: {type: string}
+              reference: {type: string}
+              score:
+                $ref: '#/components/schemas/OsScore'
     ScanRequest:
       type: object
       additionalProperties: false
@@ -210,7 +270,7 @@ components:
       required: [elapsed_us, discovery_us, service_us, diagnostics_us, discovery_ports_per_second, outcomes, process_cpu_us, process_peak_rss_bytes, probe_bytes_sent, probe_bytes_received, probe_bytes_per_second]
       properties:
         elapsed_us: {type: integer, minimum: 0, description: Scan wall time in microseconds.}
-        discovery_us: {type: [integer, 'null'], minimum: 0, description: Discovery phase duration once it ends.}
+        discovery_us: {type: [integer, 'null'], minimum: 0, description: Discovery phase wall time once it ends. Includes any UDP service matching performed during discovery.}
         service_us: {type: [integer, 'null'], minimum: 0, description: TCP service identification phase duration when run.}
         diagnostics_us: {type: [integer, 'null'], minimum: 0, description: Diagnostics phase duration when run.}
         discovery_ports_per_second: {type: number, minimum: 0, description: Average completed endpoints per second of discovery.}
@@ -233,9 +293,9 @@ components:
       properties:
         endpoint: {type: string, description: IP address and port in socket-address format. IPv6 addresses use brackets.}
         protocol: {type: string, enum: [tcp, udp]}
-        discovery_us: {type: integer, minimum: 0, description: Wall time from the first probe attempt through the outcome including retry waits.}
+        discovery_us: {type: integer, minimum: 0, description: Wall time from the first probe attempt through the outcome including retry waits and excluding completed UDP response matching.}
         attempts: {type: integer, minimum: 1}
-        service_us: {type: integer, minimum: 0, description: Time spent identifying a TCP service when a separate service probe ran.}
+        service_us: {type: integer, minimum: 0, description: Time spent in separate TCP service probes or completed UDP response matching.}
     ScanReport:
       type: object
       description: The same report model used by CLI JSON output.

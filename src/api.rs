@@ -17,7 +17,11 @@ use axum::{
     routing::{get, post},
 };
 use serde::{Deserialize, Serialize};
-use tokio::{net::TcpListener, sync::Mutex as AsyncMutex, task::JoinHandle};
+use tokio::{
+    net::TcpListener,
+    sync::{Mutex as AsyncMutex, Semaphore},
+    task::JoinHandle,
+};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
@@ -43,6 +47,12 @@ struct Submission {
     flags: Vec<String>,
     #[serde(default)]
     ignore_cache: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SavedOsSubmission {
+    fingerprint: String,
 }
 
 #[derive(Serialize)]
@@ -258,6 +268,7 @@ struct Api {
     address: SocketAddr,
     shutdown: CancellationToken,
     jobs: Mutex<Jobs>,
+    saved_os_slot: Arc<Semaphore>,
 }
 
 struct FingerprintCache {
@@ -321,10 +332,12 @@ pub async fn serve(bind: SocketAddr, allowed: Vec<IpAddr>) -> io::Result<()> {
         address,
         shutdown: shutdown.clone(),
         jobs: Mutex::new(Jobs::default()),
+        saved_os_slot: Arc::new(Semaphore::new(1)),
     });
     let app = Router::new()
         .route("/v1/scans", post(submit))
         .route("/v1/scans/{id}", get(poll).delete(cancel))
+        .route("/v1/os/match", post(match_saved_os))
         .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
         .layer(middleware::from_fn_with_state(
             Arc::clone(&api),
@@ -411,14 +424,7 @@ async fn submit(
     State(api): State<Arc<Api>>,
     payload: Result<Json<Submission>, JsonRejection>,
 ) -> Result<Response, ApiError> {
-    let Json(body) = payload.map_err(|error| {
-        let status = if error.status() == StatusCode::PAYLOAD_TOO_LARGE {
-            StatusCode::PAYLOAD_TOO_LARGE
-        } else {
-            StatusCode::BAD_REQUEST
-        };
-        ApiError(status, error.body_text())
-    })?;
+    let Json(body) = payload.map_err(json_error)?;
     let options = Options::parse(&body.flags)
         .map_err(|message| ApiError(StatusCode::BAD_REQUEST, message))?;
     let mut request = scan::resolve_target(&body.target, options)
@@ -488,6 +494,51 @@ async fn submit(
     }
     drop(jobs);
     Ok(job.response(status))
+}
+
+fn json_error(error: JsonRejection) -> ApiError {
+    let status = if error.status() == StatusCode::PAYLOAD_TOO_LARGE {
+        StatusCode::PAYLOAD_TOO_LARGE
+    } else {
+        StatusCode::BAD_REQUEST
+    };
+    ApiError(status, error.body_text())
+}
+
+async fn match_saved_os(
+    State(api): State<Arc<Api>>,
+    payload: Result<Json<SavedOsSubmission>, JsonRejection>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let Json(body) = payload.map_err(json_error)?;
+    let slot = Arc::clone(&api.saved_os_slot)
+        .try_acquire_owned()
+        .map_err(|_| {
+            ApiError(
+                StatusCode::CONFLICT,
+                "OS fingerprint matching is already active".into(),
+            )
+        })?;
+    let result = tokio::task::spawn_blocking(move || {
+        let _slot = slot;
+        let matched = Options::match_os_fingerprint(&body.fingerprint)?;
+        serde_json::to_value(matched).map_err(io::Error::other)
+    })
+    .await
+    .map_err(|_| {
+        ApiError(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "OS fingerprint matching failed".into(),
+        )
+    })?
+    .map_err(|error| {
+        let status = if error.kind() == io::ErrorKind::InvalidInput {
+            StatusCode::BAD_REQUEST
+        } else {
+            StatusCode::SERVICE_UNAVAILABLE
+        };
+        ApiError(status, error.to_string())
+    })?;
+    Ok(Json(result))
 }
 
 fn find_job(api: &Api, id: &str) -> Result<Arc<Job>, ApiError> {

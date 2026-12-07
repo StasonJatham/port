@@ -9,6 +9,7 @@ const MIN_POINTS: u32 = 200;
 const MIN_COVERAGE_PERCENT: u32 = 80;
 const MIN_MATCH_PERCENT: f64 = 95.0;
 const MIN_FAMILY_MARGIN: f64 = 5.0;
+const MAX_CANDIDATES: usize = 5;
 
 type Field<'a> = (&'a str, &'a str);
 
@@ -25,6 +26,8 @@ pub(super) struct OsMatch {
     reference: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     score: Option<Score>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    candidates: Vec<OsCandidate>,
 }
 
 impl OsMatch {
@@ -34,8 +37,16 @@ impl OsMatch {
             evidence,
             reference: None,
             score: None,
+            candidates: Vec::new(),
         }
     }
+}
+
+#[derive(Serialize)]
+struct OsCandidate {
+    family: String,
+    reference: String,
+    score: Score,
 }
 
 #[derive(Default, Debug, Clone, Copy, Serialize)]
@@ -199,29 +210,38 @@ impl<'a> Subject<'a> {
         }
 
         let mut ranked: Vec<_> = families.into_values().collect();
-        ranked.sort_unstable_by(|a, b| b.2.compare(a.2));
+        ranked.sort_by(|a, b| b.2.compare(a.2));
         let Some(&(family, name, strongest)) = ranked.first() else {
             return Ok(OsMatch::unknown(
                 "No reference fingerprint covers sufficient observations",
             ));
         };
-        if strongest.percent() < MIN_MATCH_PERCENT {
-            return Ok(OsMatch::unknown(
-                "No sufficiently close IPv4 OS reference match",
-            ));
-        }
-        if ranked
+        let mut result = if strongest.percent() < MIN_MATCH_PERCENT {
+            OsMatch::unknown("No sufficiently close IPv4 OS reference match")
+        } else if ranked
             .get(1)
             .is_some_and(|other| strongest.percent() - other.2.percent() < MIN_FAMILY_MARGIN)
         {
-            return Ok(OsMatch::unknown("Ambiguous IPv4 OS family match"));
-        }
-        Ok(OsMatch {
-            family: family.into(),
-            evidence: "Saved IPv4 subject compared against upstream Nmap MatchPoints",
-            reference: Some(name.into()),
-            score: Some(strongest),
-        })
+            OsMatch::unknown("Ambiguous IPv4 OS family match")
+        } else {
+            OsMatch {
+                family: family.into(),
+                evidence: "Saved IPv4 subject compared against upstream Nmap MatchPoints",
+                reference: Some(name.into()),
+                score: Some(strongest),
+                candidates: Vec::new(),
+            }
+        };
+        result.candidates = ranked
+            .into_iter()
+            .take(MAX_CANDIDATES)
+            .map(|(family, reference, score)| OsCandidate {
+                family: family.into(),
+                reference: reference.into(),
+                score,
+            })
+            .collect();
+        Ok(result)
     }
 }
 
@@ -336,6 +356,10 @@ mod tests {
         let score = matched.score.unwrap();
         assert_eq!(score.matched_points, 360);
         assert_eq!(score.compared_points, 360);
+        assert_eq!(matched.candidates[0].family, "Linux");
+        assert_eq!(matched.candidates[0].reference, "Alpha fixture");
+        assert_eq!(matched.candidates[0].score.matched_points, 360);
+        assert_eq!(matched.candidates[1].family, "Windows");
         let xml = r#"<nmaprun><host><os><osfingerprint fingerprint="SCAN(E=4)SEQ(SP=15%GCD=02)OPS(O1=M180NW4ST11)WIN(W1=10000)"/></os></host></nmaprun>"#;
         let input = super::super::xml_subject(xml).unwrap();
         let from_xml = Subject::parse(&input).unwrap().classify(DATABASE).unwrap();
@@ -359,9 +383,37 @@ mod tests {
         );
         let ambiguous = DATABASE.replace(
             "Class Vendor | Linux | 1 | server",
-            "Class Vendor | Linux | 1 | server\nClass Vendor | Other | 1 | server",
+            "Class Vendor | Linux | 1 | server\nClass Vendor | Other | 1 | server\nClass Vendor | B | 1 | server\nClass Vendor | C | 1 | server\nClass Vendor | D | 1 | server\nClass Vendor | E | 1 | server",
         );
-        assert_eq!(linux.classify(&ambiguous).unwrap().family, "unknown");
+        let ambiguous = linux.classify(&ambiguous).unwrap();
+        assert_eq!(ambiguous.family, "unknown");
+        assert_eq!(ambiguous.evidence, "Ambiguous IPv4 OS family match");
+        assert!(ambiguous.score.is_none());
+        assert_eq!(
+            ambiguous
+                .candidates
+                .iter()
+                .map(|candidate| (candidate.family.as_str(), candidate.score.matched_points))
+                .collect::<Vec<_>>(),
+            [
+                ("B", 360),
+                ("C", 360),
+                ("D", 360),
+                ("E", 360),
+                ("Linux", 360)
+            ]
+        );
+        let distant = Subject::parse("SEQ(SP=99%GCD=99)OPS(O1=M900ST11)WIN(W1=1)")
+            .unwrap()
+            .classify(DATABASE)
+            .unwrap();
+        assert_eq!(distant.family, "unknown");
+        assert_eq!(
+            distant.evidence,
+            "No sufficiently close IPv4 OS reference match"
+        );
+        assert_eq!(distant.candidates.len(), 2);
+        assert_eq!(distant.candidates[0].score.matched_points, 0);
         assert!(Subject::parse("SCAN(E=6)S1(P=...)").unwrap().ipv6);
         let repeated = Subject::parse("T1(R=Y%S=A)T1(R=N%S=A)T1(R=Y)").unwrap();
         assert_eq!(repeated.fields[&("T1", "R")], None);

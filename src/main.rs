@@ -13,7 +13,7 @@ Usage:
   port [options] <host>
   port serve [--bind <loopback:port>] [--allow <ip> ...]
   port update
-  port match-os <fingerprint|->
+  port match-os <fingerprint|-> [fingerprint|-> ...]
   port import-nmap [--json] <report.xml|->
 
 Scan options:
@@ -99,16 +99,36 @@ fn runtime() -> io::Result<tokio::runtime::Runtime> {
 }
 
 fn match_os(args: &[OsString]) -> io::Result<()> {
-    const USAGE: &str = "Usage: port match-os <fingerprint|->";
-    const MAX_SUBJECT_BYTES: u64 = 64 * 1024;
-    let path = match args {
-        [help] if matches!(help.to_str(), Some("-h" | "--help")) => {
-            println!("{USAGE}");
-            return Ok(());
-        }
-        [path] => path,
-        _ => return Err(invalid(USAGE)),
-    };
+    const USAGE: &str = "Usage: port match-os <fingerprint|-> [fingerprint|-> ...]";
+    if matches!(args, [help] if matches!(help.to_str(), Some("-h" | "--help"))) {
+        println!("{USAGE}");
+        return Ok(());
+    }
+    if args.is_empty() {
+        return Err(invalid(USAGE));
+    }
+    if args.len() > options::Options::MAX_OS_MATCH_SUBJECTS {
+        return Err(invalid(format!(
+            "match-os accepts up to {} fingerprints",
+            options::Options::MAX_OS_MATCH_SUBJECTS
+        )));
+    }
+    if args.iter().filter(|path| *path == "-").count() > 1 {
+        return Err(invalid("match-os accepts stdin once"));
+    }
+    let subjects = args
+        .iter()
+        .map(|path| read_os_subject(path))
+        .collect::<io::Result<Vec<_>>>()?;
+    if let [subject] = subjects.as_slice() {
+        write_json(&options::Options::match_os_fingerprint(subject)?)
+    } else {
+        write_json(&options::Options::match_os_fingerprints(&subjects)?)
+    }
+}
+
+fn read_os_subject(path: &OsStr) -> io::Result<String> {
+    const MAX_SUBJECT_BYTES: usize = options::Options::MAX_OS_SUBJECT_BYTES;
     let input: Box<dyn Read> = if path == "-" {
         Box::new(io::stdin().lock())
     } else {
@@ -116,12 +136,12 @@ fn match_os(args: &[OsString]) -> io::Result<()> {
     };
     let mut subject = String::new();
     input
-        .take(MAX_SUBJECT_BYTES + 1)
+        .take(MAX_SUBJECT_BYTES as u64 + 1)
         .read_to_string(&mut subject)?;
-    if subject.len() as u64 > MAX_SUBJECT_BYTES {
+    if subject.len() > MAX_SUBJECT_BYTES {
         return Err(invalid("OS fingerprint exceeds 64 KiB"));
     }
-    write_json(&options::Options::match_os_fingerprint(&subject)?)
+    Ok(subject)
 }
 
 fn write_json(value: &impl serde::Serialize) -> io::Result<()> {
@@ -160,11 +180,10 @@ fn update_cache(args: &[OsString]) -> io::Result<()> {
         [] => {}
         _ => return Err(invalid(USAGE)),
     }
-    let (imported, unsupported) = options::Options::update_catalogs()?;
+    let (imported, unsupported, report) = options::Options::update_catalogs_with_report()?;
     println!(
         "Updated service probes, port frequencies, OS reference data, and the reviewed NSE script. Imported {imported} passive fingerprints ({unsupported} unsupported)."
     );
-    let report = options::Options::catalog_report_path()?;
     println!("Catalog coverage report saved to {}", report.display());
     Ok(())
 }

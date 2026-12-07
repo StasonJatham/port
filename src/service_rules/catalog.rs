@@ -1,6 +1,6 @@
 use super::{
     MAX_FILE_BYTES, MAX_PROBE_FILE_BYTES, SCAN_REFRESH_TIMEOUT, UPDATE_TIMEOUT, cache_directory,
-    cache_recent, import, invalid, mark_attempt, os, persist_rules, ports, read_source,
+    cache_recent, import, invalid, mark_attempt, nse, os, persist_rules, ports, read_source,
     refresh_data, refresh_lock,
 };
 use ring::digest::{SHA256, digest};
@@ -32,6 +32,8 @@ struct Coverage {
     upstream_revision: String,
     generation: String,
     files: BTreeMap<String, FileCoverage>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    reviewed_script: Option<ReviewedScriptCoverage>,
     runtime_projection_sha256: String,
     passive_imported: usize,
     passive_unsupported: usize,
@@ -47,6 +49,14 @@ struct FileCoverage {
     sha256: String,
     bytes: usize,
     records: BTreeMap<String, usize>,
+}
+
+#[derive(Deserialize, PartialEq, Serialize)]
+struct ReviewedScriptCoverage {
+    file: String,
+    upstream_revision: String,
+    sha256: String,
+    bytes: usize,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -93,17 +103,31 @@ pub(crate) fn snapshot_directory(path: &Path) -> io::Result<Option<PathBuf>> {
     }
 }
 
-pub(super) fn update(path: &Path) -> io::Result<(usize, usize)> {
+pub(super) fn update(path: &Path) -> io::Result<(usize, usize, PathBuf)> {
     let pointer = cache_directory(path).join(POINTER);
     let lock = refresh_lock(&pointer)?;
     mark_attempt(&lock)?;
-    let coverage = read_coverage(&download_snapshot(&pointer, UPDATE_TIMEOUT)?)?;
-    Ok((coverage.passive_imported, coverage.passive_unsupported))
+    let snapshot = download_snapshot(&pointer, UPDATE_TIMEOUT)?;
+    let coverage = read_coverage(&snapshot)?;
+    Ok((
+        coverage.passive_imported,
+        coverage.passive_unsupported,
+        snapshot.join(REPORT),
+    ))
 }
 
 pub(super) fn report_path(path: &Path) -> io::Result<PathBuf> {
     let pointer = cache_directory(path).join(POINTER);
     Ok(current(&pointer)?.join(REPORT))
+}
+
+pub(super) fn cached_directory(path: &Path) -> io::Result<Option<PathBuf>> {
+    let pointer = cache_directory(path).join(POINTER);
+    match current(&pointer) {
+        Ok(snapshot) => Ok(Some(snapshot)),
+        Err(error) if error.kind() == io::ErrorKind::NotFound && !pointer.exists() => Ok(None),
+        Err(error) => Err(error),
+    }
 }
 
 pub(super) fn probe_source(path: &Path) -> Option<PathBuf> {
@@ -125,6 +149,8 @@ fn current(pointer: &Path) -> io::Result<PathBuf> {
     if ![REPORT, SERVICES, SERVICE_PROBES, OS_DB, PROJECTION]
         .iter()
         .all(|file| snapshot.join(file).is_file())
+        || (!snapshot.join(nse::FILE_NAME).is_file()
+            && read_coverage(&snapshot)?.reviewed_script.is_some())
     {
         return Err(invalid("incomplete Nmap catalog generation"));
     }
@@ -163,7 +189,15 @@ fn download_snapshot(pointer: &Path, timeout: Duration) -> io::Result<PathBuf> {
     let services = fetch(SERVICES, MAX_FILE_BYTES)?;
     let probes = fetch(SERVICE_PROBES, MAX_PROBE_FILE_BYTES)?;
     let os = fetch(OS_DB, MAX_PROBE_FILE_BYTES)?;
-    publish(pointer, revision.sha.as_str(), &services, &probes, &os)
+    let script = nse::Script::download(timeout)?;
+    publish(
+        pointer,
+        revision.sha.as_str(),
+        &services,
+        &probes,
+        &os,
+        &script,
+    )
 }
 
 fn publish(
@@ -172,6 +206,7 @@ fn publish(
     services: &str,
     probes: &str,
     os: &str,
+    script: &nse::Script,
 ) -> io::Result<PathBuf> {
     ports::validate_snapshot(services)?;
     os::validate_snapshot(os)?;
@@ -181,6 +216,15 @@ fn publish(
         .iter()
         .map(|&(file, source)| (file.to_owned(), file_coverage(file, source)))
         .collect::<BTreeMap<_, _>>();
+    let reviewed_script = Some(ReviewedScriptCoverage {
+        file: nse::FILE_NAME.into(),
+        upstream_revision: nse::SOURCE_REVISION.into(),
+        sha256: sha256(script.source()),
+        bytes: script.source().len(),
+    });
+    let sources = sources
+        .into_iter()
+        .chain([(nse::FILE_NAME, script.source())]);
     let service_table_runtime_omissions = service_table_omissions(services);
     let os_fingerprint_coverage = Some(OsFingerprintCoverage {
         archive: "Complete upstream nmap-os-db".into(),
@@ -197,8 +241,10 @@ fn publish(
     let runtime_sha256 = sha256(&runtime.source);
     if let Ok(previous) = current(pointer)
         && let Ok(old) = read_coverage(&previous)
+        && previous.file_name().and_then(|name| name.to_str()) == Some(old.generation.as_str())
         && old.upstream_revision == revision
         && old.files == files
+        && old.reviewed_script == reviewed_script
         && old.runtime_projection_sha256 == runtime_sha256
         && old.service_table_runtime_omissions == service_table_runtime_omissions
         && old.os_fingerprint_coverage == os_fingerprint_coverage
@@ -208,7 +254,7 @@ fn publish(
             "invalid cached service projection",
         )
         && existing == runtime.source
-        && sources.iter().all(|&(name, data)| {
+        && sources.clone().all(|(name, data)| {
             read_source(
                 &previous.join(name),
                 data.len(),
@@ -234,6 +280,7 @@ fn publish(
         upstream_revision: revision.into(),
         generation: generation.into(),
         files,
+        reviewed_script,
         runtime_projection_sha256: runtime_sha256,
         passive_imported,
         passive_unsupported,
@@ -245,7 +292,7 @@ fn publish(
     if serialized.len() > MAX_REPORT_BYTES {
         return Err(invalid("Nmap catalog report exceeds 512 KiB"));
     }
-    for (name, source) in sources.into_iter().chain([
+    for (name, source) in sources.chain([
         (PROJECTION, runtime.source.as_str()),
         (REPORT, serialized.as_str()),
     ]) {
@@ -418,8 +465,9 @@ mod tests {
             "example 123/tcp 0.1\nexample 123/udp 0.1\nexample 123/sctp 0.1\nother 123/tcp 0.1\n";
         let probes = "Probe TCP NULL q||\nmatch fixture m|^Fixture|\nProbe TCP Outside q|unused|\nmatch unused m|^Unused|\n";
         let os = "MatchPoints\nFingerprint Fixture\nClass Vendor | FixtureOS | 1 | server\n";
-        let first = publish(&pointer, "fixture", services, probes, os).unwrap();
-        let unchanged = publish(&pointer, "fixture", services, probes, os).unwrap();
+        let script = nse::Script::fixture("fixture");
+        let first = publish(&pointer, "fixture", services, probes, os, &script).unwrap();
+        let unchanged = publish(&pointer, "fixture", services, probes, os, &script).unwrap();
         assert_eq!(first, unchanged);
         let manifest = first.join(REPORT);
         let mut old_report: serde_json::Value =
@@ -427,17 +475,28 @@ mod tests {
         let fields = old_report.as_object_mut().unwrap();
         fields.remove("service_table_runtime_omissions");
         fields.remove("os_fingerprint_coverage");
+        fields.remove("reviewed_script");
         persist_rules(&manifest, &old_report.to_string()).unwrap();
+        std::fs::remove_file(first.join(nse::FILE_NAME)).unwrap();
+        assert_eq!(current(&pointer).unwrap(), first);
         assert!(
             read_coverage(&first)
                 .unwrap()
                 .os_fingerprint_coverage
                 .is_none()
         );
-        let upgraded = publish(&pointer, "fixture", services, probes, os).unwrap();
+        let upgraded = publish(&pointer, "fixture", services, probes, os, &script).unwrap();
         assert_ne!(first, upgraded);
-        assert!(publish(&pointer, "invalid", services, probes, "broken").is_err());
+        assert!(publish(&pointer, "invalid", services, probes, "broken", &script).is_err());
         assert_eq!(current(&pointer).unwrap(), upgraded);
+        assert_eq!(
+            std::fs::read_to_string(upgraded.join(nse::FILE_NAME)).unwrap(),
+            script.source()
+        );
+        assert_eq!(
+            nse::Script::load(Some(&upgraded)).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
         assert_eq!(
             std::fs::read_to_string(upgraded.join(SERVICE_PROBES)).unwrap(),
             probes
@@ -451,6 +510,13 @@ mod tests {
         assert_eq!(report.service_probe_runtime_omissions.len(), 2);
         assert_eq!(report.service_probe_runtime_omissions[0].source_lines, [3]);
         assert_eq!(report.passive_imported, 1);
+        let reviewed_script = report.reviewed_script.unwrap();
+        assert_eq!(reviewed_script.file, nse::FILE_NAME);
+        assert_eq!(reviewed_script.upstream_revision, nse::SOURCE_REVISION);
+        assert_eq!(reviewed_script.sha256, sha256(script.source()));
+        assert_eq!(reviewed_script.bytes, script.source().len());
+        std::fs::remove_file(upgraded.join(nse::FILE_NAME)).unwrap();
+        assert!(current(&pointer).is_err());
     }
 
     #[tokio::test]
@@ -458,12 +524,14 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let pointer = directory.path().join(POINTER);
         let cache = directory.path().join(PROJECTION);
+        let script = nse::Script::fixture("fixture");
         let old = publish(
             &pointer,
             "old",
             "example 123/tcp 0.1\nexample 53/udp 0.1\n",
             "Probe TCP NULL q||\nmatch old m|^Fixture|\n",
             "MatchPoints\nFingerprint Fixture\nClass Vendor | OldOS | 1 | server\n",
+            &script,
         )
         .unwrap();
         let mut options = Options::parse(&["-O".into(), "-p".into(), "example".into()]).unwrap();
@@ -474,6 +542,7 @@ mod tests {
             "replacement 123/tcp 0.1\nexample 456/tcp 0.1\nexample 53/udp 0.1\n",
             "Probe TCP NULL q||\nmatch new m|^Fixture|\n",
             "MatchPoints\nFingerprint Fixture\nClass Vendor | NewOS | 1 | server\n",
+            &script,
         )
         .unwrap();
         assert_eq!(current(&pointer).unwrap(), new);

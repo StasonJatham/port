@@ -1,5 +1,5 @@
 use crate::diagnostics::{TcpFingerprints, tcp_fingerprint};
-use crate::metrics::{Outcomes, PortTiming, ScanMetrics, Traffic, micros};
+use crate::metrics::{Outcomes, PortTiming, ScanMetrics, Traffic, UdpTiming, micros};
 use crate::options::{DEFAULT_VERSION_INTENSITY, Options};
 use crate::report::{Confidence, Finding, PortState, Protocol, ScanReport, Service};
 use crate::service;
@@ -369,14 +369,7 @@ async fn discover(
                         &mut measurement,
                     )
                     .await;
-                    let timing =
-                        measurement.map(|(started, attempts): (Instant, u16)| PortTiming {
-                            endpoint: address,
-                            protocol: Protocol::Udp,
-                            discovery_us: micros(started.elapsed()),
-                            attempts,
-                            service_us: None,
-                        });
+                    let timing = measurement.map(|measurement| measurement.finish(address));
                     (address, result, timing)
                 }
             })
@@ -508,7 +501,7 @@ async fn udp_probe(
     attempted: &AtomicUsize,
     pacing: Option<&tokio::sync::Mutex<Pacer>>,
     traffic: Option<&Traffic>,
-    measurement: &mut Option<(Instant, u16)>,
+    measurement: &mut Option<UdpTiming>,
 ) -> io::Result<(Outcome, Option<Service>)> {
     let inventories = options
         .service_rules
@@ -553,11 +546,17 @@ async fn udp_probe(
                 first_attempt = false;
             }
             if traffic.is_some() {
-                measurement.get_or_insert_with(|| (Instant::now(), 0)).1 += 1;
+                measurement
+                    .get_or_insert_with(|| UdpTiming {
+                        started: Instant::now(),
+                        attempts: 0,
+                        matching: None,
+                    })
+                    .attempts += 1;
             }
             match timeout(
                 wait,
-                udp_response(address, inventory, traffic, &mut received),
+                udp_response(address, inventory, traffic, &mut received, measurement),
             )
             .await
             {
@@ -602,6 +601,7 @@ async fn udp_response(
     inventory: Option<(&Arc<RuleSet>, UdpInventory<'_>)>,
     traffic: Option<&Traffic>,
     received: &mut bool,
+    measurement: &mut Option<UdpTiming>,
 ) -> io::Result<Option<Service>> {
     let source = if address.is_ipv6() {
         IpAddr::V6(Ipv6Addr::UNSPECIFIED)
@@ -633,7 +633,12 @@ async fn udp_response(
                 }
                 return Ok(match inventory {
                     Some((rules, probe)) => {
-                        rules.identify_udp_response(probe, &response[..size]).await
+                        let started = measurement.is_some().then(Instant::now);
+                        let service = rules.identify_udp_response(probe, &response[..size]).await;
+                        if let (Some(timing), Some(started)) = (measurement, started) {
+                            *timing.matching.get_or_insert(Duration::ZERO) += started.elapsed();
+                        }
+                        service
                     }
                     None => None,
                 });
@@ -770,6 +775,11 @@ match domain m|Fixture DNS ([0-9.]+)| p/Fixture DNS/ v/$1/
             });
             let traffic = Traffic::default();
             let mut received = false;
+            let mut measurement = Some(UdpTiming {
+                started: Instant::now(),
+                attempts: 1,
+                matching: None,
+            });
             let service = timeout(
                 Duration::from_secs(1),
                 udp_response(
@@ -777,6 +787,7 @@ match domain m|Fixture DNS ([0-9.]+)| p/Fixture DNS/ v/$1/
                     Some((&rules, probe)),
                     Some(&traffic),
                     &mut received,
+                    &mut measurement,
                 ),
             )
             .await
@@ -787,6 +798,7 @@ match domain m|Fixture DNS ([0-9.]+)| p/Fixture DNS/ v/$1/
             assert_eq!(service.name, "domain");
             assert_eq!(service.product.as_deref(), Some("Fixture DNS"));
             assert_eq!(service.version.as_deref(), Some("2.4"));
+            assert!(measurement.unwrap().finish(address).service_us.is_some());
             assert_eq!(traffic.totals(), (sent, server.await.unwrap()));
         }
     }

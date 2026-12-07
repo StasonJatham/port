@@ -5,6 +5,7 @@ use super::{
 use crate::options::Options;
 use crate::report::NmapOsReference;
 use roxmltree::{Document, ParsingOptions};
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::path::{Path, PathBuf};
@@ -14,6 +15,7 @@ mod fingerprint;
 
 const DATABASE_URL: &str = "https://raw.githubusercontent.com/nmap/nmap/master/nmap-os-db";
 const MAX_DATABASE_BYTES: usize = 8 * 1024 * 1024;
+const IPV6_UNSUPPORTED: &str = "IPv6 fingerprints require Nmap's separate IPv6 model";
 
 #[derive(Debug, Eq, PartialEq)]
 pub(crate) struct OsCatalog {
@@ -37,31 +39,86 @@ impl OsCatalog {
 }
 
 impl Options {
+    pub const MAX_OS_MATCH_SUBJECTS: usize = 16;
+    pub const MAX_OS_SUBJECT_BYTES: usize = 64 * 1024;
+
     pub fn match_os_fingerprint(input: &str) -> io::Result<impl serde::Serialize> {
-        if input.len() > 64 * 1024 {
-            return Err(invalid("OS subject fingerprint exceeds 64 KiB"));
-        }
-        let input = input.strip_prefix('\u{feff}').unwrap_or(input);
-        let xml = input
-            .trim_start()
-            .starts_with('<')
-            .then(|| xml_subject(input))
-            .transpose()?;
-        let input = xml.as_deref().unwrap_or(input);
-        let wrapped: String = input
-            .lines()
-            .filter_map(|line| line.trim().strip_prefix("OS:"))
-            .collect();
-        let subject =
-            fingerprint::Subject::parse(if wrapped.is_empty() { input } else { &wrapped })?;
-        if subject.ipv6 {
-            return Ok(fingerprint::OsMatch::unknown(
-                "IPv6 fingerprints require Nmap's separate IPv6 model",
-            ));
-        }
-        let directory = super::catalog::snapshot_directory(&cache()?)?;
-        with_database(directory.as_deref(), |source| subject.classify(source))
+        Ok(match_os_inputs(&[input])?.remove(0))
     }
+
+    pub fn match_os_fingerprints(inputs: &[impl AsRef<str>]) -> io::Result<impl serde::Serialize> {
+        match_os_inputs(inputs)
+    }
+}
+
+fn match_os_inputs(inputs: &[impl AsRef<str>]) -> io::Result<Vec<fingerprint::OsMatch>> {
+    if !(1..=Options::MAX_OS_MATCH_SUBJECTS).contains(&inputs.len()) {
+        return Err(invalid(format!(
+            "expected 1 to {} OS subject fingerprints",
+            Options::MAX_OS_MATCH_SUBJECTS
+        )));
+    }
+    let text = inputs
+        .iter()
+        .map(|input| subject_text(input.as_ref()))
+        .collect::<io::Result<Vec<_>>>()?;
+    let subjects = text
+        .iter()
+        .map(|input| fingerprint::Subject::parse(input))
+        .collect::<io::Result<Vec<_>>>()?;
+    if subjects.iter().all(|subject| subject.ipv6) {
+        return Ok(subjects
+            .iter()
+            .map(|_| fingerprint::OsMatch::unknown(IPV6_UNSUPPORTED))
+            .collect());
+    }
+    let database_error = |error: io::Error| match error.kind() {
+        io::ErrorKind::InvalidInput => io::Error::new(io::ErrorKind::InvalidData, error),
+        io::ErrorKind::NotFound => io::Error::new(
+            io::ErrorKind::NotFound,
+            "No cached Nmap OS database. Run port update.",
+        ),
+        _ => error,
+    };
+    let path = cache().map_err(database_error)?;
+    let directory = super::catalog::cached_directory(&path).map_err(database_error)?;
+    let database = read_source(
+        &directory.map_or(path, |snapshot| snapshot.join("nmap-os-db")),
+        MAX_DATABASE_BYTES,
+        "Nmap OS database exceeds 8 MiB",
+    )
+    .map_err(database_error)?;
+    subjects
+        .iter()
+        .map(|subject| {
+            if subject.ipv6 {
+                Ok(fingerprint::OsMatch::unknown(IPV6_UNSUPPORTED))
+            } else {
+                subject.classify(&database).map_err(database_error)
+            }
+        })
+        .collect()
+}
+
+fn subject_text(input: &str) -> io::Result<Cow<'_, str>> {
+    if input.len() > Options::MAX_OS_SUBJECT_BYTES {
+        return Err(invalid("OS subject fingerprint exceeds 64 KiB"));
+    }
+    let input = input.strip_prefix('\u{feff}').unwrap_or(input);
+    let input = if input.trim_start().starts_with('<') {
+        Cow::Owned(xml_subject(input)?)
+    } else {
+        Cow::Borrowed(input)
+    };
+    let wrapped: String = input
+        .lines()
+        .filter_map(|line| line.trim().strip_prefix("OS:"))
+        .collect();
+    Ok(if wrapped.is_empty() {
+        input
+    } else {
+        Cow::Owned(wrapped)
+    })
 }
 
 fn xml_subject(input: &str) -> io::Result<String> {
@@ -300,6 +357,21 @@ mod tests {
             result["evidence"],
             "IPv6 fingerprints require Nmap's separate IPv6 model"
         );
+    }
+
+    #[test]
+    fn batch_match_preserves_result_shape_and_enforces_input_limits() {
+        let subject = "SCAN(E=6)S1(P=0)";
+        let inputs = [subject; Options::MAX_OS_MATCH_SUBJECTS];
+        let single = serde_json::to_value(Options::match_os_fingerprint(subject).unwrap()).unwrap();
+        let batch = serde_json::to_value(Options::match_os_fingerprints(&inputs).unwrap()).unwrap();
+        assert_eq!(batch.as_array().unwrap(), &vec![single; inputs.len()]);
+        assert!(
+            Options::match_os_fingerprints(&[subject; Options::MAX_OS_MATCH_SUBJECTS + 1]).is_err()
+        );
+        assert!(Options::match_os_fingerprints(&inputs[..0]).is_err());
+        let oversized = " ".repeat(Options::MAX_OS_SUBJECT_BYTES + 1);
+        assert!(Options::match_os_fingerprints(&[subject, &oversized]).is_err());
     }
 
     #[test]

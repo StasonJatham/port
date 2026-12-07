@@ -53,7 +53,7 @@ jobs:
           binary="target/$TARGET/release/port$suffix"
           case "$TARGET" in
             aarch64-unknown-linux-musl|armv7-unknown-linux-musleabihf) ;;
-            *) "$binary" --version ;;
+            *) test "$("$binary" --version)" = "port ${GITHUB_REF_NAME#v}" ;;
           esac
           case "$TARGET" in
             *-apple-darwin|*-pc-windows-msvc)
@@ -68,6 +68,45 @@ jobs:
             digest=$(sha256sum "$asset")
           fi
           printf '%s\n' "${digest%% *}" > "$asset.sha256"
+      - name: Verify release executable on loopback
+        if: matrix.target != 'aarch64-unknown-linux-musl' && matrix.target != 'armv7-unknown-linux-musleabihf'
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          binary="target/dist/port-$TARGET"
+          python=python3
+          if [[ "$RUNNER_OS" == Windows ]]; then binary="$binary.exe"; python=python; fi
+          "$python" - "$binary" <<'PY'
+          import json, os, socketserver, subprocess, sys, tempfile, threading
+          from pathlib import Path
+
+          class Banner(socketserver.BaseRequestHandler):
+              def handle(self):
+                  try:
+                      self.request.sendall(b"Port release fixture 1.2.3\r\n")
+                  except OSError:
+                      pass
+
+          class Echo(socketserver.BaseRequestHandler):
+              def handle(self):
+                  _, sock = self.request
+                  sock.sendto(b"Port release fixture", self.client_address)
+
+          host = "127.0.0.1"
+          with tempfile.TemporaryDirectory() as cache, socketserver.TCPServer((host, 0), Banner) as tcp, socketserver.UDPServer((host, 0), Echo) as udp:
+              Path(cache, "service-matches").write_text("match fixture m|^Port release fixture ([0-9.]+)| v/$1/\n", encoding="utf-8")
+              Path(cache, "nmap-services").write_text(f"fixture {tcp.server_address[1]}/tcp 0.1\nfixture {udp.server_address[1]}/udp 0.1\n", encoding="utf-8")
+              for server in (tcp, udp):
+                  threading.Thread(target=server.serve_forever, daemon=True).start()
+              selection = f"T:{tcp.server_address[1]},U:{udp.server_address[1]}"
+              result = subprocess.check_output([sys.argv[1], "--json", "--open", "-sT", "-sU", "-sV", "-p", selection, host], env={**os.environ, "PATH": "", "PORT_CACHE_DIR": cache}, timeout=15)
+              report = json.loads(result)
+              assert report["status"] == "completed" and report["coverage"]["completed"] == 2, report
+              opened = {(finding["protocol"], finding["port"]): finding for finding in report["findings"] if finding["state"] == "open"}
+              assert set(opened) == {("tcp", tcp.server_address[1]), ("udp", udp.server_address[1])}, report
+              assert opened["tcp", tcp.server_address[1]]["service"]["version"] == "1.2.3", report
+          PY
       - uses: actions/upload-artifact@v7.0.2
         with:
           name: port-${{ matrix.target }}

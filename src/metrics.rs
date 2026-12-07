@@ -55,6 +55,28 @@ pub(crate) struct PortTiming {
     pub service_us: Option<u64>,
 }
 
+pub(crate) struct UdpTiming {
+    pub started: Instant,
+    pub attempts: u16,
+    pub matching: Option<Duration>,
+}
+
+impl UdpTiming {
+    pub fn finish(self, endpoint: SocketAddr) -> PortTiming {
+        PortTiming {
+            endpoint,
+            protocol: Protocol::Udp,
+            discovery_us: micros(
+                self.started
+                    .elapsed()
+                    .saturating_sub(self.matching.unwrap_or_default()),
+            ),
+            attempts: self.attempts,
+            service_us: self.matching.map(micros),
+        }
+    }
+}
+
 pub(crate) fn micros(elapsed: Duration) -> u64 {
     elapsed.as_micros().try_into().unwrap_or(u64::MAX)
 }

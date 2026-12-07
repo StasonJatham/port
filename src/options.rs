@@ -334,7 +334,10 @@ impl Options {
                 .ok()
                 .flatten()
                 .map(Arc::new);
-            let script = run_http_title.then(Script::load).transpose()?.map(Arc::new);
+            let script = run_http_title
+                .then(|| Script::load(directory.as_deref()))
+                .transpose()?
+                .map(Arc::new);
             Ok::<_, io::Error>((catalog, script))
         })
         .await

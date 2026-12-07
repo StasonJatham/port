@@ -13,7 +13,9 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 const NAME: &str = "http-title";
-const SOURCE_URL: &str = "https://raw.githubusercontent.com/nmap/nmap/049fc8a3ff9c36a6830f2edcc17f87bee7e9ae35/scripts/http-title.nse";
+pub(super) const FILE_NAME: &str = "http-title.nse";
+pub(super) const SOURCE_REVISION: &str = "049fc8a3ff9c36a6830f2edcc17f87bee7e9ae35";
+const LEGACY_NAME: &str = "http-title-049fc8a3ff9c.nse";
 const SOURCE_HASH: &[u8; 32] = b"\x4f\x4e\x42\x3d\x0d\x26\x5e\x87\x37\x67\xb9\xfe\x70\x64\x6e\x43\x75\xbd\xae\x06\x83\xd2\x25\x6e\x31\xa6\xca\x50\x82\xbd\xc3\xb1";
 const MAX_SOURCE: usize = 8 * 1024;
 const MAX_BODY: usize = 16 * 1024;
@@ -38,11 +40,24 @@ pub struct Output {
 pub(crate) struct Script(String);
 
 impl Script {
-    pub(crate) fn load() -> io::Result<Self> {
-        let path = Self::cache_path()?;
+    #[cfg(test)]
+    pub(super) fn fixture(source: &str) -> Self {
+        Self(source.into())
+    }
+
+    pub(crate) fn load(catalog_directory: Option<&Path>) -> io::Result<Self> {
+        let path = if let Some(directory) = catalog_directory {
+            match Self::read(&directory.join(FILE_NAME)) {
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                result => return result,
+            }
+            directory.with_file_name(LEGACY_NAME)
+        } else {
+            Self::cache_path()?
+        };
         refresh_data(
             &path,
-            || Self::verify(read_source(&path, MAX_SOURCE, "NSE script exceeds 8 KiB")?),
+            || Self::read(&path),
             || Self::fetch(&path, SCAN_REFRESH_TIMEOUT),
         )
     }
@@ -56,14 +71,29 @@ impl Script {
 
     fn cache_path() -> io::Result<PathBuf> {
         Options::service_match_cache()
-            .map(|path| path.with_file_name("http-title-049fc8a3ff9c.nse"))
+            .map(|path| path.with_file_name(LEGACY_NAME))
             .ok_or_else(|| io::Error::other("could not find the NSE script cache directory"))
     }
 
     fn fetch(path: &Path, timeout: Duration) -> io::Result<Self> {
-        let script = Self::verify(download(SOURCE_URL, MAX_SOURCE, timeout)?)?;
-        persist_rules(path, &script.0)?;
+        let script = Self::download(timeout)?;
+        persist_rules(path, script.source())?;
         Ok(script)
+    }
+
+    pub(super) fn download(timeout: Duration) -> io::Result<Self> {
+        let url = format!(
+            "https://raw.githubusercontent.com/nmap/nmap/{SOURCE_REVISION}/scripts/{FILE_NAME}"
+        );
+        Self::verify(download(&url, MAX_SOURCE, timeout)?)
+    }
+
+    pub(super) fn source(&self) -> &str {
+        &self.0
+    }
+
+    fn read(path: &Path) -> io::Result<Self> {
+        Self::verify(read_source(path, MAX_SOURCE, "NSE script exceeds 8 KiB")?)
     }
 
     fn verify(source: String) -> io::Result<Self> {
