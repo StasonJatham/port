@@ -25,7 +25,7 @@ pub async fn resolve(input: &str, options: Options) -> Result<ScanRequest, Strin
     let mut request = resolve_target(input, options).await?;
     request
         .options
-        .resolve_ranked_ports()
+        .resolve_ports()
         .await
         .map_err(|error| error.to_string())?;
     if request.options.needs_service_rules() && request.options.service_rules.is_none() {
@@ -122,38 +122,62 @@ pub async fn run_with_closed(
 ) {
     let start = Instant::now();
     let request = Arc::new(request);
-    let result = async {
-        let rules = if request.options.needs_service_rules() {
-            Some(
-                request
-                    .options
-                    .service_rules
-                    .as_ref()
-                    .ok_or(MISSING_FINGERPRINTS)?,
-            )
-        } else {
-            None
-        };
-        let budget = crate::request::socket_budget()
-            .map_err(|e| format!("cannot read socket budget: {e}"))?;
-        if budget == 0 {
-            return Err("descriptor limit is too low to open scan sockets".into());
+    let result = if let Some(limit) = request.options.host_timeout {
+        let timed_cancel = cancel.child_token();
+        let scan = run_scan(&request, &state, &timed_cancel, start, keep_closed);
+        tokio::pin!(scan);
+        tokio::select! {
+            biased;
+            _ = sleep_until((start + limit).into()) => {
+                timed_cancel.cancel();
+                match scan.await {
+                    Ok(()) if !cancel.is_cancelled() => Err("Target scan exceeded --host-timeout".into()),
+                    result => result,
+                }
+            }
+            result = &mut scan => result,
         }
-        let fingerprints = discover(&request, &state, &cancel, start, budget, keep_closed).await?;
-        if !cancel.is_cancelled()
-            && !request.options.tcp.is_empty()
-            && let Some(rules) = rules
-        {
-            enrich(&request, rules, &state, &cancel, start, budget).await?;
-        }
-        if !cancel.is_cancelled() && (request.options.os || request.options.traceroute) {
-            crate::diagnostics::collect(&request, &state, fingerprints, &cancel).await;
-        }
-        Ok(())
-    }
-    .await;
+    } else {
+        run_scan(&request, &state, &cancel, start, keep_closed).await
+    };
     let mut report = state.lock().unwrap_or_else(|e| e.into_inner());
     report.finish(result, cancel.is_cancelled(), start.elapsed());
+}
+
+async fn run_scan(
+    request: &Arc<ScanRequest>,
+    state: &Arc<Mutex<ScanReport>>,
+    cancel: &CancellationToken,
+    start: Instant,
+    keep_closed: bool,
+) -> Result<(), String> {
+    let rules = if request.options.needs_service_rules() {
+        Some(
+            request
+                .options
+                .service_rules
+                .as_ref()
+                .ok_or(MISSING_FINGERPRINTS)?,
+        )
+    } else {
+        None
+    };
+    let budget =
+        crate::request::socket_budget().map_err(|e| format!("cannot read socket budget: {e}"))?;
+    if budget == 0 {
+        return Err("descriptor limit is too low to open scan sockets".into());
+    }
+    let fingerprints = discover(request, state, cancel, start, budget, keep_closed).await?;
+    if !cancel.is_cancelled()
+        && !request.options.tcp.is_empty()
+        && let Some(rules) = rules
+    {
+        enrich(request, rules, state, cancel, start, budget).await?;
+    }
+    if !cancel.is_cancelled() && (request.options.os || request.options.traceroute) {
+        crate::diagnostics::collect(request, state, fingerprints, cancel).await;
+    }
+    Ok(())
 }
 
 async fn discover(
@@ -164,6 +188,13 @@ async fn discover(
     budget: usize,
     keep_closed: bool,
 ) -> Result<Option<TcpFingerprints>, String> {
+    let spacing =
+        request
+            .options
+            .scan_delay
+            .max(request.options.max_rate.map_or(Duration::ZERO, |rate| {
+                Duration::from_nanos(1_000_000_000_u64.div_ceil(u64::from(rate.get())))
+            }));
     let mut progress = Discovery {
         state: Arc::clone(state),
         start,
@@ -173,9 +204,9 @@ async fn discover(
         attempted: 0,
         completed: 0,
         tcp_fingerprints: request.options.os.then(TcpFingerprints::new),
-        pacing: request.options.max_rate.map(|rate| Pacer {
+        pacing: (!spacing.is_zero()).then_some(Pacer {
             next: start,
-            spacing: Duration::from_nanos(1_000_000_000_u64.div_ceil(u64::from(rate.get()))),
+            spacing,
         }),
     };
     if !request.options.tcp.is_empty() && !cancel.is_cancelled() {
@@ -614,6 +645,100 @@ match domain m|Fixture DNS ([0-9.]+)| p/Fixture DNS/ v/$1/
                 report.coverage.total
             ),
             (Status::Cancelled, 0, 65535)
+        );
+    }
+
+    #[tokio::test]
+    async fn host_timeout_preserves_partial_coverage_and_stops_paced_tcp_work() {
+        let a = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let b = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let a_port = a.local_addr().unwrap().port();
+        let b_port = b.local_addr().unwrap().port();
+        let request = resolve(
+            "127.0.0.1",
+            Options::parse(&[
+                "-p".into(),
+                format!("{a_port},{b_port}"),
+                "--scan-delay=2s".into(),
+                "--host-timeout=0.25".into(),
+            ])
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+        let state = Arc::new(Mutex::new(ScanReport::new(&request)));
+        let cancel = CancellationToken::new();
+        timeout(
+            Duration::from_secs(1),
+            run(request, Arc::clone(&state), cancel.clone()),
+        )
+        .await
+        .unwrap();
+        assert!(!cancel.is_cancelled());
+        let report = state.lock().unwrap();
+        assert_eq!(report.status, Status::Failed);
+        assert_eq!(report.coverage.total, 2);
+        assert_eq!(report.coverage.attempted, 1);
+        assert_eq!(report.coverage.completed, 1);
+        assert_eq!(report.findings[0].port, a_port.min(b_port));
+        assert_eq!(report.findings[0].state, PortState::Open);
+        assert!(
+            report
+                .error
+                .as_ref()
+                .unwrap()
+                .message
+                .contains("--host-timeout")
+        );
+    }
+
+    #[tokio::test]
+    async fn scan_delay_spaces_tcp_and_udp_discovery() {
+        let tcp = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let request = resolve(
+            "127.0.0.1",
+            Options::parse(&[
+                "-sT".into(),
+                "-sU".into(),
+                "-p".into(),
+                format!(
+                    "T:{},U:{}",
+                    tcp.local_addr().unwrap().port(),
+                    udp.local_addr().unwrap().port()
+                ),
+                "--max-rate=100".into(),
+                "--scan-delay=100ms".into(),
+                "--host-timeout=0".into(),
+            ])
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+        let state = Arc::new(Mutex::new(ScanReport::new(&request)));
+        let scan = run(request, Arc::clone(&state), CancellationToken::new());
+        let observe = async {
+            let _ = tcp.accept().await.unwrap();
+            let first = Instant::now();
+            let (_, sender) = udp.recv_from(&mut [0]).await.unwrap();
+            let spacing = first.elapsed();
+            udp.send_to(b"fixture", sender).await.unwrap();
+            spacing
+        };
+        let (_, spacing) = timeout(Duration::from_secs(1), async {
+            tokio::join!(scan, observe)
+        })
+        .await
+        .unwrap();
+        assert!(spacing >= Duration::from_millis(75));
+        let report = state.lock().unwrap();
+        assert_eq!(report.status, Status::Completed);
+        assert_eq!(report.coverage.completed, 2);
+        assert!(
+            report
+                .findings
+                .iter()
+                .all(|finding| finding.state == PortState::Open)
         );
     }
 

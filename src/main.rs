@@ -16,7 +16,7 @@ Usage:
   port import-nmap [--json] <report.xml|->
 
 Scan options:
-  -p <ports>, -p-             Port numbers, ranges, names, name wildcards, or all ports
+  -p <ports>, -p-             Port numbers, ranges, cached service names, or all ports
   -F                          Scan the 100 most common ports per protocol
   --top-ports <count>          Scan the most common ports per protocol
   --port-ratio <ratio>         Scan ports at or above a frequency between 0 and 1
@@ -24,7 +24,7 @@ Scan options:
   --exclude-ports <ports>     Omit these ports
   -sT / -sU                   TCP connect / UDP discovery (TCP by default)
   -6                          Use IPv6
-  -sV                         Use cached TCP, HTTP, HTTPS, DNS, NTP, SIP, and CoAP rules
+  -sV                         Use cached TCP, web, and UDP service probes
   --version-intensity <0-9>   Nmap intensity (registered probes run at every level)
   --version-light / --version-all   Set version intensity to 2 / 9
   --allports                  Override service match port exclusions
@@ -34,6 +34,8 @@ Scan options:
   --details                   Enable service detection
   --tcp-timeout <duration>    TCP deadline per attempt
   --udp-timeout <duration>    UDP deadline per attempt
+  --host-timeout <time>       Stop target work at this deadline and keep partial results
+  --scan-delay <time>         Minimum spacing between discovery attempts
   --max-retries <count>       Retry timed-out discovery probes
   --max-rate <probes/s>       Limit discovery starts per second
   --open                      Include only confirmed open ports

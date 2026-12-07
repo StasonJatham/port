@@ -26,23 +26,14 @@ pub(crate) struct Selection {
 
 impl Selection {
     pub(crate) fn resolve(self, allowed: (Vec<u16>, Vec<u16>)) -> io::Result<(Vec<u16>, Vec<u16>)> {
-        let path = cache()?;
-        let catalog = refresh_data(
-            &path,
-            || {
-                parse(&read_source(
-                    &path,
-                    MAX_FILE_BYTES,
-                    "Nmap port frequencies exceed 2 MiB",
-                )?)
-            },
-            || fetch(&path, SCAN_REFRESH_TIMEOUT),
-        )
-        .map_err(|error| {
-            io::Error::other(format!(
-                "could not load Nmap port frequencies: {error}. Run port -update."
-            ))
-        })?;
+        with_catalog(|catalog| self.resolve_in(allowed, catalog))
+    }
+
+    pub(crate) fn resolve_in(
+        self,
+        allowed: (Vec<u16>, Vec<u16>),
+        catalog: &Catalog,
+    ) -> io::Result<(Vec<u16>, Vec<u16>)> {
         let choose = |enabled, entries, allowed, excluded| {
             if enabled {
                 choose(entries, self.rank, self.restricted, allowed, excluded)
@@ -72,6 +63,27 @@ impl Selection {
     }
 }
 
+pub(crate) fn with_catalog<T>(select: impl FnOnce(&Catalog) -> io::Result<T>) -> io::Result<T> {
+    let path = cache()?;
+    let catalog = refresh_data(
+        &path,
+        || {
+            parse(read_source(
+                &path,
+                MAX_FILE_BYTES,
+                "Nmap services exceed 2 MiB",
+            )?)
+        },
+        || fetch(&path, SCAN_REFRESH_TIMEOUT),
+    )
+    .map_err(|error| {
+        io::Error::other(format!(
+            "could not load Nmap services: {error}. Run port -update."
+        ))
+    })?;
+    select(&catalog)
+}
+
 pub(super) fn update() -> io::Result<()> {
     let path = cache()?;
     let lock = refresh_lock(&path)?;
@@ -87,28 +99,65 @@ fn cache() -> io::Result<PathBuf> {
 
 fn fetch(path: &Path, timeout: Duration) -> io::Result<Catalog> {
     let source = download(SERVICES_URL, MAX_FILE_BYTES, timeout)?;
-    let catalog = parse(&source)?;
-    persist_rules(path, &source)?;
+    let catalog = parse(source)?;
+    persist_rules(path, &catalog.source)?;
     Ok(catalog)
 }
 
 #[derive(Default)]
-struct Catalog {
-    tcp: Vec<(u16, f64)>,
-    udp: Vec<(u16, f64)>,
+pub(crate) struct Catalog {
+    source: String,
+    tcp: Vec<Service>,
+    udp: Vec<Service>,
 }
 
-fn parse(source: &str) -> io::Result<Catalog> {
+struct Service {
+    ratio: f64,
+    name_start: u32,
+    name_len: u16,
+    port: u16,
+}
+
+impl Catalog {
+    pub(crate) fn matching_ports(
+        &self,
+        tcp: bool,
+        udp: bool,
+        matches: impl Fn(u16, &str) -> bool,
+    ) -> (Vec<u16>, Vec<u16>) {
+        let select = |entries: &[Service], enabled| {
+            let mut ports = Vec::new();
+            if enabled {
+                for entry in entries.iter().filter(|entry| entry.port != 0) {
+                    let start = entry.name_start as usize;
+                    let name = &self.source[start..start + usize::from(entry.name_len)];
+                    if matches(entry.port, name) {
+                        ports.push(entry.port);
+                    }
+                }
+                ports.sort_unstable();
+            }
+            ports
+        };
+        (select(&self.tcp, tcp), select(&self.udp, udp))
+    }
+}
+
+fn parse(source: String) -> io::Result<Catalog> {
     let mut catalog = Catalog::default();
-    for line in source.lines() {
+    let mut offset = 0;
+    for raw in source.split_inclusive('\n') {
+        let line = raw.trim_start();
+        let name_start = offset + raw.len() - line.len();
+        offset += raw.len();
         let mut fields = line
             .split('#')
             .next()
             .unwrap_or_default()
             .split_whitespace();
-        if fields.next().is_none() {
+        let Some(name) = fields.next() else {
             continue;
-        }
+        };
         let (port, protocol) = fields
             .next()
             .and_then(|value| value.split_once('/'))
@@ -137,23 +186,31 @@ fn parse(source: &str) -> io::Result<Catalog> {
         let ratio = ratio
             .filter(|ratio| (0.0..=1.0).contains(ratio))
             .ok_or_else(|| invalid("invalid Nmap port frequency"))?;
-        entries.push((port, ratio));
+        entries.push(Service {
+            ratio,
+            name_start: u32::try_from(name_start)
+                .map_err(|_| invalid("invalid Nmap service name offset"))?,
+            name_len: u16::try_from(name.len())
+                .map_err(|_| invalid("invalid Nmap service name length"))?,
+            port,
+        });
     }
     for entries in [&mut catalog.tcp, &mut catalog.udp] {
-        if !entries.iter().any(|&(_, ratio)| ratio > 0.0) {
+        if !entries.iter().any(|entry| entry.ratio > 0.0) {
             return Err(invalid(
                 "Nmap service file has no positive port frequencies",
             ));
         }
-        entries.sort_by_key(|&(port, _)| port);
-        entries.dedup_by_key(|&mut (port, _)| port);
-        entries.sort_by(|left, right| right.1.total_cmp(&left.1));
+        entries.sort_by_key(|entry| entry.port);
+        entries.dedup_by_key(|entry| entry.port);
+        entries.sort_by(|left, right| right.ratio.total_cmp(&left.ratio));
     }
+    catalog.source = source;
     Ok(catalog)
 }
 
 fn choose(
-    entries: &[(u16, f64)],
+    entries: &[Service],
     rank: Rank,
     restricted: bool,
     allowed: &[u16],
@@ -165,8 +222,8 @@ fn choose(
     };
     let mut ports = entries
         .iter()
-        .take_while(|&&(_, frequency)| frequency >= threshold)
-        .map(|&(port, _)| port)
+        .take_while(|entry| entry.ratio >= threshold)
+        .map(|entry| entry.port)
         .filter(|port| {
             (restricted && allowed.binary_search(port).is_ok()) || (!restricted && *port != 0)
         })
@@ -184,7 +241,8 @@ mod tests {
     #[test]
     fn ranks_allowed_ports_after_exclusions_with_stable_ties() {
         let catalog =
-            parse("ssh 22/tcp 0.20\nhttp 80/tcp 1/5\nhttps 443/tcp 0.3\ndns 53/udp 0.1\n").unwrap();
+            parse("ssh 22/tcp 0.20\nhttp 80/tcp 1/5\nhttps 443/tcp 0.3\ndns 53/udp 0.1\n".into())
+                .unwrap();
         assert_eq!(
             choose(&catalog.tcp, Rank::Count(1), false, &[], &[443]),
             [22]
@@ -204,6 +262,26 @@ mod tests {
             [22, 80, 443]
         );
         assert_eq!(choose(&catalog.udp, Rank::Count(1), false, &[], &[]), [53]);
-        assert!(parse("ssh 22/tcp NaN").is_err());
+        assert!(parse("ssh 22/tcp NaN".into()).is_err());
+    }
+
+    #[test]
+    fn service_names_share_the_ranked_catalog_and_protocol_membership() {
+        let catalog = parse(
+            "# test\n  domain 53/tcp 0.2 # tcp\r\n\tdomain 53/udp 0.5\nhttp-alt 8080/tcp 0.3\n\nunknown 54/udp 0.1".into(),
+        )
+        .unwrap();
+        assert_eq!(
+            catalog.matching_ports(true, true, |_, name| name == "domain"),
+            (vec![53], vec![53])
+        );
+        assert_eq!(
+            catalog.matching_ports(true, false, |_, name| name.starts_with("http")),
+            (vec![8080], vec![])
+        );
+        assert_eq!(
+            catalog.matching_ports(true, true, |port, _| (53..=54).contains(&port)),
+            (vec![53], vec![53, 54])
+        );
     }
 }

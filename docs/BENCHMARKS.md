@@ -10,6 +10,18 @@ Nmap uses `-T4` and skips host discovery, DNS, and retries. Naabu uses connect m
 
 ## Portable Mio TCP discovery
 
+### Service name and pacing build
+
+Nine rotating rounds on Apple M4 scanned all 65,535 TCP ports with a 512-socket budget and a 500 ms deadline. The scans ran with version detection and pacing disabled. All 27 runs matched the independent loopback open set. Both `port` builds reported complete coverage.
+
+| Scanner | Median wall | p95 wall | Median CPU | Median peak RSS |
+| --- | ---: | ---: | ---: | ---: |
+| `port` with cached names and pacing | 0.732 s | 0.917 s | 0.697 s | 3.25 MiB |
+| `port` v0.3.0 release | 0.735 s | 0.794 s | 0.722 s | 3.28 MiB |
+| RustScan 2.4.1 | 0.805 s | 0.857 s | 0.777 s | 4.75 MiB |
+
+The median was close to v0.3.0. The p95 is the slowest of nine samples, and the new build had the slowest run in the set.
+
 ### v0.3.0 verification
 
 Nine rotating rounds on Apple M4 scanned all 65,535 TCP ports with a 512-socket budget, a 500 ms timeout, and one attempt per port. All 27 runs matched the independent loopback open set, and both `port` builds reported complete coverage.
@@ -106,6 +118,22 @@ A separate loopback comparison against Nmap 7.993 with the same service frequenc
 | --- | ---: | ---: | ---: | ---: |
 | Explicit `-p` | 3.2 ms | 3.4 ms | 2.0 ms | 3.03 MiB |
 | `--top-ports` | 5.4 ms | 6.3 ms | 4.2 ms | 5.22 MiB |
+
+## Cached service names and UDP OpenAFS inventory
+
+Nine paired CLI runs on Apple M4 scanned the same 12 loopback TCP ports using `-p 'http*'` or their explicit numeric list. `nmap-services` was already on disk. A separate comparison with Nmap 7.993 confirmed identical TCP scopes for `git`, `http*`, `[1-24]`, and a ranked HTTP mask with a named exclusion.
+
+| TCP selection | Median wall | p95 wall | Median CPU | Median peak RSS |
+| --- | ---: | ---: | ---: | ---: |
+| Explicit `-p` | 3.2 ms | 3.4 ms | 2.1 ms | 3.05 MiB |
+| `-p 'http*'` | 5.4 ms | 5.8 ms | 4.1 ms | 5.23 MiB |
+
+Nine paired UDP/7001 scans used a loopback fixture that returned a version reply to the upstream AFS request. CLI and API confirmed `open` and returned OpenAFS 1.8.15 and its CPE. The published v0.3.0 build sent an empty datagram and reported `open|filtered` after the deadline.
+
+| UDP scan | Median wall | p95 wall | Median CPU | Median peak RSS |
+| --- | ---: | ---: | ---: | ---: |
+| Upstream OpenAFS probe | 11.0 ms | 14.7 ms | 7.8 ms | 5.86 MiB |
+| v0.3.0 empty UDP probe | 130.8 ms | 134.5 ms | 4.7 ms | 3.02 MiB |
 
 ## TCP inventory with HTTP and HTTPS headers
 

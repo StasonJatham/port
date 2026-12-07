@@ -10,6 +10,9 @@ pub(super) enum Kind {
     Ntp,
     Sip,
     Coap,
+    Rpcbind,
+    Xdmcp,
+    Afs,
 }
 
 #[derive(Debug)]
@@ -21,7 +24,7 @@ pub(super) struct Probe {
     request: &'static [u8],
 }
 
-pub(super) static PROBES: [Probe; 4] = [
+pub(super) static PROBES: [Probe; 7] = [
     Probe {
         kind: Kind::Dns,
         name: "DNSVersionBindReq",
@@ -64,6 +67,31 @@ pub(super) static PROBES: [Probe; 4] = [
         ports: &[5683],
         request: b"@\x01\x01\xce\xbb.well-known\x04core",
     },
+    Probe {
+        kind: Kind::Rpcbind,
+        name: "RPCCheck",
+        header: concat!(
+            r"RPCCheck q|\x72\xFE\x1D\x13\0\0\0\0\0\0\0\x02\0\x01\x86\xA0\0\x01\x97\x7C",
+            r"\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0|",
+        ),
+        ports: &[111],
+        request: b"\x72\xFE\x1D\x13\0\0\0\0\0\0\0\x02\0\x01\x86\xA0\0\x01\x97\x7C\
+                  \0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0",
+    },
+    Probe {
+        kind: Kind::Xdmcp,
+        name: "xdmcp",
+        header: r"xdmcp q|\0\x01\0\x02\0\x01\0|",
+        ports: &[177],
+        request: b"\0\x01\0\x02\0\x01\0",
+    },
+    Probe {
+        kind: Kind::Afs,
+        name: "AFSVersionRequest",
+        header: r"AFSVersionRequest q|\0\0\x03\xe7\0\0\0\0\0\0\0\x65\0\0\0\0\0\0\0\0\x0d\x05\0\0\0\0\0\0\0\0\0\0|",
+        ports: &[7001],
+        request: b"\0\0\x03\xe7\0\0\0\0\0\0\0\x65\0\0\0\0\0\0\0\0\x0d\x05\0\0\0\0\0\0\0\0\0\0",
+    },
 ];
 
 impl Probe {
@@ -75,6 +103,9 @@ impl Probe {
                 Kind::Ntp => fields.next() == Some("ntp"),
                 Kind::Sip => matches!(fields.next(), Some("sip" | "sip-proxy")),
                 Kind::Coap => fields.next() == Some("coap"),
+                Kind::Rpcbind => fields.next() == Some("rpcbind"),
+                Kind::Xdmcp => fields.next() == Some("xdmcp"),
+                Kind::Afs => fields.next() == Some("afs"),
             }
     }
 
@@ -95,6 +126,24 @@ impl Probe {
             Kind::Sip => sip_response(response),
             Kind::Coap => {
                 response.len() >= 4 && response[0] == 0x60 && response[2..4] == self.request[2..4]
+            }
+            Kind::Rpcbind => {
+                response.len() >= 24
+                    && response[..4] == self.request[..4]
+                    && response[4..8] == 1u32.to_be_bytes()
+            }
+            Kind::Xdmcp => {
+                response.len() >= 6
+                    && response[..2] == self.request[..2]
+                    && matches!(response[2..4], [0, 5 | 6])
+                    && usize::from(u16::from_be_bytes([response[4], response[5]]))
+                        == response.len() - 6
+            }
+            Kind::Afs => {
+                response.len() > 28
+                    && response[..12] == self.request[..12]
+                    && response[20] == self.request[20]
+                    && response[21] & 1 == 0
             }
         }
     }
@@ -225,6 +274,13 @@ mod tests {
         let mut ntp = [0; 48];
         ntp[..2].copy_from_slice(b"$\x01");
         ntp[24..32].copy_from_slice(&PROBES[1].request[40..48]);
+        let mut rpc_reply = [0; 24];
+        rpc_reply[..4].copy_from_slice(&PROBES[4].request[..4]);
+        rpc_reply[7] = 1;
+        rpc_reply[23] = 1;
+        let mut afs_reply = PROBES[6].request[..28].to_vec();
+        afs_reply[21] &= !1;
+        afs_reply.extend_from_slice(b"Fixture AFS 1.2.3\0");
         let cases = [
             (
                 &PROBES[1],
@@ -249,6 +305,30 @@ mod tests {
                 b"`E\x01\xce",
                 3,
                 None,
+            ),
+            (
+                &PROBES[4],
+                111,
+                r"match rpcbind m|^.{4}\0\0\0\x01|s p/Fixture RPC/",
+                rpc_reply.as_slice(),
+                0,
+                None,
+            ),
+            (
+                &PROBES[5],
+                177,
+                r"match xdmcp m|^\0\x01\0\x06| p/Fixture XDMCP/",
+                b"\0\x01\0\x06\0\x06\0\x01X\0\x01Y",
+                5,
+                None,
+            ),
+            (
+                &PROBES[6],
+                7001,
+                r"match afs m|^.{28}Fixture AFS ([\d.]+)\0|s p/Fixture AFS/ v/$1/",
+                afs_reply.as_slice(),
+                21,
+                Some("1.2.3"),
             ),
         ];
         for (probe, port, rule, ..) in cases {

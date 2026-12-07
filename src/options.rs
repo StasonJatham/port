@@ -1,4 +1,5 @@
-use crate::service_rules::ports::{Rank, Selection};
+use crate::service_rules::ports::{self, Catalog, Rank, Selection};
+use std::collections::BTreeSet;
 use std::io;
 use std::num::NonZeroU32;
 use std::time::Duration;
@@ -21,10 +22,21 @@ pub struct Options {
     pub open_only: bool,
     pub tcp_timeout: Duration,
     pub udp_timeout: Duration,
+    pub host_timeout: Option<Duration>,
+    pub scan_delay: Duration,
     pub max_retries: u8,
     pub max_rate: Option<NonZeroU32>,
     pub(crate) service_rules: Option<std::sync::Arc<crate::service_rules::RuleSet>>,
     ranked_ports: Option<Selection>,
+    named_ports: Option<NamedSelection>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct NamedSelection {
+    include: Option<String>,
+    exclude: Option<String>,
+    tcp: bool,
+    udp: bool,
 }
 
 impl Options {
@@ -43,6 +55,8 @@ impl Options {
         let mut exclude = None;
         let mut tcp_timeout = None;
         let mut udp_timeout = None;
+        let mut host_timeout = None;
+        let mut scan_delay = None;
         let mut max_retries = None;
         let mut max_rate = None;
         let mut args = flags.iter().map(String::as_str);
@@ -109,6 +123,12 @@ impl Options {
                 "--exclude-ports" => set_once(&mut exclude, required()?, name)?,
                 "--tcp-timeout" => set_once(&mut tcp_timeout, duration(required()?, name)?, name)?,
                 "--udp-timeout" => set_once(&mut udp_timeout, duration(required()?, name)?, name)?,
+                "--host-timeout" => {
+                    set_once(&mut host_timeout, nmap_duration(required()?, name)?, name)?
+                }
+                "--scan-delay" => {
+                    set_once(&mut scan_delay, nmap_duration(required()?, name)?, name)?
+                }
                 "--max-retries" => set_once(&mut max_retries, number(required()?, name)?, name)?,
                 "--max-rate" => set_once(&mut max_rate, number(required()?, name)?, name)?,
                 "-sC" | "--script" => {
@@ -127,18 +147,30 @@ impl Options {
         }
         let rank = rank.or(fast.then_some(Rank::Count(100)));
         let restricted = ports.is_some();
-        let excluded = exclude
-            .map(|exclude| select(exclude, tcp, udp))
-            .transpose()?
-            .unwrap_or_default();
+        let named_ports = [ports, exclude]
+            .into_iter()
+            .flatten()
+            .any(uses_service_catalog)
+            .then(|| NamedSelection {
+                include: ports.map(str::to_owned),
+                exclude: exclude.map(str::to_owned),
+                tcp,
+                udp,
+            });
+        let select = |value| {
+            let source = if named_ports.is_some() {
+                ServiceNames::Preview
+            } else {
+                ServiceNames::BuiltIn
+            };
+            select_ports(value, tcp, udp, source)
+        };
+        let excluded = exclude.map(select).transpose()?.unwrap_or_default();
 
-        let (mut tcp_ports, mut udp_ports) = if let Some(ports) = ports {
-            select(ports, tcp, udp)?
+        let mut selected = if let Some(ports) = ports {
+            select(ports)?
         } else if rank.is_none() {
-            (
-                if tcp { TCP_COMMON.to_vec() } else { Vec::new() },
-                if udp { UDP_COMMON.to_vec() } else { Vec::new() },
-            )
+            default_ports(tcp, udp)
         } else {
             (Vec::new(), Vec::new())
         };
@@ -151,17 +183,16 @@ impl Options {
                 excluded,
             })
         } else {
-            tcp_ports.retain(|p| excluded.0.binary_search(p).is_err());
-            udp_ports.retain(|p| excluded.1.binary_search(p).is_err());
-            if tcp_ports.is_empty() && udp_ports.is_empty() {
+            exclude_ports(&mut selected, &excluded);
+            if named_ports.is_none() && selected.0.is_empty() && selected.1.is_empty() {
                 return Err("no ports selected for the requested protocols".into());
             }
             None
         };
 
         Ok(Self {
-            tcp: tcp_ports,
-            udp: udp_ports,
+            tcp: selected.0,
+            udp: selected.1,
             ipv6,
             version,
             all_service_ports,
@@ -170,15 +201,23 @@ impl Options {
             open_only,
             tcp_timeout: tcp_timeout.unwrap_or(Duration::from_millis(500)),
             udp_timeout: udp_timeout.unwrap_or(Duration::from_millis(300)),
+            host_timeout: host_timeout.filter(|timeout| !timeout.is_zero()),
+            scan_delay: scan_delay.unwrap_or_default(),
             max_retries: max_retries.unwrap_or_default(),
             max_rate,
             service_rules: None,
             ranked_ports,
+            named_ports,
         })
     }
 
-    pub(crate) async fn resolve_ranked_ports(&mut self) -> io::Result<()> {
-        if let Some(selection) = self.ranked_ports.take() {
+    pub(crate) async fn resolve_ports(&mut self) -> io::Result<()> {
+        let ranked = self.ranked_ports.take();
+        if let Some(named) = self.named_ports.take() {
+            (self.tcp, self.udp) = tokio::task::spawn_blocking(move || named.resolve(ranked))
+                .await
+                .map_err(io::Error::other)??;
+        } else if let Some(selection) = ranked {
             let allowed = (std::mem::take(&mut self.tcp), std::mem::take(&mut self.udp));
             (self.tcp, self.udp) = tokio::task::spawn_blocking(move || selection.resolve(allowed))
                 .await
@@ -188,6 +227,64 @@ impl Options {
     }
 }
 
+impl NamedSelection {
+    fn resolve(self, ranked: Option<Selection>) -> io::Result<(Vec<u16>, Vec<u16>)> {
+        ports::with_catalog(|catalog| {
+            let select = |value| {
+                select_ports(value, self.tcp, self.udp, ServiceNames::Upstream(catalog))
+                    .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))
+            };
+            let excluded = self
+                .exclude
+                .as_deref()
+                .map(select)
+                .transpose()?
+                .unwrap_or_default();
+            let mut selected = match self.include.as_deref() {
+                Some(ports) => select(ports)?,
+                None if ranked.is_some() => (Vec::new(), Vec::new()),
+                None => default_ports(self.tcp, self.udp),
+            };
+            if let Some(mut selection) = ranked {
+                selection.excluded = excluded;
+                return selection.resolve_in(selected, catalog);
+            }
+            exclude_ports(&mut selected, &excluded);
+            if selected.0.is_empty() && selected.1.is_empty() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "no ports selected for the requested protocols",
+                ));
+            }
+            Ok(selected)
+        })
+    }
+}
+
+fn uses_service_catalog(value: &str) -> bool {
+    value.split(',').any(|token| {
+        let term = token.split_once(':').map_or(token, |(_, term)| term).trim();
+        term.contains(['[', '*', '?'])
+            || term.as_bytes().first().is_some_and(u8::is_ascii_alphabetic)
+    })
+}
+
+fn default_ports(tcp: bool, udp: bool) -> (Vec<u16>, Vec<u16>) {
+    (
+        if tcp { TCP_COMMON.to_vec() } else { Vec::new() },
+        if udp { UDP_COMMON.to_vec() } else { Vec::new() },
+    )
+}
+
+fn exclude_ports(ports: &mut (Vec<u16>, Vec<u16>), excluded: &(Vec<u16>, Vec<u16>)) {
+    ports
+        .0
+        .retain(|port| excluded.0.binary_search(port).is_err());
+    ports
+        .1
+        .retain(|port| excluded.1.binary_search(port).is_err());
+}
+
 pub fn takes_value(flag: &str) -> bool {
     matches!(
         flag,
@@ -195,6 +292,8 @@ pub fn takes_value(flag: &str) -> bool {
             | "--script"
             | "--tcp-timeout"
             | "--udp-timeout"
+            | "--host-timeout"
+            | "--scan-delay"
             | "--max-retries"
             | "--max-rate"
             | "--version-intensity"
@@ -239,15 +338,55 @@ fn duration(input: &str, flag: &str) -> Result<Duration, String> {
     Ok(Duration::from_millis(millis.into()))
 }
 
+fn nmap_duration(input: &str, flag: &str) -> Result<Duration, String> {
+    let input = input.to_ascii_lowercase();
+    let (value, units) = if let Some(value) = input.strip_suffix("ms") {
+        (value, 1.0)
+    } else if let Some(value) = input.strip_suffix('s') {
+        (value, 1_000.0)
+    } else if let Some(value) = input.strip_suffix('m') {
+        (value, 60_000.0)
+    } else if let Some(value) = input.strip_suffix('h') {
+        (value, 3_600_000.0)
+    } else {
+        (input.as_str(), 1_000.0)
+    };
+    let millis = value
+        .parse::<f64>()
+        .ok()
+        .map(|amount| amount * units)
+        .filter(|&amount| (0.0..=f64::from(i32::MAX)).contains(&amount))
+        .ok_or_else(|| format!("invalid duration for {flag}: {input:?}"))?;
+    Ok(Duration::from_millis(millis as u64))
+}
+
 pub(crate) fn select(value: &str, tcp: bool, udp: bool) -> Result<(Vec<u16>, Vec<u16>), String> {
+    select_ports(value, tcp, udp, ServiceNames::BuiltIn)
+}
+
+enum ServiceNames<'a> {
+    BuiltIn,
+    Preview,
+    Upstream(&'a Catalog),
+}
+
+fn select_ports(
+    value: &str,
+    tcp: bool,
+    udp: bool,
+    source: ServiceNames<'_>,
+) -> Result<(Vec<u16>, Vec<u16>), String> {
     let mut tcp_ports = Vec::new();
     let mut udp_ports = Vec::new();
     let mut tcp_names = [false; NAMED_PORTS.len()];
     let mut udp_names = [false; NAMED_PORTS.len()];
+    let mut matched_tcp = Vec::new();
+    let mut matched_udp = Vec::new();
+    let mut masks = BTreeSet::new();
     let (mut use_tcp, mut use_udp) = (tcp, udp);
-    for token in value.split(',') {
+    for token in value.split(',').map(str::trim) {
         let term = if let Some((qualifier, term)) = token.split_once(':') {
-            (use_tcp, use_udp) = match qualifier {
+            (use_tcp, use_udp) = match qualifier.trim() {
                 "T" if tcp => (true, false),
                 "U" if udp => (false, true),
                 "T" | "U" => {
@@ -255,7 +394,7 @@ pub(crate) fn select(value: &str, tcp: bool, udp: bool) -> Result<(Vec<u16>, Vec
                 }
                 _ => return Err(format!("unsupported port qualifier {qualifier:?}")),
             };
-            term
+            term.trim()
         } else {
             token
         };
@@ -273,6 +412,34 @@ pub(crate) fn select(value: &str, tcp: bool, udp: bool) -> Result<(Vec<u16>, Vec
             || wildcard
             || term.as_bytes().first().is_some_and(u8::is_ascii_alphabetic)
         {
+            let matches_name = |name: &str| {
+                if wildcard {
+                    wildcard_matches(term, name)
+                } else {
+                    term.eq_ignore_ascii_case(name)
+                }
+            };
+            if let ServiceNames::Upstream(catalog) = source {
+                if !masks.insert((use_tcp, use_udp, term)) {
+                    continue;
+                }
+                let (tcp, udp) = catalog.matching_ports(use_tcp, use_udp, |port, name| {
+                    named_range.map_or_else(
+                        || matches_name(name),
+                        |(first, last)| (first..=last).contains(&port),
+                    )
+                });
+                if !tcp.is_empty() || !udp.is_empty() || named_range.is_some() {
+                    record_named_ports(&mut matched_tcp, tcp);
+                    record_named_ports(&mut matched_udp, udp);
+                    continue;
+                }
+                if wildcard {
+                    return Err(format!(
+                        "unknown named port {term:?} for the selected protocols"
+                    ));
+                }
+            }
             let mut matched = false;
             for (index, &(names, port, transport)) in NAMED_PORTS.iter().enumerate() {
                 let tcp =
@@ -282,13 +449,7 @@ pub(crate) fn select(value: &str, tcp: bool, udp: bool) -> Result<(Vec<u16>, Vec
                 if (tcp || udp)
                     && match named_range {
                         Some((first, last)) => (first..=last).contains(&port),
-                        None => names.iter().any(|name| {
-                            if wildcard {
-                                wildcard_matches(term, name)
-                            } else {
-                                term.eq_ignore_ascii_case(name)
-                            }
-                        }),
+                        None => names.iter().any(|name| matches_name(name)),
                     }
                 {
                     tcp_names[index] |= tcp;
@@ -296,7 +457,7 @@ pub(crate) fn select(value: &str, tcp: bool, udp: bool) -> Result<(Vec<u16>, Vec
                     matched = true;
                 }
             }
-            if !matched {
+            if !matched && !matches!(source, ServiceNames::Preview) {
                 if named_range.is_some() {
                     return Err(format!(
                         "no named ports in range {term:?} for the selected protocols"
@@ -320,7 +481,24 @@ pub(crate) fn select(value: &str, tcp: bool, udp: bool) -> Result<(Vec<u16>, Vec
         tcp_ports.extend(tcp_names[index].then_some((port, port)));
         udp_ports.extend(udp_names[index].then_some((port, port)));
     }
+    for (ranges, matches) in [(&mut tcp_ports, matched_tcp), (&mut udp_ports, matched_udp)] {
+        ranges.extend(
+            matches
+                .into_iter()
+                .enumerate()
+                .filter_map(|(port, matched)| matched.then_some((port as u16, port as u16))),
+        );
+    }
     Ok((expand(tcp_ports), expand(udp_ports)))
+}
+
+fn record_named_ports(matched: &mut Vec<bool>, ports: Vec<u16>) {
+    if !ports.is_empty() {
+        matched.resize(usize::from(u16::MAX) + 1, false);
+        for port in ports {
+            matched[usize::from(port)] = true;
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -496,7 +674,7 @@ mod tests {
             "-pT:80,443,8080,U:53,67,443".into(),
         ])
         .unwrap();
-        assert_eq!(wildcard, numeric);
+        assert_eq!((wildcard.tcp, wildcard.udp), (numeric.tcp, numeric.udp));
         assert_eq!(
             select("T:h*p**-a?t,U:?ns", true, true).unwrap(),
             (vec![8080, 8443], vec![53])
@@ -517,7 +695,7 @@ mod tests {
         let numeric =
             Options::parse(&["-sT".into(), "-sU".into(), "-pT:20,25,U:53,67-69,88".into()])
                 .unwrap();
-        assert_eq!(bracketed, numeric);
+        assert_eq!((bracketed.tcp, bracketed.udp), (numeric.tcp, numeric.udp));
         assert_eq!(
             select("T:[8080-],U:[443]", true, true).unwrap(),
             (vec![8080, 8443, 27017], vec![443])

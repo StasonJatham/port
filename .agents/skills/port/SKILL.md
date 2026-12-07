@@ -19,8 +19,9 @@ port --json -sT -sU -sV -p T:8080,U:53 127.0.0.1
 ```
 
 - Choose `-sT` for TCP and `-sU` for UDP. With both, qualify separate port lists with `T:` and `U:`. Use `-6` for IPv6 and `-p-` when the entire port range is in scope.
-- Use `-F` for the 100 most common ports per protocol, `--top-ports <count>` to choose a count, or `--port-ratio <ratio>` to choose a frequency threshold above 0 and below 1. Scan an explicit scope with `-p` when the caller provides ports.
-- Add `-sV` for TCP fingerprints, web headers and titles, and DNS, NTP, SIP, and CoAP identification on supported UDP ports. Ranked and version scans populate the required cache files on first use and refresh them after seven days. Run `port -update` to refresh both files.
+- Use `-F` for the 100 most common ports per protocol, `--top-ports <count>` for a different count, or `--port-ratio <ratio>` for a frequency threshold above 0 and below 1. Use `-p` for an explicit scope. Quote service selectors such as `'http*'` and `'[1-1024]'` in shell commands.
+- Add `-sV` for TCP fingerprints, web headers and titles, and DNS, NTP, SIP, CoAP, rpcbind, XDMCP, and OpenAFS identification on supported UDP ports. Named, ranked, and version scans populate their cache files on first use and refresh after seven days. Run `port -update` to refresh both files.
+- Use `--scan-delay <time>` to space discovery attempts. Use `--host-timeout <time>` to cap work on the resolved target. A timeout ends with a `failed` report and retains partial findings. Both options accept seconds by default or `ms`, `s`, `m`, and `h` suffixes.
 - Add `--open` when the answer only needs confirmed open ports. Keep the full findings when the task needs closed or uncertain states. Use `-oJ <file>` or `-oN <file>` when the caller asks for a saved JSON or text report.
 - Use `port import-nmap --json <report.xml>` to read saved Nmap results, including NSE output.
 

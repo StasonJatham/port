@@ -54,6 +54,14 @@ fn cli_and_api_inventory_use_the_same_results_and_support_cancellation() {
     let tcp = listener.local_addr().unwrap().port();
     let silent = UdpSocket::bind("127.0.0.1:0").unwrap();
     let udp = silent.local_addr().unwrap().port();
+    let cache = tempfile::tempdir().unwrap();
+    std::fs::write(
+        cache.path().join("nmap-services"),
+        format!(
+            "fixture-web {tcp}/tcp 0.9\nfixture-other 1/tcp 0.8\nfixture-silent {udp}/udp 0.4\n"
+        ),
+    )
+    .unwrap();
     let cli = Command::new(binary)
         .args([
             "--json",
@@ -94,6 +102,7 @@ fn cli_and_api_inventory_use_the_same_results_and_support_cancellation() {
     let mut server = Server(
         Command::new(binary)
             .args(["serve", "--bind", "127.0.0.1:0", "--allow", "127.0.0.1"])
+            .env("PORT_CACHE_DIR", cache.path())
             .stderr(Stdio::piped())
             .spawn()
             .unwrap(),
@@ -137,6 +146,52 @@ fn cli_and_api_inventory_use_the_same_results_and_support_cancellation() {
     assert_eq!(api["status"], "completed");
     assert_eq!(api["coverage"], cli["coverage"]);
     assert_eq!(api["findings"], cli["findings"]);
+
+    let named = [
+        "--open",
+        "--top-ports",
+        "1",
+        "-p",
+        "fixture-*",
+        "--exclude-ports",
+        "fixture-other",
+    ];
+    let output = Command::new(binary)
+        .args(["--json", "127.0.0.1"])
+        .args(named)
+        .env("PORT_CACHE_DIR", cache.path())
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["findings"], cli["findings"]);
+    let (status, named) = request(
+        &agent,
+        "POST",
+        &scans,
+        json!({"target":"127.0.0.1","flags":named}),
+    );
+    assert_eq!(status, 200);
+    assert_eq!(named["id"], completed["id"]);
+
+    let timeout_flags = |duration| {
+        json!({"target":"127.0.0.1","flags":[
+            "-sU", "-p", udp.to_string(), "--udp-timeout", "2s", "--host-timeout", duration
+        ]})
+    };
+    let (status, limited) = request(&agent, "POST", &scans, timeout_flags("100ms"));
+    assert_eq!(status, 202);
+    let job = format!("{scans}/{}", limited["id"].as_str().unwrap());
+    let report = finished(&agent, &job);
+    assert_eq!(report["status"], "failed");
+    assert_eq!(report["coverage"]["completed"], 0);
+    let (status, duplicate) = request(&agent, "POST", &scans, timeout_flags("0.1"));
+    assert_eq!(status, 200);
+    assert_eq!(duplicate["id"], limited["id"]);
 
     #[cfg(unix)]
     {

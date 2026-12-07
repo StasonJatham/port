@@ -5,7 +5,7 @@ info:
   description: |
     Local API for authorized inventory of a single allowlisted target.
     Bind to loopback and pin the validated addresses for the duration of a scan.
-    Version scans and ranked port selections fetch upstream data on first use and refresh it after seven days. Cache updates apply to new jobs.
+    Version scans and named or ranked port selections fetch upstream data on first use and refresh it after seven days. Cache updates apply to new jobs.
 servers:
   - url: http://127.0.0.1:8080
     description: Example loopback listener
@@ -163,14 +163,17 @@ components:
           description: |
             Individual CLI tokens. Supported scan options include `-p`, `-p-`, `-F`, `-r`, `--top-ports`, `--port-ratio`,
             `--exclude-ports`, `-sT`, `-sU`, `-6`, `-sV`, `--details`, and `--open`.
-            Version scans use cached TCP fingerprints and registered web, DNS, NTP, SIP, and CoAP inventory probes.
+            Version scans use cached TCP fingerprints and registered web, DNS, NTP, SIP, CoAP, rpcbind, XDMCP, and OpenAFS inventory probes.
             Ranked scans use cached Nmap service frequencies. Exclusions apply before ranking.
             HTTP and HTTPS fingerprints can include the Server header and page title.
             Registered version probes run at all levels of `--version-intensity`, including `--version-light` and `--version-all`.
-            Port selections accept `*` and `?` in built-in service names and bracketed service ranges such as `[1-1024]`.
+            Port selections and exclusions accept cached service names, `*` and `?` wildcards, and bracketed service ranges such as `[1-1024]`.
             `--allports` overrides exclusions from the service match rules.
             `--tcp-timeout`, `--udp-timeout`, `--max-retries`, and `--max-rate`
-            control discovery. `-O` adds TCP fingerprints and service-derived OS hints, `--traceroute`
+            control discovery. `--scan-delay` sets the minimum spacing between discovery attempts.
+            `--host-timeout` caps scanning work on the resolved target. A timeout preserves partial findings in a `failed` report.
+            Both timing flags accept seconds or an `ms`, `s`, `m`, or `h` suffix.
+            `-O` adds TCP fingerprints and service-derived OS hints, `--traceroute`
             adds route diagnostics, and `-A` combines these with service detection.
             `-n` and `-Pn` are accepted because reverse DNS and host discovery are already disabled.
             Use a separate array item for values. Omit flags to use scan defaults.
