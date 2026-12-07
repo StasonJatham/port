@@ -1,0 +1,12 @@
+[package]
+name = "port-web-ui"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio"] }
+hyper-util = { version = "0.1", features = ["client-legacy", "http1", "tokio"] }
+serde_json = "1"
+tokio = { version = "1", features = ["macros", "net", "rt", "signal", "time"] }
+uuid = { version = "1", features = ["serde"] }

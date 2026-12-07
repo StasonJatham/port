@@ -66,6 +66,8 @@ curl -sS http://127.0.0.1:8080/v1/scans \
 
 Poll `GET /v1/scans/{id}` for status, coverage, and current findings. Use `DELETE /v1/scans/{id}` to cancel. Equivalent requests share a job ID while active and for up to 60 seconds afterward. The API accepts one active job and scans addresses explicitly supplied with `--allow`. [OpenAPI contract](docs/openapi.yaml)
 
+Run the standalone Rust web UI example to submit scans from a browser and watch results as they arrive. [Web UI example](examples/web-ui/README.md)
+
 ## Benchmarks
 
 These benchmarks ran on an Apple M4 with macOS 27.2.1. Values are medians. Wall time includes process startup and output formatting. [Methodology and reproduction commands](docs/BENCHMARKS.md)

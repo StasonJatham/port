@@ -1,3 +1,4 @@
 /.references/
 /benchmarks/
 /target/
+/examples/web-ui/target/

@@ -1,0 +1,66 @@
+<!doctype html>
+<html lang="en">
+<head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta name="color-scheme" content="light dark">
+    <title>port · Port scanner</title>
+    <link rel="icon" href="/port.png" type="image/png">
+    <link rel="stylesheet" href="/app.css">
+    <script defer src="/app.js"></script>
+</head>
+<body>
+    <main>
+        <header class="intro">
+            <img src="/port.png" width="64" height="64" alt="">
+            <h1>Port scanner</h1>
+        </header>
+
+        <form id="scan-form" class="card">
+            <fieldset id="scan-fields" aria-label="Scan configuration">
+                <label for="target">Target
+                    <input id="target" name="target" value="127.0.0.1" placeholder="IP address or hostname" required maxlength="253" autocomplete="off" spellcheck="false">
+                </label>
+                <label for="ports">Ports
+                    <input id="ports" name="ports" placeholder="Common ports" maxlength="4096" autocomplete="off" spellcheck="false">
+                </label>
+                <label for="protocol">Protocol
+                    <select id="protocol" name="protocol">
+                        <option value="tcp">TCP</option>
+                        <option value="udp">UDP</option>
+                        <option value="both">TCP + UDP</option>
+                    </select>
+                </label>
+                <button type="submit" class="primary">Scan</button>
+            </fieldset>
+            <p class="hint">Use a target allowed by <code>port serve</code>.</p>
+        </form>
+
+        <section class="card results" aria-labelledby="results-title">
+            <header class="results-header">
+                <h2 id="results-title">Results</h2>
+                <div class="actions">
+                    <p id="status" role="status" class="status" data-state="ready">Ready</p>
+                    <button id="cancel" type="button" class="secondary" hidden>Cancel</button>
+                </div>
+            </header>
+            <p id="error" role="alert" class="error" hidden></p>
+            <div id="metrics" class="metrics" hidden>
+                <dl>
+                    <div><dt>Checked</dt><dd id="coverage">0 / 0</dd></div>
+                    <div><dt>Open</dt><dd id="open-count">0</dd></div>
+                    <div><dt>Elapsed</dt><dd id="elapsed">0 ms</dd></div>
+                </dl>
+                <progress id="progress" aria-label="Scan progress" value="0" max="1"></progress>
+            </div>
+            <p id="empty" class="empty">Open ports and service details will appear here.</p>
+            <div id="findings" class="findings" hidden>
+                <table aria-label="Open ports">
+                    <thead><tr><th scope="col">Port</th><th scope="col">Address</th><th scope="col">Service</th><th scope="col">Version</th></tr></thead>
+                    <tbody id="rows"></tbody>
+                </table>
+            </div>
+        </section>
+    </main>
+</body>
+</html>
