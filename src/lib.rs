@@ -1,5 +1,6 @@
 pub mod api;
 mod diagnostics;
+mod metrics;
 pub mod nmap_report;
 pub mod options;
 pub mod report;

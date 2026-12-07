@@ -79,6 +79,8 @@ curl -fsS 'http://127.0.0.1:8080/v1/scans/SCAN_ID'
 
 Poll `GET /v1/scans/{id}` for status, coverage, and current findings. `DELETE /v1/scans/{id}` requests cancellation. Equivalent submissions share a job ID while active or retained. [OpenAPI spec](docs/openapi.yaml) · [Rust web UI example](examples/web-ui/README.md)
 
+Each snapshot includes `stats` with elapsed time, phase durations, scan rate, outcome counts, process CPU time, peak resident memory, and probe traffic. `port_timings` gives discovery duration, attempts, and separate TCP service timing when available. Traffic measures socket data from TCP service probes and UDP discovery. [Metrics schema](docs/openapi.yaml)
+
 ## Benchmarks
 
 These Apple M4 measurements cover discovery and service identification. [Methods, versions, and results](docs/BENCHMARKS.md)

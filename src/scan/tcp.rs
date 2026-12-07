@@ -1,4 +1,5 @@
 use super::{Discovery, Outcome, REPORT_INTERVAL, classify_error};
+use crate::metrics::{PortTiming, micros};
 use crate::report::{PortState, Protocol};
 use crate::request::ScanRequest;
 use mio::{Events, Interest, Poll, Registry, Token, Waker, net::TcpStream};
@@ -16,6 +17,8 @@ const WAKE: Token = Token(usize::MAX);
 struct Attempt {
     address: SocketAddr,
     retries_left: u8,
+    started: Option<Instant>,
+    attempts: u16,
 }
 
 struct Connection {
@@ -130,6 +133,8 @@ impl Inventory {
                         ports[index % ports.len()],
                     ),
                     retries_left: self.request.options.max_retries,
+                    started: progress.metrics.is_some().then(Instant::now),
+                    attempts: 1,
                 }
             };
             match connect(
@@ -247,9 +252,17 @@ fn record(
     let outcome = result.map_err(|error| format!("tcp probe for {address} failed: {error}"))?;
     if attempt.retries_left > 0 && outcome == (PortState::Inconclusive, "connection timed out") {
         attempt.retries_left -= 1;
+        attempt.attempts += 1;
         retries.push(attempt);
     } else {
-        progress.record(address, Protocol::Tcp, outcome, None);
+        let timing = attempt.started.map(|started| PortTiming {
+            endpoint: address,
+            protocol: Protocol::Tcp,
+            discovery_us: micros(started.elapsed()),
+            attempts: attempt.attempts,
+            service_us: None,
+        });
+        progress.record(address, Protocol::Tcp, outcome, None, timing);
     }
     Ok(())
 }
@@ -340,6 +353,9 @@ mod tests {
             keep_closed: true,
             open_only: false,
             pending: Vec::new(),
+            pending_timings: Vec::new(),
+            outcomes: Default::default(),
+            metrics: None,
             attempted: 1,
             completed: 0,
             tcp_fingerprints: None,
@@ -361,6 +377,8 @@ mod tests {
             Attempt {
                 address,
                 retries_left: request.options.max_retries,
+                started: None,
+                attempts: 1,
             },
         );
         assert!(!inventory.step(&mut progress, &stop, false).unwrap());

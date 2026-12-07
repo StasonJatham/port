@@ -149,10 +149,19 @@ button:hover:enabled { opacity: .83; }
     background: var(--inset);
 }
 
-.metrics dl { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; }
+.metrics dl { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; }
+.metrics .resources {
+    grid-template-columns: repeat(auto-fit, minmax(105px, 1fr));
+    gap: 10px 12px;
+    margin-top: 12px;
+}
+.metrics .resources[hidden] { display: none; }
 dt { color: var(--muted); font-size: .75rem; }
 dd { font-size: .93rem; font-weight: 650; font-variant-numeric: tabular-nums; }
 progress { display: block; width: 100%; height: 5px; margin-top: 12px; accent-color: var(--accent); }
+.phases { color: var(--muted); font-size: .77rem; margin-top: 9px; }
+.port-timing { font-variant-numeric: tabular-nums; white-space: nowrap; }
+.port-timing small { display: block; color: var(--muted); }
 
 .findings { margin-top: 14px; overflow-x: auto; }
 table { width: 100%; border-collapse: collapse; text-align: left; font-size: .87rem; }

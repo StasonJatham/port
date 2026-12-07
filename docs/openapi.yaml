@@ -181,13 +181,52 @@ components:
             Use a separate array item for values. Omit flags to use scan defaults.
     ScanSnapshot:
       type: object
-      required: [id, report]
+      required: [id, report, stats, port_timings]
       properties:
         id:
           type: string
           format: uuid
         report:
           $ref: '#/components/schemas/ScanReport'
+        stats:
+          $ref: '#/components/schemas/ScanStats'
+        port_timings:
+          type: array
+          description: Timing for each retained finding. Match entries by endpoint and protocol.
+          items:
+            $ref: '#/components/schemas/PortTiming'
+    ScanStats:
+      type: object
+      description: Live scan measurements. Final values are fixed once the job finishes.
+      required: [elapsed_us, discovery_us, service_us, diagnostics_us, discovery_ports_per_second, outcomes, process_cpu_us, process_peak_rss_bytes, probe_bytes_sent, probe_bytes_received, probe_bytes_per_second]
+      properties:
+        elapsed_us: {type: integer, minimum: 0, description: Scan wall time in microseconds.}
+        discovery_us: {type: [integer, 'null'], minimum: 0, description: Discovery phase duration once it ends.}
+        service_us: {type: [integer, 'null'], minimum: 0, description: TCP service identification phase duration when run.}
+        diagnostics_us: {type: [integer, 'null'], minimum: 0, description: Diagnostics phase duration when run.}
+        discovery_ports_per_second: {type: number, minimum: 0, description: Average completed endpoints per second of discovery.}
+        outcomes:
+          type: object
+          description: Counts cover all completed probes, including findings omitted by --open.
+          required: [open, closed, uncertain]
+          properties:
+            open: {type: integer, minimum: 0}
+            closed: {type: integer, minimum: 0}
+            uncertain: {type: integer, minimum: 0}
+        process_cpu_us: {type: [integer, 'null'], minimum: 0, description: User and system CPU time used by the API process during the job interval.}
+        process_peak_rss_bytes: {type: [integer, 'null'], minimum: 0, description: Lifetime peak resident memory of the API process in bytes.}
+        probe_bytes_sent: {type: integer, minimum: 0, description: Socket bytes written by TCP service and UDP discovery probes.}
+        probe_bytes_received: {type: integer, minimum: 0, description: Socket bytes read by TCP service and UDP discovery probes.}
+        probe_bytes_per_second: {type: number, minimum: 0, description: Average combined probe bytes per second of scan wall time. Counts socket data including TLS records.}
+    PortTiming:
+      type: object
+      required: [endpoint, protocol, discovery_us, attempts]
+      properties:
+        endpoint: {type: string, description: IP address and port in socket-address format. IPv6 addresses use brackets.}
+        protocol: {type: string, enum: [tcp, udp]}
+        discovery_us: {type: integer, minimum: 0, description: Wall time from the first probe attempt through the outcome including retry waits.}
+        attempts: {type: integer, minimum: 1}
+        service_us: {type: integer, minimum: 0, description: Time spent identifying a TCP service when a separate service probe ran.}
     ScanReport:
       type: object
       description: The same report model used by CLI JSON output.

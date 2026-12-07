@@ -1,6 +1,6 @@
 # port web UI example
 
-This standalone Axum app serves a small browser UI for `port`. Start a scan with a target, a protocol, and an optional port list. The page shows scan coverage and open ports as the API reports them.
+This standalone Axum app serves a small browser UI for `port`. Start a scan with a target, a protocol, and an optional port list. The page shows live coverage, timing, throughput, process resources, probe traffic, and confirmed open ports with per-port timings.
 
 From the repository root, start the scanner API in one terminal.
 

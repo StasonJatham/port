@@ -5,12 +5,15 @@ use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use rustls::{ClientConfig, DigitallySignedStruct, Error, SignatureScheme};
 use std::io;
 use std::sync::{Arc, OnceLock};
-use tokio::net::TcpStream;
+use tokio::io::{AsyncRead, AsyncWrite};
 use tokio_rustls::{TlsConnector, client::TlsStream};
 
 static CONNECTOR: OnceLock<TlsConnector> = OnceLock::new();
 
-pub(super) async fn connect(stream: TcpStream, target: &str) -> io::Result<TlsStream<TcpStream>> {
+pub(super) async fn connect<S: AsyncRead + AsyncWrite + Unpin>(
+    stream: S,
+    target: &str,
+) -> io::Result<TlsStream<S>> {
     let server = ServerName::try_from(target.to_owned())
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
     let connector = CONNECTOR.get_or_init(|| {

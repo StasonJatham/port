@@ -47,12 +47,16 @@ fn request(agent: &ureq::Agent, method: &str, url: &str, body: Value) -> (u16, V
 }
 
 fn finished(agent: &ureq::Agent, url: &str) -> Value {
+    finished_snapshot(agent, url)["report"].take()
+}
+
+fn finished_snapshot(agent: &ureq::Agent, url: &str) -> Value {
     let deadline = Instant::now() + Duration::from_secs(3);
     loop {
         let (status, snapshot) = request(agent, "GET", url, Value::Null);
         assert_eq!(status, 200);
         if snapshot["report"]["status"] != "running" {
-            return snapshot["report"].clone();
+            return snapshot;
         }
         assert!(Instant::now() < deadline, "{snapshot}");
         std::thread::sleep(Duration::from_millis(10));
@@ -290,6 +294,7 @@ fn cli_and_api_inventory_use_the_same_results_and_support_cancellation() {
     .unwrap();
     let web = TcpListener::bind("127.0.0.1:0").unwrap();
     let web_port = web.local_addr().unwrap().port().to_string();
+    let response = b"HTTP/1.0 200 OK\r\nServer: Fixture\r\nContent-Type: text/html\r\n\r\n<title>Test inventory</title>";
     let responder = std::thread::spawn(move || {
         for _ in 0..4 {
             let (mut stream, _) = web.accept().unwrap();
@@ -299,7 +304,7 @@ fn cli_and_api_inventory_use_the_same_results_and_support_cancellation() {
             let mut probe = [0; 18];
             if stream.read_exact(&mut probe).is_ok() {
                 assert_eq!(&probe, b"GET / HTTP/1.0\r\n\r\n");
-                stream.write_all(b"HTTP/1.0 200 OK\r\nServer: Fixture\r\nContent-Type: text/html\r\n\r\n<title>Test inventory</title>").unwrap();
+                stream.write_all(response).unwrap();
             }
         }
     });
@@ -330,9 +335,27 @@ fn cli_and_api_inventory_use_the_same_results_and_support_cancellation() {
     );
     assert_eq!(status, 202);
     let job = format!("{scans}/{}", web["id"].as_str().unwrap());
-    let api = finished(&agent, &job);
+    let snapshot = finished_snapshot(&agent, &job);
+    let api = &snapshot["report"];
     assert_eq!(api["findings"][0]["service"], *service);
     assert_eq!(api["host_diagnostics"][0]["nmap_os_reference"], *reference);
+    let stats = &snapshot["stats"];
+    assert_eq!(
+        stats["outcomes"],
+        json!({"open":1,"closed":0,"uncertain":0})
+    );
+    assert!(stats["elapsed_us"].as_u64().unwrap() >= stats["discovery_us"].as_u64().unwrap());
+    assert!(stats["process_cpu_us"].is_u64());
+    assert!(stats["process_peak_rss_bytes"].as_u64().unwrap() > 0);
+    assert_eq!(stats["probe_bytes_sent"], b"GET / HTTP/1.0\r\n\r\n".len());
+    assert_eq!(stats["probe_bytes_received"], response.len());
+    let port_timing = &snapshot["port_timings"][0];
+    assert_eq!(port_timing["endpoint"], format!("127.0.0.1:{web_port}"));
+    assert_eq!(port_timing["protocol"], "tcp");
+    assert_eq!(port_timing["attempts"], 1);
+    assert!(port_timing["discovery_us"].is_u64());
+    assert!(port_timing["service_us"].is_u64());
+    assert_eq!(request(&agent, "GET", &job, Value::Null).1, snapshot);
     responder.join().unwrap();
 
     let timeout_flags = |duration| {

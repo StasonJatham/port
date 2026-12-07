@@ -44,7 +44,8 @@ curl -sS -i -H 'Content-Type: application/json' \
 curl -sS -i http://127.0.0.1:8080/v1/scans/SCAN_ID
 ```
 
-- Send scan flags as separate JSON strings. The API returns `{id, report}`. HTTP `202` accepts a new job. HTTP `200` on submission returns an equivalent active or retained job, which can already be complete.
+- Send scan flags as separate JSON strings. The API returns `{id, report, stats, port_timings}`. HTTP `202` accepts a new job. HTTP `200` on submission returns an equivalent active or retained job, which can already be complete.
+- Read `stats` for elapsed time, discovery rate, outcome counts, process CPU and peak memory, and measured probe traffic. Match `port_timings` to findings by `endpoint` and `protocol`. Discovery and service timings are in microseconds.
 - Poll the same ID with a short delay while `report.status` is `running`. Stop at `completed`, `cancelled`, `failed`, or the task's time limit. If progress is still partial, return the job ID and the coverage received so far.
 - To cancel a job when requested, send `DELETE /v1/scans/{id}` and poll that ID for the final report. A `204` means the job already reached a terminal state.
 - Read the API's error message. A `403` calls for checking the approved target and local origin. A `409` means another job is active. A `404` means the ID is unknown, expired, or evicted. Read the [OpenAPI contract](../../../docs/openapi.yaml) for request fields and response codes.

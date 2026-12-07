@@ -22,6 +22,7 @@ use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use crate::{
+    metrics::{Outcomes, PortTiming, Progress, ScanMetrics, micros, process_usage},
     options::Options,
     report::{ScanReport, Status},
     scan::{self, ScanRequest},
@@ -45,6 +46,23 @@ struct Submission {
 struct Snapshot<'a> {
     id: String,
     report: &'a ScanReport,
+    stats: Stats,
+    port_timings: &'a [PortTiming],
+}
+
+#[derive(Serialize)]
+struct Stats {
+    elapsed_us: u64,
+    discovery_us: Option<u64>,
+    service_us: Option<u64>,
+    diagnostics_us: Option<u64>,
+    discovery_ports_per_second: f64,
+    outcomes: Outcomes,
+    process_cpu_us: Option<u64>,
+    process_peak_rss_bytes: Option<u64>,
+    probe_bytes_sent: u64,
+    probe_bytes_received: u64,
+    probe_bytes_per_second: f64,
 }
 
 #[derive(Debug)]
@@ -62,13 +80,41 @@ struct Job {
     report: Arc<Mutex<ScanReport>>,
     terminal: OnceLock<Bytes>,
     cancel: CancellationToken,
+    metrics: Arc<ScanMetrics>,
+    cpu_start: Option<u64>,
 }
 
 impl Job {
-    fn snapshot<'a>(&self, report: &'a ScanReport) -> Snapshot<'a> {
+    fn snapshot<'a>(&self, report: &'a ScanReport, progress: &'a Progress) -> Snapshot<'a> {
+        let elapsed_us = progress
+            .elapsed_us
+            .or_else(|| progress.started.map(|start| micros(start.elapsed())))
+            .unwrap_or_default();
+        let probe_seconds = elapsed_us.max(1) as f64 / 1_000_000.0;
+        let discovery_seconds =
+            progress.discovery_us.unwrap_or(elapsed_us).max(1) as f64 / 1_000_000.0;
+        let usage = process_usage();
+        let (sent, received) = self.metrics.traffic.totals();
         Snapshot {
             id: self.id.to_string(),
             report,
+            stats: Stats {
+                elapsed_us,
+                discovery_us: progress.discovery_us,
+                service_us: progress.service_us,
+                diagnostics_us: progress.diagnostics_us,
+                discovery_ports_per_second: report.coverage.completed as f64 / discovery_seconds,
+                outcomes: progress.outcomes,
+                process_cpu_us: usage
+                    .cpu_us
+                    .zip(self.cpu_start)
+                    .map(|(now, start)| now.saturating_sub(start)),
+                process_peak_rss_bytes: usage.peak_rss_bytes,
+                probe_bytes_sent: sent,
+                probe_bytes_received: received,
+                probe_bytes_per_second: (sent + received) as f64 / probe_seconds,
+            },
+            port_timings: &progress.timings,
         }
     }
 
@@ -88,17 +134,23 @@ impl Job {
         let report = lock(&self.report);
         match self.terminal.get() {
             Some(body) => cached(status, body),
-            None => (status, Json(self.snapshot(&report))).into_response(),
+            None => (
+                status,
+                Json(self.snapshot(&report, &self.metrics.progress())),
+            )
+                .into_response(),
         }
     }
 
     fn freeze(&self) -> usize {
         let mut report = lock(&self.report);
         let findings = report.findings.len();
-        if let Ok(body) = serde_json::to_vec(&self.snapshot(&report))
+        let mut progress = self.metrics.progress();
+        if let Ok(body) = serde_json::to_vec(&self.snapshot(&report, &progress))
             && self.terminal.set(Bytes::from(body)).is_ok()
         {
             report.findings = Vec::new();
+            progress.timings = Vec::new();
         }
         findings
     }
@@ -158,6 +210,8 @@ impl Jobs {
             terminal: OnceLock::new(),
             request,
             cancel: shutdown.child_token(),
+            metrics: Arc::new(ScanMetrics::default()),
+            cpu_start: process_usage().cpu_us,
         });
         self.active = Some(Arc::clone(&job));
         Ok((job, StatusCode::ACCEPTED))
@@ -393,10 +447,12 @@ async fn submit(
         let task = Arc::clone(&job);
         let api = Arc::clone(&api);
         jobs.worker = Some(tokio::spawn(async move {
-            scan::run(
+            scan::run_job(
                 task.request.clone(),
                 Arc::clone(&task.report),
                 task.cancel.clone(),
+                true,
+                Some(Arc::clone(&task.metrics)),
             )
             .await;
             let findings = task.freeze();

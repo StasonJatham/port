@@ -1,10 +1,13 @@
+use crate::metrics::Traffic;
 use crate::report::{Confidence, Service};
 use crate::service_rules::{HttpTransport, REDIS_REQUEST, RuleSet, nse::Script};
 use std::io;
 use std::net::SocketAddr;
+use std::pin::Pin;
 use std::sync::Arc;
+use std::task::{Context, Poll};
 use std::time::Duration;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::TcpStream;
 use tokio::time::{Instant, timeout, timeout_at};
 
@@ -22,11 +25,20 @@ pub(crate) async fn identify(
     rules: &Arc<RuleSet>,
     explicit_http: Option<HttpTransport>,
     script: Option<&Script>,
+    traffic: Option<&Traffic>,
 ) -> io::Result<Option<Service>> {
     let deadline = Instant::now() + SERVICE_DEADLINE;
     match timeout_at(
         deadline,
-        identify_service(address, target, rules, explicit_http, script, deadline),
+        identify_service(
+            address,
+            target,
+            rules,
+            explicit_http,
+            script,
+            deadline,
+            traffic,
+        ),
     )
     .await
     {
@@ -43,8 +55,9 @@ async fn identify_service(
     explicit_http: Option<HttpTransport>,
     script: Option<&Script>,
     deadline: Instant,
+    traffic: Option<&Traffic>,
 ) -> io::Result<Option<Service>> {
-    let Some(mut stream) = open(address).await? else {
+    let Some(mut stream) = open(address, traffic).await? else {
         return Ok(None);
     };
     if explicit_http.is_none() && rules.redis_probe(address.port()) {
@@ -57,7 +70,7 @@ async fn identify_service(
                     http::probe(&mut stream, "https", rules, deadline, script).await
                 }
                 Ok(Err(error)) if socket_exhausted(&error) => Err(error),
-                _ => match open(address).await? {
+                _ => match open(address, traffic).await? {
                     Some(stream) => match_greeting(stream, rules, false, deadline, script).await,
                     None => Ok(None),
                 },
@@ -71,7 +84,10 @@ async fn identify_service(
     }
 }
 
-async fn probe_redis(mut stream: TcpStream, rules: &RuleSet) -> io::Result<Option<Service>> {
+async fn probe_redis(
+    mut stream: impl AsyncRead + AsyncWrite + Unpin,
+    rules: &RuleSet,
+) -> io::Result<Option<Service>> {
     stream.write_all(REDIS_REQUEST).await?;
     let mut stream = stream.take(GREETING_BYTES);
     let mut response = Vec::with_capacity(GREETING_BYTES as usize);
@@ -92,7 +108,7 @@ async fn probe_redis(mut stream: TcpStream, rules: &RuleSet) -> io::Result<Optio
 }
 
 async fn match_greeting(
-    mut stream: TcpStream,
+    mut stream: ProbeStream<'_>,
     rules: &Arc<RuleSet>,
     plain_http: bool,
     deadline: Instant,
@@ -127,11 +143,79 @@ async fn match_greeting(
     Ok(rules.identify_tcp(&banner))
 }
 
-async fn open(address: SocketAddr) -> io::Result<Option<TcpStream>> {
+async fn open(
+    address: SocketAddr,
+    traffic: Option<&Traffic>,
+) -> io::Result<Option<ProbeStream<'_>>> {
     match TcpStream::connect(address).await {
-        Ok(stream) => Ok(Some(stream)),
+        Ok(stream) => Ok(Some(ProbeStream { stream, traffic })),
         Err(err) if socket_exhausted(&err) => Err(err),
         Err(_) => Ok(None),
+    }
+}
+
+struct ProbeStream<'a> {
+    stream: TcpStream,
+    traffic: Option<&'a Traffic>,
+}
+
+impl AsyncRead for ProbeStream<'_> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let before = buf.filled().len();
+        let result = Pin::new(&mut self.stream).poll_read(cx, buf);
+        if let Some(traffic) = self.traffic
+            && buf.filled().len() > before
+        {
+            traffic.received(buf.filled().len() - before);
+        }
+        result
+    }
+}
+
+impl AsyncWrite for ProbeStream<'_> {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        let result = Pin::new(&mut self.stream).poll_write(cx, buf);
+        self.count_write(result)
+    }
+
+    fn poll_write_vectored(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[io::IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        let result = Pin::new(&mut self.stream).poll_write_vectored(cx, bufs);
+        self.count_write(result)
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.stream.is_write_vectored()
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.stream).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.stream).poll_shutdown(cx)
+    }
+}
+
+impl ProbeStream<'_> {
+    fn count_write(&self, result: Poll<io::Result<usize>>) -> Poll<io::Result<usize>> {
+        if let Some(traffic) = self.traffic
+            && let Poll::Ready(Ok(bytes)) = result
+        {
+            traffic.sent(bytes);
+        }
+        result
     }
 }
 
@@ -225,7 +309,7 @@ match redis m|^\$\d+\r\n(?:#[^\r\n]+\r\n)*redis_version:([.\d]+)\r\n| p/Fixture 
                 stream.write_all(b"Fixture greeting\r\n").await.unwrap();
             }
         });
-        let service = identify(address, "127.0.0.1", &rules, None, None)
+        let service = identify(address, "127.0.0.1", &rules, None, None, None)
             .await
             .unwrap()
             .unwrap();
@@ -259,7 +343,7 @@ match redis m|^\$\d+\r\n(?:#[^\r\n]+\r\n)*redis_version:([.\d]+)\r\n| p/Fixture 
                 .unwrap();
             stream.write_all(b"\n\r\n").await.unwrap();
         });
-        let service = identify(address, "127.0.0.1", &rules, None, None)
+        let service = identify(address, "127.0.0.1", &rules, None, None, None)
             .await
             .unwrap()
             .unwrap();
@@ -308,7 +392,7 @@ match redis m|^\$\d+\r\n(?:#[^\r\n]+\r\n)*redis_version:([.\d]+)\r\n| p/Fixture 
             }
             stream.write_all(b"0\r\n\r\n").await.unwrap();
         });
-        let service = identify(address, "127.0.0.1", &rules, None, None)
+        let service = identify(address, "127.0.0.1", &rules, None, None, None)
             .await
             .unwrap()
             .unwrap();
@@ -346,7 +430,7 @@ match example m|^\x00\xffhello\r\nVersion ([0-9.]+)$| v/$1/",
             stream.write_all(b"Version 1.23").await.unwrap();
             assert_eq!(stream.read(&mut [0]).await.unwrap(), 0);
         });
-        let service = identify(address, "127.0.0.1", &rules, None, None)
+        let service = identify(address, "127.0.0.1", &rules, None, None, None)
             .await
             .unwrap()
             .unwrap();
@@ -390,7 +474,7 @@ match example m|^\x00\xffhello\r\nVersion ([0-9.]+)$| v/$1/",
                 }
                 assert_eq!(stream.read(&mut [0]).await.unwrap(), 0);
             });
-            let service = identify(address, "127.0.0.1", &rules, None, None)
+            let service = identify(address, "127.0.0.1", &rules, None, None, None)
                 .await
                 .unwrap();
             assert_eq!(

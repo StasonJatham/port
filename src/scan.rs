@@ -1,4 +1,5 @@
 use crate::diagnostics::{TcpFingerprints, tcp_fingerprint};
+use crate::metrics::{Outcomes, PortTiming, ScanMetrics, Traffic, micros};
 use crate::options::Options;
 use crate::report::{Finding, PortState, Protocol, ScanReport, Service};
 use crate::service;
@@ -125,11 +126,31 @@ pub async fn run_with_closed(
     cancel: CancellationToken,
     keep_closed: bool,
 ) {
+    run_job(request, state, cancel, keep_closed, None).await;
+}
+
+pub(crate) async fn run_job(
+    request: ScanRequest,
+    state: Arc<Mutex<ScanReport>>,
+    cancel: CancellationToken,
+    keep_closed: bool,
+    metrics: Option<Arc<ScanMetrics>>,
+) {
     let start = Instant::now();
+    if let Some(metrics) = &metrics {
+        metrics.progress().started = Some(start);
+    }
     let request = Arc::new(request);
     let result = if let Some(limit) = request.options.host_timeout {
         let timed_cancel = cancel.child_token();
-        let scan = run_scan(&request, &state, &timed_cancel, start, keep_closed);
+        let scan = run_scan(
+            &request,
+            &state,
+            &timed_cancel,
+            start,
+            keep_closed,
+            metrics.as_ref(),
+        );
         tokio::pin!(scan);
         tokio::select! {
             biased;
@@ -143,10 +164,22 @@ pub async fn run_with_closed(
             result = &mut scan => result,
         }
     } else {
-        run_scan(&request, &state, &cancel, start, keep_closed).await
+        run_scan(
+            &request,
+            &state,
+            &cancel,
+            start,
+            keep_closed,
+            metrics.as_ref(),
+        )
+        .await
     };
     let mut report = state.lock().unwrap_or_else(|e| e.into_inner());
-    report.finish(result, cancel.is_cancelled(), start.elapsed());
+    let elapsed = start.elapsed();
+    if let Some(metrics) = metrics {
+        metrics.progress().elapsed_us = Some(micros(elapsed));
+    }
+    report.finish(result, cancel.is_cancelled(), elapsed);
 }
 
 async fn run_scan(
@@ -155,6 +188,7 @@ async fn run_scan(
     cancel: &CancellationToken,
     start: Instant,
     keep_closed: bool,
+    metrics: Option<&Arc<ScanMetrics>>,
 ) -> Result<(), String> {
     let rules = if request.options.needs_service_rules() {
         Some(
@@ -172,15 +206,46 @@ async fn run_scan(
     if budget == 0 {
         return Err("descriptor limit is too low to open scan sockets".into());
     }
-    let fingerprints = discover(request, state, cancel, start, budget, keep_closed).await?;
+    let discovery = discover(
+        request,
+        state,
+        cancel,
+        start,
+        budget,
+        keep_closed,
+        metrics.cloned(),
+    )
+    .await;
+    if let Some(metrics) = metrics {
+        metrics.progress().discovery_us = Some(micros(start.elapsed()));
+    }
+    let fingerprints = discovery?;
     if !cancel.is_cancelled()
         && !request.options.tcp.is_empty()
         && let Some(rules) = rules
     {
-        enrich(request, rules, state, cancel, start, budget).await?;
+        let phase_start = metrics.map(|_| Instant::now());
+        let result = enrich(
+            request,
+            rules,
+            state,
+            cancel,
+            start,
+            budget,
+            metrics.map(Arc::as_ref),
+        )
+        .await;
+        if let (Some(metrics), Some(phase_start)) = (metrics, phase_start) {
+            metrics.progress().service_us = Some(micros(phase_start.elapsed()));
+        }
+        result?;
     }
     if !cancel.is_cancelled() && (request.options.os || request.options.traceroute) {
+        let phase_start = metrics.map(|_| Instant::now());
         crate::diagnostics::collect(request, state, fingerprints, cancel).await;
+        if let (Some(metrics), Some(phase_start)) = (metrics, phase_start) {
+            metrics.progress().diagnostics_us = Some(micros(phase_start.elapsed()));
+        }
     }
     Ok(())
 }
@@ -192,6 +257,7 @@ async fn discover(
     start: Instant,
     budget: usize,
     keep_closed: bool,
+    metrics: Option<Arc<ScanMetrics>>,
 ) -> Result<Option<TcpFingerprints>, String> {
     let spacing =
         request
@@ -206,6 +272,9 @@ async fn discover(
         keep_closed,
         open_only: request.options.open_only,
         pending: Vec::with_capacity(64),
+        pending_timings: Vec::new(),
+        outcomes: Outcomes::default(),
+        metrics: metrics.clone(),
         attempted: 0,
         completed: 0,
         tcp_fingerprints: request.options.os.then(TcpFingerprints::new),
@@ -224,6 +293,7 @@ async fn discover(
     let attempted = AtomicUsize::new(progress.attempted);
     let ports = &request.options.udp;
     let options = &request.options;
+    let traffic = metrics.as_ref().map(|metrics| &metrics.traffic);
     let pacing = progress.pacing.take().map(tokio::sync::Mutex::new);
     let endpoints = (0..request.addresses.len() * ports.len()).map(|index| {
         SocketAddr::new(
@@ -237,10 +307,25 @@ async fn discover(
                 let attempted = &attempted;
                 let pacing = pacing.as_ref();
                 async move {
-                    (
+                    let mut measurement = None;
+                    let result = udp_probe(
                         address,
-                        udp_probe(address, options, attempted, pacing).await,
+                        options,
+                        attempted,
+                        pacing,
+                        traffic,
+                        &mut measurement,
                     )
+                    .await;
+                    let timing =
+                        measurement.map(|(started, attempts): (Instant, u16)| PortTiming {
+                            endpoint: address,
+                            protocol: Protocol::Udp,
+                            discovery_us: micros(started.elapsed()),
+                            attempts,
+                            service_us: None,
+                        });
+                    (address, result, timing)
                 }
             })
             .buffer_unordered(budget.min(64)),
@@ -257,12 +342,14 @@ async fn discover(
             }
             next = probes.next() => next,
         };
-        let Some((address, outcome)) = next else {
+        let Some((address, outcome, timing)) = next else {
             break;
         };
         progress.attempted = attempted.load(Ordering::Relaxed);
         match outcome {
-            Ok((outcome, service)) => progress.record(address, Protocol::Udp, outcome, service),
+            Ok((outcome, service)) => {
+                progress.record(address, Protocol::Udp, outcome, service, timing)
+            }
             Err(err) => {
                 progress.publish();
                 return Err(format!("udp probe for {address} failed: {err}"));
@@ -287,6 +374,9 @@ struct Discovery {
     keep_closed: bool,
     open_only: bool,
     pending: Vec<Finding>,
+    pending_timings: Vec<PortTiming>,
+    outcomes: Outcomes,
+    metrics: Option<Arc<ScanMetrics>>,
     attempted: usize,
     completed: usize,
     tcp_fingerprints: Option<TcpFingerprints>,
@@ -308,10 +398,15 @@ impl Discovery {
         protocol: Protocol,
         (state, reason): Outcome,
         service: Option<Service>,
+        timing: Option<PortTiming>,
     ) {
         self.completed += 1;
+        if self.metrics.is_some() {
+            self.outcomes.record(state);
+        }
         let open = state == PortState::Open;
         if open || (!self.open_only && (self.keep_closed || state != PortState::Closed)) {
+            self.pending_timings.extend(timing);
             self.pending.push(Finding {
                 address: address.ip(),
                 protocol,
@@ -332,6 +427,11 @@ impl Discovery {
         report.coverage.completed = self.completed;
         report.elapsed_ms = elapsed_ms(self.start);
         report.findings.append(&mut self.pending);
+        if let Some(metrics) = &self.metrics {
+            let mut progress = metrics.progress();
+            progress.outcomes = self.outcomes;
+            progress.timings.append(&mut self.pending_timings);
+        }
     }
 }
 
@@ -354,6 +454,8 @@ async fn udp_probe(
     options: &Options,
     attempted: &AtomicUsize,
     pacing: Option<&tokio::sync::Mutex<Pacer>>,
+    traffic: Option<&Traffic>,
+    measurement: &mut Option<(Instant, u16)>,
 ) -> io::Result<(Outcome, Option<Service>)> {
     let mut retries = options.max_retries;
     let inventory = options
@@ -371,7 +473,15 @@ async fn udp_probe(
         if retries == options.max_retries {
             attempted.fetch_add(1, Ordering::Relaxed);
         }
-        match timeout(options.udp_timeout, udp_response(address, inventory)).await {
+        if traffic.is_some() {
+            measurement.get_or_insert_with(|| (Instant::now(), 0)).1 += 1;
+        }
+        match timeout(
+            options.udp_timeout,
+            udp_response(address, inventory, traffic),
+        )
+        .await
+        {
             Ok(Ok(service)) => return Ok(((PortState::Open, "datagram received"), service)),
             Ok(Err(error)) if retries > 0 && error.kind() == io::ErrorKind::TimedOut => {}
             Ok(Err(error)) => {
@@ -395,6 +505,7 @@ fn udp_error(error: io::Error) -> io::Error {
 async fn udp_response(
     address: SocketAddr,
     inventory: Option<UdpInventory<'_>>,
+    traffic: Option<&Traffic>,
 ) -> io::Result<Option<Service>> {
     let source = if address.is_ipv6() {
         IpAddr::V6(Ipv6Addr::UNSPECIFIED)
@@ -406,7 +517,10 @@ async fn udp_response(
     let mut basic = [0; 1];
     let mut inventory_buffer;
     let response: &mut [u8] = if let Some(inventory) = inventory {
-        socket.send(inventory.request()).await?;
+        let sent = socket.send(inventory.request()).await?;
+        if let Some(traffic) = traffic {
+            traffic.sent(sent);
+        }
         inventory_buffer = vec![0; 2048];
         &mut inventory_buffer
     } else {
@@ -416,7 +530,12 @@ async fn udp_response(
     loop {
         match socket.recv(response).await {
             Ok(0) => {}
-            Ok(size) => return Ok(inventory.and_then(|probe| probe.identify(&response[..size]))),
+            Ok(size) => {
+                if let Some(traffic) = traffic {
+                    traffic.received(size);
+                }
+                return Ok(inventory.and_then(|probe| probe.identify(&response[..size])));
+            }
             #[cfg(windows)]
             Err(err)
                 if err.raw_os_error()
@@ -436,6 +555,7 @@ async fn enrich(
     cancel: &CancellationToken,
     start: Instant,
     budget: usize,
+    metrics: Option<&ScanMetrics>,
 ) -> Result<(), String> {
     let target = request.target.as_str();
     let open = {
@@ -455,22 +575,26 @@ async fn enrich(
     let mut probes = Box::pin(
         stream::iter(open)
             .map(|(index, address)| async move {
+                let phase_start = metrics.map(|_| Instant::now());
+                let identification = service::identify(
+                    address,
+                    target,
+                    rules,
+                    request.options.explicit_http(address.port()),
+                    request.options.http_title_script.as_deref(),
+                    metrics.map(|metrics| &metrics.traffic),
+                )
+                .await;
                 (
                     index,
                     address,
-                    service::identify(
-                        address,
-                        target,
-                        rules,
-                        request.options.explicit_http(address.port()),
-                        request.options.http_title_script.as_deref(),
-                    )
-                    .await,
+                    identification,
+                    phase_start.map(|start| micros(start.elapsed())),
                 )
             })
             .buffer_unordered(budget.min(64)),
     );
-    while let Some((index, address, identification)) = tokio::select! {
+    while let Some((index, address, identification, service_us)) = tokio::select! {
         biased;
         _ = cancel.cancelled() => None,
         result = probes.next() => result,
@@ -480,6 +604,11 @@ async fn enrich(
         let mut report = state.lock().unwrap_or_else(|e| e.into_inner());
         if identification.is_some() {
             report.findings[index].service = identification;
+        }
+        if let Some(metrics) = metrics
+            && let Some(timing) = metrics.progress().timings.get_mut(index)
+        {
+            timing.service_us = service_us;
         }
         report.elapsed_ms = elapsed_ms(start);
     }
@@ -521,6 +650,7 @@ match domain m|Fixture DNS ([0-9.]+)| p/Fixture DNS/ v/$1/
         let rules = RuleSet::read(file.path()).unwrap();
         let probe = rules.udp_probe(1967, false).unwrap();
         let request = probe.request();
+        let sent = request.len() as u64;
         let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let address = socket.local_addr().unwrap();
         let server = tokio::spawn(async move {
@@ -532,16 +662,21 @@ match domain m|Fixture DNS ([0-9.]+)| p/Fixture DNS/ v/$1/
             reply[7] = 1;
             reply.extend_from_slice(b"\xc0\x0c\0\x10\0\x03\0\0\0\0\0\x10\x0fFixture DNS 2.4");
             socket.send_to(&reply, client).await.unwrap();
+            reply.len() as u64
         });
-        let service = timeout(Duration::from_secs(1), udp_response(address, Some(probe)))
-            .await
-            .unwrap()
-            .unwrap()
-            .unwrap();
+        let traffic = Traffic::default();
+        let service = timeout(
+            Duration::from_secs(1),
+            udp_response(address, Some(probe), Some(&traffic)),
+        )
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
         assert_eq!(service.name, "domain");
         assert_eq!(service.product.as_deref(), Some("Fixture DNS"));
         assert_eq!(service.version.as_deref(), Some("2.4"));
-        server.await.unwrap();
+        assert_eq!(traffic.totals(), (sent, server.await.unwrap()));
     }
 
     #[cfg(target_os = "macos")]
