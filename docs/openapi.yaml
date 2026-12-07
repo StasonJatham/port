@@ -68,6 +68,8 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/Error'
+        '503':
+          $ref: '#/components/responses/ShuttingDown'
   /v1/scans/{id}:
     parameters:
       - name: id
@@ -97,8 +99,12 @@ paths:
                   coverage: {total: 2, attempted: 2, completed: 1}
                   findings:
                     - {address: 127.0.0.1, protocol: tcp, port: 8080, state: open, reason: connected}
+        '403':
+          $ref: '#/components/responses/RestrictedOrigin'
         '404':
           $ref: '#/components/responses/UnknownScan'
+        '503':
+          $ref: '#/components/responses/ShuttingDown'
     delete:
       operationId: cancelScan
       summary: Request cancellation
@@ -108,10 +114,26 @@ paths:
           description: Cancellation is pending, including when already requested.
         '204':
           description: The job has already reached a terminal state.
+        '403':
+          $ref: '#/components/responses/RestrictedOrigin'
         '404':
           $ref: '#/components/responses/UnknownScan'
+        '503':
+          $ref: '#/components/responses/ShuttingDown'
 components:
   responses:
+    RestrictedOrigin:
+      description: The Host or Origin header is incompatible with the loopback listener.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+    ShuttingDown:
+      description: The API is shutting down.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
     UnknownScan:
       description: The scan ID is unknown, expired, or evicted.
       content:

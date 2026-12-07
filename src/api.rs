@@ -16,7 +16,7 @@ use axum::{
     routing::{get, post},
 };
 use serde::{Deserialize, Serialize};
-use tokio::net::TcpListener;
+use tokio::{net::TcpListener, task::JoinHandle};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
@@ -105,6 +105,7 @@ impl Job {
 #[derive(Default)]
 struct Jobs {
     active: Option<Arc<Job>>,
+    worker: Option<JoinHandle<()>>,
     terminal: VecDeque<(Instant, usize, Arc<Job>)>,
     retained_findings: usize,
 }
@@ -131,6 +132,9 @@ impl Jobs {
         request: ScanRequest,
         shutdown: &CancellationToken,
     ) -> Result<(Arc<Job>, StatusCode), ApiError> {
+        if shutdown.is_cancelled() {
+            return Err(shutting_down());
+        }
         self.prune(Instant::now());
         let existing = self
             .active
@@ -213,15 +217,28 @@ pub async fn serve(bind: SocketAddr, allowed: Vec<IpAddr>) -> io::Result<()> {
             Arc::clone(&api),
             same_origin,
         ))
-        .with_state(api);
+        .with_state(Arc::clone(&api));
 
     eprintln!("port API listening on http://{address}");
-    axum::serve(listener, app)
+    let result = axum::serve(listener, app)
         .with_graceful_shutdown(async move {
             let _ = tokio::signal::ctrl_c().await;
             shutdown.cancel();
         })
-        .await
+        .await;
+    api.shutdown.cancel();
+    let worker = lock(&api.jobs).worker.take();
+    if let Some(worker) = worker {
+        worker.await.map_err(io::Error::other)?;
+    }
+    result
+}
+
+fn shutting_down() -> ApiError {
+    ApiError(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "The API is shutting down".into(),
+    )
 }
 
 async fn same_origin(
@@ -252,7 +269,11 @@ async fn same_origin(
             "Use the API directly on its loopback origin".into(),
         ));
     }
-    let mut response = next.run(request).await;
+    let mut response = tokio::select! {
+        biased;
+        _ = api.shutdown.cancelled() => shutting_down().into_response(),
+        response = next.run(request) => response,
+    };
     response
         .headers_mut()
         .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
@@ -288,10 +309,12 @@ async fn submit(
         ));
     }
 
-    let (job, status) = lock(&api.jobs).reserve(request, &api.shutdown)?;
+    let mut jobs = lock(&api.jobs);
+    let (job, status) = jobs.reserve(request, &api.shutdown)?;
     if status == StatusCode::ACCEPTED {
         let task = Arc::clone(&job);
-        tokio::spawn(async move {
+        let api = Arc::clone(&api);
+        jobs.worker = Some(tokio::spawn(async move {
             scan::run(
                 task.request.clone(),
                 Arc::clone(&task.report),
@@ -300,8 +323,9 @@ async fn submit(
             .await;
             let findings = task.freeze();
             lock(&api.jobs).finish(findings);
-        });
+        }));
     }
+    drop(jobs);
     Ok(job.response(status))
 }
 
@@ -380,5 +404,11 @@ mod tests {
         let (fresh, status) = jobs.reserve(request, &shutdown).unwrap();
         assert_ne!(first.id, fresh.id);
         assert_eq!(status, StatusCode::ACCEPTED);
+        shutdown.cancel();
+        assert!(matches!(
+            jobs.reserve(fresh.request.clone(), &shutdown),
+            Err(ApiError(StatusCode::SERVICE_UNAVAILABLE, _))
+        ));
+        assert!(fresh.cancel.is_cancelled());
     }
 }
