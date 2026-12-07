@@ -26,7 +26,7 @@ Interactive scans show the pixel-art logo. Longer scans open a live dashboard wi
 
 Use `--tcp-timeout` and `--udp-timeout` to set the deadline per attempt. Values default to milliseconds and accept the suffixes `ms`, `s`, and `m`. `--max-retries` retries timed-out discovery probes. `--max-rate` limits discovery starts per second across TCP and UDP. The default deadlines remain 500 ms for TCP and 300 ms for UDP.
 
-The CLI option `--service-matches <file>` loads independently maintained passive TCP greeting rules using `match` and `softmatch` lines. It reads the file on each invocation, so an update takes effect on the next scan without a rebuild. [Match-rule syntax and update workflow](docs/PLAN.md#service-match-rules)
+Run `port update <service-matches-file>` to validate and cache an independently licensed passive TCP fingerprint file. CLI service detection (`-sV`, `-A`, `-O`, or `--details`) reads the cached copy. Run `port update` with a newer file to refresh it. Set `PORT_CACHE_DIR` to use a custom cache directory, or pass `--service-matches <file>` for a one-off override. [Match-rule syntax and update workflow](docs/PLAN.md#service-match-rules)
 
 UDP reports a nonempty reply as open and a connection refusal as closed when the OS delivers it. Silence and empty replies are reported as `open|filtered`. The latter also avoids counting the scanner's own empty datagrams on loopback.
 
@@ -112,7 +112,7 @@ The current scope is unprivileged discovery of one target per scan, with text an
 
 ## Sources
 
-`port` implements its scanner and inventory checks independently. The competitor tools are separate benchmark executables. Upstream code, service databases, and NSE scripts are excluded from the build. [Nmap Public Source License](https://nmap.org/npsl/npsl-annotated.html)
+The Nmap Project informed `port`'s CLI conventions and passive rule syntax. The Nmap Public Source License (NPSL) describes the terms for Nmap's upstream code and fingerprint data. `port` ships independently implemented scanner and inventory checks. The benchmark tools run as separate executables. [Nmap Public Source License](https://nmap.org/npsl/npsl-annotated.html)
 
 - [Performance audit and reproduction commands](PERFORMANCE.md)
 - [Project plan, compatibility, and source review](docs/PLAN.md)

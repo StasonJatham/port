@@ -1,8 +1,8 @@
 use crate::options::Options;
 use crate::report::{Confidence, Service};
 use regex::bytes::{Captures, Regex, RegexBuilder};
-use std::fs::File;
-use std::io::{self, Read};
+use std::fs::{self, File};
+use std::io::{self, Read, Write};
 use std::path::Path;
 use std::sync::Arc;
 
@@ -37,6 +37,28 @@ struct Rule {
 
 impl Options {
     pub fn load_service_matches(&mut self, path: &Path) -> io::Result<()> {
+        self.service_rules = Some(Arc::new(RuleSet::read(path)?));
+        self.version = true;
+        Ok(())
+    }
+
+    pub fn update_service_matches(source: &Path, cache: &Path) -> io::Result<()> {
+        let rules = RuleSet::read(source)?;
+        let parent = cache
+            .parent()
+            .filter(|path| !path.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        fs::create_dir_all(parent)?;
+        let mut file = tempfile::NamedTempFile::new_in(parent)?;
+        file.write_all(rules.source.as_bytes())?;
+        file.as_file().sync_all()?;
+        file.persist(cache)?;
+        Ok(())
+    }
+}
+
+impl RuleSet {
+    fn read(path: &Path) -> io::Result<Self> {
         if !path.metadata()?.is_file() {
             return Err(invalid("service match rules require a regular file"));
         }
@@ -47,13 +69,9 @@ impl Options {
         if source.len() > MAX_FILE_BYTES {
             return Err(invalid("service match rules exceed 32 KiB"));
         }
-        self.service_rules = Some(Arc::new(RuleSet::parse(source)?));
-        self.version = true;
-        Ok(())
+        Self::parse(source)
     }
-}
 
-impl RuleSet {
     fn parse(source: String) -> io::Result<Self> {
         let mut rules = Vec::new();
         for (index, line) in source.lines().enumerate() {
@@ -239,5 +257,24 @@ mod tests {
             Confidence::Hint
         );
         assert!(RuleSet::parse("Probe TCP example q||".into()).is_err());
+    }
+
+    #[test]
+    fn updating_cache_preserves_last_valid_rules() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("rules");
+        let cache = dir.path().join("cache").join("service-matches");
+        let first = "match fixture m|^hello| p/First/\n";
+        let second = "match fixture m|^hello| p/Second/\n";
+        fs::write(&source, first).unwrap();
+        Options::update_service_matches(&source, &cache).unwrap();
+        fs::write(&source, "invalid").unwrap();
+        assert!(Options::update_service_matches(&source, &cache).is_err());
+        assert_eq!(fs::read_to_string(&cache).unwrap(), first);
+        fs::write(&source, second).unwrap();
+        Options::update_service_matches(&source, &cache).unwrap();
+        fs::remove_file(&source).unwrap();
+        let rules = RuleSet::read(&cache).unwrap();
+        assert_eq!(rules.source, second);
     }
 }

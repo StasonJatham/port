@@ -51,7 +51,7 @@ Nmap service fingerprints (`nmap-service-probes`) and network-stack OS fingerpri
 
 ### Service match rules
 
-The CLI accepts separately maintained, independently licensed match files with `--service-matches <file>`. Rules apply to complete passive TCP greeting lines. A hard match provides observed service metadata and a soft match is a hint when built-in detection has no result. The API accepts the built-in checks through its existing flag tokens.
+The CLI accepts separately maintained, independently licensed match files. Rules apply to complete passive TCP greeting lines. A hard match provides observed service metadata and a soft match is a hint when built-in detection has no result. The API accepts the built-in checks through its existing flag tokens.
 
 ```text
 match example m|^Example/([0-9.]+)| p/Example/ v/$1/
@@ -60,7 +60,7 @@ softmatch example m|^Example|
 
 The file uses Rust byte regexes with optional `i` and `s` flags. The optional `p` and `v` fields expand numbered captures into product and version fields. This is a match-only subset. The input file cannot supply network payloads or run code.
 
-Keep the file outside the repository and update it from its licensed source. Each CLI invocation reads the current file, so updates take effect on the next scan. Build and packaging remain independent of rule downloads. Built-in checks are maintained with the application.
+Keep the source file outside the repository and refresh the cache explicitly with `port update <service-matches-file>`. A failed update preserves the previous copy. CLI TCP service detection reads the cached rules from the user's cache directory. Use `PORT_CACHE_DIR` to relocate the cache and `--service-matches <file>` to override it for one scan. Built-in checks are maintained with the application.
 
 ## Delivery milestones
 

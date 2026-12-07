@@ -12,6 +12,7 @@ const HELP: &str = "port — TCP and UDP service inventory
 Usage:
   port [options] <host>
   port serve --allow <ip> [--allow <ip> ...] [--bind <loopback:port>]
+  port update <service-matches-file>
 
 Scan options:
   -p <ports>, -p-             Numeric or named ports, ranges, or all ports
@@ -19,7 +20,7 @@ Scan options:
   -sT / -sU                   TCP connect / UDP discovery (TCP by default)
   -6                          Use IPv6
   -sV                         Identify services and versions
-  --service-matches <file>    Load passive TCP banner match rules
+  --service-matches <file>    Use this passive TCP rule file instead of the cache
   -sC                         Run default read-only inventory checks
   --script <names>            Select built-in read-only inventory checks
   -O                          Report OS hints from observed service evidence
@@ -53,6 +54,7 @@ fn command(args: &[OsString]) -> io::Result<ExitCode> {
     match args.first().map(|arg| arg_text(arg)).transpose()? {
         None | Some("-h" | "--help") => println!("{HELP}"),
         Some("-V" | "--version") => println!("port {}", env!("CARGO_PKG_VERSION")),
+        Some("update") => update_cache(&args[1..])?,
         Some("serve") => {
             if matches!(
                 args.get(1).and_then(|arg| arg.to_str()),
@@ -82,6 +84,44 @@ fn runtime() -> io::Result<tokio::runtime::Runtime> {
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
+}
+
+fn service_match_cache() -> Option<PathBuf> {
+    let variable = |name| {
+        std::env::var_os(name)
+            .filter(|value| !value.is_empty())
+            .map(PathBuf::from)
+    };
+    let folder = if let Some(folder) = variable("PORT_CACHE_DIR") {
+        folder
+    } else {
+        let folder = if cfg!(target_os = "macos") {
+            std::env::home_dir()?.join("Library").join("Caches")
+        } else if cfg!(windows) {
+            variable("LOCALAPPDATA")?
+        } else {
+            variable("XDG_CACHE_HOME")
+                .filter(|path| path.is_absolute())
+                .or_else(|| std::env::home_dir().map(|home| home.join(".cache")))?
+        };
+        folder.join("port")
+    };
+    Some(folder.join("service-matches"))
+}
+
+fn update_cache(args: &[OsString]) -> io::Result<()> {
+    let [path] = args else {
+        return Err(invalid("expected port update <service-matches-file>"));
+    };
+    if matches!(path.to_str(), Some("-h" | "--help")) {
+        println!("Usage: port update <service-matches-file>");
+        return Ok(());
+    }
+    let cache =
+        service_match_cache().ok_or_else(|| invalid("set PORT_CACHE_DIR to a cache directory"))?;
+    options::Options::update_service_matches(&PathBuf::from(path), &cache)?;
+    println!("Updated service match cache at {}", cache.display());
+    Ok(())
 }
 
 fn server_options(args: &[OsString]) -> io::Result<(SocketAddr, Vec<IpAddr>)> {
@@ -126,6 +166,14 @@ async fn scan_command(args: &[OsString]) -> io::Result<ExitCode> {
     let mut options = options::Options::parse(&command.flags).map_err(invalid)?;
     if let Some(path) = command.service_matches.as_deref() {
         options.load_service_matches(path)?;
+    } else if options.version
+        && !options.tcp.is_empty()
+        && let Some(cache) = service_match_cache()
+    {
+        match options.load_service_matches(&cache) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            result => result?,
+        }
     }
     let request = scan::resolve(&command.target, options)
         .await
