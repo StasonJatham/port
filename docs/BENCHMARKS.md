@@ -10,7 +10,32 @@ The CLI and API agreed on open ports, Ubuntu OpenSSH metadata, and BIND versions
 
 Guest-agent OS information and `/etc/os-release` established ground truth for all 14 running, owned guests. The installed OS family was Linux for 13 guests and Windows for one. Port's CLI and REST API scanned the same 27 TCP ports from macOS and agreed on the open ports, service results, and OS evidence for all 14. Live `-O` reported the correct family from service evidence for eight guests and returned `unknown` for six. It did not identify exact OS releases.
 
-A root Nmap reference run from the hypervisor saved six usable IPv4 subjects. On three, the highest-scoring OS matches named Linux only. On the other three, the highest-scoring matches included both Linux and RouterOS. All six had a best score of 97%. The other eight did not meet the run's open-and-closed-port requirement. Port accepted all six XML subjects and returned `unknown` because competing families fell within its confidence margin. It identified the separate published Linux and Windows subjects. Saved IPv6 subjects require a different model and return `unknown`. A reference label identifies a network stack and can cover multiple OS releases. [Nmap OS detection](https://nmap.org/book/man-os-detection.html)
+A root Nmap 7.95 reference run from the hypervisor saved six usable IPv4 subjects. On three, the highest-scoring OS matches named Linux only. On the other three, the highest-scoring matches included both Linux and RouterOS. All six had a best score of 97%. The other eight lacked the confirmed open and closed TCP ports required for this reference run. Port accepted all six XML subjects and returned `unknown` because competing families fell within its confidence margin. It identified the separate published Linux and Windows subjects. Saved IPv6 subjects require a different model and return `unknown`. A reference label identifies a network stack and can cover multiple OS releases. [Nmap OS detection](https://nmap.org/book/man-os-detection.html)
+
+### Discovery after OS and UDP changes
+
+Three rotating rounds on Apple M4 scanned all 65,535 TCP ports against 14 loopback listeners. `port`, the preceding build, Nmap, and RustScan returned the full open set in every round. Naabu returned an incomplete open set in each round. The p95 is the slowest of the three runs.
+
+| Scanner | Median wall | p95 wall | Median CPU | Median peak RSS | Exact open set |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `port` `9798ed1` | 0.862 s | 0.932 s | 0.782 s | 3.4 MiB | 3/3 |
+| `port` `88eec82` baseline | 0.837 s | 1.020 s | 0.761 s | 3.3 MiB | 3/3 |
+| Nmap 7.993 | 0.960 s | 1.164 s | 0.876 s | 13.3 MiB | 3/3 |
+| RustScan 2.4.1 | 0.845 s | 0.846 s | 0.823 s | 4.7 MiB | 3/3 |
+| Naabu 2.8.0 | 4.439 s | 4.504 s | 5.846 s | 354.1 MiB | 0/3 |
+
+### Service inventory after OS and UDP changes
+
+Three rotating rounds on Apple M4 scanned 65,525 TCP ports with unrelated listeners excluded. The four tools returned the fixture's exact open port set, OpenSSH product and version with a CPE, and HTTP and HTTPS Server headers and titles. Native Port used its reviewed upstream rules and bounded title script. RustScan launched Nmap 7.993 on the discovered ports. Both Nmap paths used `--version-light`, `http-server-header`, and `http-title`. The Port builds used cache projections native to each build from the same upstream revision. CPU includes child processes. Peak RSS is the largest process peak within a run.
+
+| Scanner | Median wall | p95 wall | Median CPU | Median peak RSS |
+| --- | ---: | ---: | ---: | ---: |
+| `port` `9798ed1` | 2.333 s | 2.336 s | 0.910 s | 65.22 MiB |
+| `port` `88eec82` baseline | 2.429 s | 2.443 s | 0.964 s | 64.16 MiB |
+| Nmap 7.993 | 14.198 s | 14.202 s | 1.157 s | 185.39 MiB |
+| RustScan 2.4.1 with Nmap follow-up | 12.330 s | 12.339 s | 0.991 s | 179.41 MiB |
+
+These timings apply to the shared fixture findings. OS detection and broader NSE coverage were outside this benchmark.
 
 ### Full-range discovery
 
