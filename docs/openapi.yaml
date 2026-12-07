@@ -182,7 +182,7 @@ components:
             control discovery. `--scan-delay` sets the minimum spacing between discovery attempts.
             `--host-timeout` caps scanning work on the resolved target. A timeout preserves partial findings in a `failed` report.
             Both timing flags accept seconds or an `ms`, `s`, `m`, or `h` suffix.
-            `-O` adds TCP fingerprints and service-derived OS hints with matching Nmap family references.
+            `-O` adds TCP fingerprints, local OS identification on loopback, and service-derived OS evidence on other hosts.
             `-sC` and `--script http-title` run the reviewed upstream title script on the captured HTTP response.
             `--traceroute` adds native ICMP route diagnostics. `-A` combines these inventory capabilities.
             `-n` and `-Pn` are accepted because reverse DNS and host discovery are already disabled.
@@ -283,7 +283,7 @@ components:
             evidence: {type: string}
         nmap_os_reference:
           type: object
-          description: Published Nmap class metadata for the exact service-derived OS family.
+          description: Published Nmap class metadata for the reported OS family.
           required: [family, vendors, device_types]
           properties:
             family: {type: string}

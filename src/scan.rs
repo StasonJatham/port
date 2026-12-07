@@ -765,7 +765,7 @@ match domain m|Fixture DNS ([0-9.]+)| p/Fixture DNS/ v/$1/
         assert!(ports.contains(&fingerprint.port));
         assert!(fingerprint.send_mss > 0);
         assert!(fingerprint.sack.is_some());
-        assert_eq!(diagnostic.os.as_ref().unwrap().family, "unknown");
+        assert_eq!(diagnostic.os.as_ref().unwrap().family, "macOS");
     }
 
     #[tokio::test]

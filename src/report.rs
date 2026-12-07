@@ -351,7 +351,7 @@ impl ScanReport {
             if let Some(os) = &diagnostic.os {
                 writeln!(
                     out,
-                    "OS hint for {}  {} ({})",
+                    "OS for {}  {} ({})",
                     diagnostic.address,
                     display_safe(&os.family),
                     display_safe(&os.evidence),

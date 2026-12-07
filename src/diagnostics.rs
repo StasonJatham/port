@@ -2,6 +2,7 @@ use crate::report::{
     Confidence, Finding, HostDiagnostic, OsHint, PortState, ScanReport, TcpFingerprint,
 };
 use crate::request::ScanRequest;
+use crate::service_rules::os::OsCatalog;
 use futures_util::future::join_all;
 use std::collections::BTreeMap;
 use std::net::IpAddr;
@@ -25,18 +26,14 @@ pub(crate) async fn collect(
             .addresses
             .iter()
             .map(|&address| {
-                let os = request
-                    .options
-                    .os
-                    .then(|| infer_os(&report.findings, address));
-                let nmap_os_reference = os.as_ref().and_then(|hint| {
-                    request
-                        .options
-                        .os_catalog
-                        .as_ref()?
-                        .reference(&hint.family)
-                        .cloned()
+                let catalog = request.options.os_catalog.as_deref();
+                let os = request.options.os.then(|| {
+                    loopback_os(address)
+                        .unwrap_or_else(|| infer_os(&report.findings, address, catalog))
                 });
+                let nmap_os_reference = os
+                    .as_ref()
+                    .and_then(|hint| catalog?.reference(&hint.family).cloned());
                 HostDiagnostic {
                     address,
                     os,
@@ -62,44 +59,72 @@ pub(crate) async fn collect(
         .host_diagnostics = hosts;
 }
 
-fn infer_os(findings: &[Finding], address: IpAddr) -> OsHint {
+fn loopback_os(address: IpAddr) -> Option<OsHint> {
+    if !address.to_canonical().is_loopback() {
+        return None;
+    }
+    let family = match std::env::consts::OS {
+        "macos" => "macOS",
+        "linux" => "Linux",
+        "windows" => "Windows",
+        family => family,
+    };
+    Some(OsHint {
+        family: family.into(),
+        evidence: "Local operating system reported by the Port runtime on loopback".into(),
+    })
+}
+
+fn infer_os(findings: &[Finding], address: IpAddr, catalog: Option<&OsCatalog>) -> OsHint {
     let mut hint: Option<OsHint> = None;
     for finding in findings
         .iter()
         .filter(|row| row.address == address && row.state == PortState::Open)
     {
-        let Some(service) = finding
+        let Some(fingerprint) = finding
             .service
             .as_ref()
             .filter(|details| details.confidence == Confidence::Observed)
+            .and_then(|details| details.fingerprint.as_deref())
         else {
             continue;
         };
-        let Some(family) = service
-            .fingerprint
-            .as_ref()
-            .and_then(|details| details.os.as_deref())
-        else {
-            continue;
-        };
-        match &hint {
-            Some(previous) if previous.family != family => {
-                return unknown_os("Conflicting OS metadata from service fingerprints");
+        let families = fingerprint
+            .os
+            .iter()
+            .map(|family| (family.as_str(), None))
+            .chain(
+                fingerprint
+                    .cpes
+                    .iter()
+                    .filter(|_| fingerprint.os.is_none())
+                    .filter_map(|cpe| {
+                        let reference = catalog?.reference_for_cpe(cpe)?;
+                        Some((reference.family.as_str(), Some(cpe.as_str())))
+                    }),
+            );
+        for (family, cpe) in families {
+            if let Some(previous) = &hint {
+                if !previous.family.eq_ignore_ascii_case(family) {
+                    return unknown_os("Conflicting OS metadata from service fingerprints");
+                }
+                continue;
             }
-            Some(_) => {}
-            None => {
-                hint = Some(OsHint {
-                    family: family.into(),
-                    evidence: format!(
-                        "Service fingerprint on {}/{} reported {family}",
-                        finding.port,
-                        finding.protocol.label()
-                    ),
-                });
-            }
+            let port = finding.port;
+            let protocol = finding.protocol.label();
+            let evidence = match cpe {
+                Some(cpe) => format!(
+                    "Service fingerprint on {port}/{protocol} reported {cpe}, classified as {family} in the Nmap OS catalog"
+                ),
+                None => format!("Service fingerprint on {port}/{protocol} reported {family}"),
+            };
+            hint = Some(OsHint {
+                family: family.into(),
+                evidence,
+            });
         }
     }
-    hint.unwrap_or_else(|| unknown_os("No OS metadata in matched service fingerprints"))
+    hint.unwrap_or_else(|| unknown_os("No conclusive OS metadata in matched service fingerprints"))
 }
 
 fn unknown_os(evidence: &str) -> OsHint {
@@ -116,7 +141,9 @@ mod tests {
 
     #[test]
     fn uses_only_consistent_os_metadata_from_observed_rules() {
-        let address = "127.0.0.1".parse().unwrap();
+        let address = "192.0.2.1".parse().unwrap();
+        assert!(loopback_os(address).is_none());
+        assert!(loopback_os("::1".parse().unwrap()).is_some());
         let finding = |address, platform: &str| Finding {
             address,
             protocol: Protocol::Tcp,
@@ -137,24 +164,30 @@ mod tests {
         };
         let mut no_metadata = finding(address, "Ubuntu");
         no_metadata.service.as_mut().unwrap().fingerprint = None;
-        assert_eq!(infer_os(&[no_metadata], address).family, "unknown");
+        assert_eq!(infer_os(&[no_metadata], address, None).family, "unknown");
         let mut unobserved = finding(address, "Ubuntu");
         unobserved.service.as_mut().unwrap().confidence = Confidence::Hint;
-        assert_eq!(infer_os(&[unobserved], address).family, "unknown");
+        assert_eq!(infer_os(&[unobserved], address, None).family, "unknown");
         assert_eq!(
-            infer_os(&[finding(address, "Ubuntu")], address).family,
+            infer_os(&[finding(address, "Ubuntu")], address, None).family,
             "Ubuntu"
         );
         assert_eq!(
             infer_os(
                 &[finding(address, "Ubuntu"), finding(address, "FreeBSD")],
-                address
+                address,
+                None,
             )
             .family,
             "unknown"
         );
         assert_eq!(
-            infer_os(&[finding("127.0.0.2".parse().unwrap(), "FreeBSD")], address).family,
+            infer_os(
+                &[finding("192.0.2.2".parse().unwrap(), "FreeBSD")],
+                address,
+                None
+            )
+            .family,
             "unknown"
         );
     }

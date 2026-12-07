@@ -295,9 +295,10 @@ fn cli_and_api_inventory_use_the_same_results_and_support_cancellation() {
         ),
     )
     .unwrap();
+    let runtime_os = std::env::consts::OS;
     std::fs::write(
         cache.path().join("nmap-os-db"),
-        "MatchPoints\nFingerprint Fixture\nClass Vendor | FixtureOS | 1 | server\n",
+        format!("MatchPoints\nFingerprint Fixture\nClass Vendor | {runtime_os} | 1 | server\n"),
     )
     .unwrap();
     let web = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -332,8 +333,16 @@ fn cli_and_api_inventory_use_the_same_results_and_support_cancellation() {
     let service = &report["findings"][0]["service"];
     assert_eq!(service["name"], "http");
     assert_eq!(service["fingerprint"]["http_title"], "Test inventory");
-    let reference = &report["host_diagnostics"][0]["nmap_os_reference"];
-    assert_eq!(reference["family"], "FixtureOS");
+    assert_eq!(service["fingerprint"]["os"], "FixtureOS");
+    let diagnostic = &report["host_diagnostics"][0];
+    assert!(
+        diagnostic["os"]["family"]
+            .as_str()
+            .unwrap()
+            .eq_ignore_ascii_case(runtime_os)
+    );
+    let reference = &diagnostic["nmap_os_reference"];
+    assert_eq!(reference["family"], runtime_os);
     assert_eq!(reference["vendors"], json!(["Vendor"]));
     let (status, web) = request(
         &agent,
@@ -346,6 +355,7 @@ fn cli_and_api_inventory_use_the_same_results_and_support_cancellation() {
     let snapshot = finished_snapshot(&agent, &job);
     let api = &snapshot["report"];
     assert_eq!(api["findings"][0]["service"], *service);
+    assert_eq!(api["host_diagnostics"][0]["os"], diagnostic["os"]);
     assert_eq!(api["host_diagnostics"][0]["nmap_os_reference"], *reference);
     let stats = &snapshot["stats"];
     assert_eq!(

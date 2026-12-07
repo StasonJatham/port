@@ -30,7 +30,7 @@ Scan options:
   --allports                  Override service match port exclusions
   --http-ports <ports>         Probe HTTP on these selected TCP ports
   --https-ports <ports>        Probe HTTPS on these selected TCP ports
-  -O                          Report service-derived OS hints with Nmap reference metadata
+  -O                          Report OS evidence with Nmap family references
   -sC / --script http-title   Run the reviewed upstream HTTP title inventory script
   --traceroute                Trace the route to the resolved target using native ICMP
   -A                          Combine version detection, reviewed scripts, and diagnostics
