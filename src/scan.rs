@@ -232,7 +232,12 @@ fn update_report(
 
 async fn probe(address: SocketAddr, protocol: Protocol) -> io::Result<(PortState, &'static str)> {
     let result = match protocol {
-        Protocol::Tcp => match timeout(TCP_DEADLINE, TcpStream::connect(address)).await {
+        Protocol::Tcp => match timeout(TCP_DEADLINE, async {
+            let first = TcpStream::connect(address).await;
+            retry_tcp_connect(address, first).await
+        })
+        .await
+        {
             Ok(Ok(stream)) => {
                 if stream.local_addr()? == address {
                     return Ok((PortState::Inconclusive, "TCP self-connection"));
@@ -258,6 +263,20 @@ async fn probe(address: SocketAddr, protocol: Protocol) -> io::Result<(PortState
             Ok((PortState::Inconclusive, "connection or route error"))
         }
         _ => Err(result),
+    }
+}
+
+async fn retry_tcp_connect(
+    address: SocketAddr,
+    first: io::Result<TcpStream>,
+) -> io::Result<TcpStream> {
+    match first {
+        // Darwin rejects a connection when the chosen source endpoint matches
+        // the destination. A fresh socket can get a different source port.
+        Err(err) if cfg!(target_os = "macos") && err.kind() == io::ErrorKind::InvalidInput => {
+            TcpStream::connect(address).await
+        }
+        result => result,
     }
 }
 
@@ -353,6 +372,22 @@ fn elapsed_ms(start: Instant) -> u64 {
 mod tests {
     use super::*;
     use tokio::net::TcpListener;
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn darwin_self_connect_is_retried_on_a_fresh_socket() {
+        let socket = tokio::net::TcpSocket::new_v4().unwrap();
+        socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let address = socket.local_addr().unwrap();
+        let rejected = socket.connect(address).await.unwrap_err();
+        assert_eq!(rejected.kind(), io::ErrorKind::InvalidInput);
+
+        let listener = TcpListener::bind(address).await.unwrap();
+        let connection = retry_tcp_connect(listener.local_addr().unwrap(), Err(rejected))
+            .await
+            .unwrap();
+        assert_eq!(connection.peer_addr().unwrap(), address);
+    }
 
     #[tokio::test]
     async fn inventory_distinguishes_listener_refusal_and_udp_silence() {

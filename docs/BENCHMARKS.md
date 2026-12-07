@@ -8,7 +8,7 @@ Nmap uses `-T4` and skips host discovery, DNS, and retries. Naabu uses connect m
 
 ## Results
 
-Measured on an Apple M4 with 16 GiB RAM and macOS 27.2.1 using three full-range runs per tool in the same session. The reference set contained four owned listeners and eight ambient listeners. The final `port` release build reported all 65,535 attempts complete in every run.
+Measured on an Apple M4 with 16 GiB RAM and macOS 27.2.1 using three full-range runs per tool in the same session. The reference set contained four owned listeners and eight ambient listeners. The initial `port` release (`984a11a`) reported all 65,535 attempts complete in every run.
 
 | Scanner | Median wall | Median CPU | Median peak RSS | Exact open set |
 |---|---:|---:|---:|---:|
@@ -18,6 +18,21 @@ Measured on an Apple M4 with 16 GiB RAM and macOS 27.2.1 using three full-range 
 | RustScan 2.4.1, `b46f982` | 0.862 s | 0.827 s | 4.1 MiB | 3/3 |
 
 Naabu missed one owned listener in one run. In an earlier paired experiment, batching ready results was 5.0% slower by median wall time (0.948 s versus 0.903 s). The final build retains the simpler per-result processing. Small timing differences varied between sessions.
+
+## RustScan follow-up
+
+A seven-round rerun of the original binaries produced 0.908 s median for `port` and 0.917 s for RustScan. The order flipped relative to the initial run. A separate profile of `port` recorded 390 of 726 main-thread samples inside Darwin's `connect()`. Most of the measured work was in socket setup and connection attempts.
+
+RustScan processes bounded rounds of socket work and enables full link-time optimization in release builds. On `port`, Thin LTO was 6.6% slower by median paired wall time. Charging Tokio's TCP work budget once per completed probe was 10.2% slower. Reusing the cancellation waiter had a 0.983 s median versus 0.981 s after fixing the same connection error in both builds. Full LTO took 1.105 s versus 1.003 s for the same corrected source. [RustScan socket scheduler](https://github.com/bee-san/RustScan/blob/b46f982b9ba5cee8feb79cfca2208f1809f31fd8/src/scanner/mod.rs#L208), [RustScan release profile](https://github.com/bee-san/RustScan/blob/b46f982b9ba5cee8feb79cfca2208f1809f31fd8/Cargo.toml#L60)
+
+Repeated runs exposed an early-abort bug in `port`. Darwin returns `EINVAL` if an ephemeral source endpoint matches the destination. `port` now retries that TCP connect once on a fresh socket under the existing deadline. A macOS regression test forces the collision and verifies the retry. Eight full-range trials with the fix reported complete coverage and the exact open set. [Apple XNU TCP source](https://github.com/apple-oss-distributions/xnu/blob/main/bsd/netinet/tcp_usrreq.c#L1545)
+
+| Scanner | Median wall | Median CPU | Median peak RSS | Exact open set |
+|---|---:|---:|---:|---:|
+| port, Darwin retry | 0.981 s | 0.903 s | 7.3 MiB | 8/8 |
+| RustScan 2.4.1, `b46f982` | 0.938 s | 0.875 s | 4.7 MiB | 8/8 |
+
+A two-worker prototype split the range across two processes with 256 sockets each. Three complete pairs had medians of 0.767 s with two workers and 1.019 s with one. During the fourth pair, the single-process control returned a local `ENOBUFS` error under repeated load. These provisional results leave parallel socket processing as an experiment.
 
 ## Reproduce locally
 
