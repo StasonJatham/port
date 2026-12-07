@@ -4,7 +4,11 @@
 
 `port update` fetched all three catalog files at [Nmap revision `049fc8a`](https://github.com/nmap/nmap/tree/049fc8a3ff9c36a6830f2edcc17f87bee7e9ae35). Independent counts and SHA-256 checks verified 27,461 services, 188 probe definitions, 12,172 match and soft-match records, and 6,108 OS references. The live projection contained 19 TCP sections, including the passive section, and seven UDP sections. The update printed the path to the saved report with source-line reasons for omissions. A forced refresh through an unavailable proxy preserved the previous revision and report.
 
+Live execution is limited to reviewed inventory probes and the reviewed `http-title` script. Vulnerability-triggering probes and backdoor interactions are excluded. The complete files are retained in the cache. `coverage.json` records the upstream source line and reason for each live omission.
+
 The CLI and API agreed on open ports, Ubuntu OpenSSH metadata, and BIND versions and CPEs over both TCP and UDP on the isolated fixtures. Nmap used the same pinned upstream data for the nonstandard SSH port and agreed on the service, product, version, and its reported CPEs. Port retained the additional Ubuntu OS CPE in the upstream match. API job reuse and cancellation passed. Windows Dev and two running Debian guests produced matching CLI and API results. A regression test switched the catalog pointer mid-scan and verified that all catalog readers stayed on the pinned revision. The same source passed release-profile compile checks for Windows x86-64 GNU, Linux x86-64 GNU, and Linux ARM64 GNU. A separate offline check identified published IPv4 subjects, kept ambiguous and IPv6 evidence unknown, and rejected input containing two scan headers. [Published Linux subject](https://www.os3.nl/_media/2013-2014/courses/rp1/p46_report.pdf#page=15) · [Published Windows subject](https://github.com/nmap/nmap/issues/2370)
+
+The installed build from `e32c70b` repeated the catalog checks. An isolated cache simulated six and eight days of age. Six days reused the cache, eight days triggered refresh, and simulated download failures preserved the last valid snapshot. On nonstandard UDP port 26198, the same DNS fixture reply and pinned probe data yielded `domain`, `ISC BIND`, `9.18.11`, and both the BIND and Linux kernel CPEs in Port and Nmap. Port's CLI and API also agreed on the IPv6 loopback fixture. The Ubuntu test used an OpenSSH banner fixture. Live Ubuntu guest verification remains open.
 
 ### OS verification on Proxmox
 
@@ -14,15 +18,15 @@ A root Nmap 7.95 reference run from the hypervisor saved six usable IPv4 subject
 
 ### Discovery after OS and UDP changes
 
-Three rotating rounds on Apple M4 scanned all 65,535 TCP ports against 14 loopback listeners. `port`, the preceding build, Nmap, and RustScan returned the full open set in every round. Naabu returned an incomplete open set in each round. The p95 is the slowest of the three runs.
+Three rotating rounds on Apple M4 scanned all 65,535 TCP ports against 14 loopback listeners. `port`, the preceding build, Nmap, and RustScan returned the full open set in every round. Naabu did so in two rounds. The p95 is the slowest of the three runs.
 
 | Scanner | Median wall | p95 wall | Median CPU | Median peak RSS | Exact open set |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| `port` `9798ed1` | 0.862 s | 0.932 s | 0.782 s | 3.4 MiB | 3/3 |
-| `port` `88eec82` baseline | 0.837 s | 1.020 s | 0.761 s | 3.3 MiB | 3/3 |
-| Nmap 7.993 | 0.960 s | 1.164 s | 0.876 s | 13.3 MiB | 3/3 |
-| RustScan 2.4.1 | 0.845 s | 0.846 s | 0.823 s | 4.7 MiB | 3/3 |
-| Naabu 2.8.0 | 4.439 s | 4.504 s | 5.846 s | 354.1 MiB | 0/3 |
+| `port` `9798ed1` | 0.852 s | 0.901 s | 0.764 s | 3.4 MiB | 3/3 |
+| `port` `88eec82` baseline | 0.814 s | 0.907 s | 0.787 s | 3.3 MiB | 3/3 |
+| Nmap 7.993 | 1.284 s | 1.316 s | 1.109 s | 13.3 MiB | 3/3 |
+| RustScan 2.4.1 | 0.885 s | 0.894 s | 0.824 s | 4.6 MiB | 3/3 |
+| Naabu 2.8.0 | 4.353 s | 4.404 s | 5.195 s | 340.7 MiB | 2/3 |
 
 ### Service inventory after OS and UDP changes
 
@@ -30,10 +34,10 @@ Three rotating rounds on Apple M4 scanned 65,525 TCP ports with unrelated listen
 
 | Scanner | Median wall | p95 wall | Median CPU | Median peak RSS |
 | --- | ---: | ---: | ---: | ---: |
-| `port` `9798ed1` | 2.333 s | 2.336 s | 0.910 s | 65.22 MiB |
-| `port` `88eec82` baseline | 2.429 s | 2.443 s | 0.964 s | 64.16 MiB |
-| Nmap 7.993 | 14.198 s | 14.202 s | 1.157 s | 185.39 MiB |
-| RustScan 2.4.1 with Nmap follow-up | 12.330 s | 12.339 s | 0.991 s | 179.41 MiB |
+| `port` `9798ed1` | 2.460 s | 2.463 s | 0.942 s | 65.19 MiB |
+| `port` `88eec82` baseline | 2.396 s | 2.417 s | 0.876 s | 64.20 MiB |
+| Nmap 7.993 | 14.208 s | 14.345 s | 1.167 s | 185.97 MiB |
+| RustScan 2.4.1 with Nmap follow-up | 12.428 s | 12.580 s | 1.027 s | 179.50 MiB |
 
 These timings apply to the shared fixture findings. OS detection and broader NSE coverage were outside this benchmark.
 
