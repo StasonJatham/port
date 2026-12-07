@@ -93,6 +93,8 @@ Five paired runs on Apple M4 scanned 65,527 TCP ports after excluding unrelated 
 
 Five fresh pairs with the v0.3.0 binary reproduced the same findings on 65,527 loopback ports. Native `port` took 2.166 s at the median and 2.243 s at p95, with 0.865 s CPU and 54.73 MiB peak RSS. RustScan with Nmap took 12.357 s at the median and 12.422 s at p95, with 1.013 s CPU and 185.09 MiB peak RSS.
 
+Five pairs with the service name and pacing build matched the same verified findings. The native run used 2.253 s median wall time, 2.322 s p95, 0.850 s CPU, and 54.92 MiB peak RSS. RustScan with Nmap used 12.524 s median wall time, 12.549 s p95, 1.028 s CPU, and 185.19 MiB peak RSS.
+
 Prefiltering web rules by required literals reduced median peak RSS from 65.78 to 54.66 MiB compared with compiling the full web rule index. In nine paired scans of the HTTPS listener alone, the additional web metadata raised median wall time from 64.4 to 109.1 ms, CPU from 61.3 to 105.6 ms, and peak RSS from 33.48 to 51.33 MiB versus the published `v0.2.0` binary. These runs restarted the CLI with the rules already on disk.
 
 Nine paired UDP DNS scans used a fixture that replied to the DNS version request. The new build reported `open` with the fixture's BIND version and CPE in 11.5 ms median wall time, with 8.6 ms CPU and 6.78 MiB peak RSS. The published `v0.2.0` sent an empty datagram and reported `open|filtered` after 130.6 ms median wall time, using 4.3 ms CPU and 2.92 MiB peak RSS. This comparison measures a confirmed finding versus a probe timeout.

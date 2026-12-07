@@ -98,7 +98,7 @@ Both scanners spent most of the full-range run waiting for probe deadlines. The 
 
 ![Routed TCP benchmark comparing port and RustScan across 4,096 and 65,535 ports.](assets/benchmark-routed.png)
 
-Across 21 UDP loopback scans, `port`, RustScan, and Naabu all found the same four responders. `port` and RustScan finished near 0.62 s at the median. Separate SIP and CoAP scans confirmed both fixtures in 11.5 ms at the median. [UDP discovery results](docs/BENCHMARKS.md#udp-loopback-comparison) · [SIP and CoAP inventory](docs/BENCHMARKS.md#udp-sip-and-coap-inventory)
+Across 21 UDP loopback scans, `port`, RustScan, and Naabu all found the same four responders. `port` and RustScan finished near 0.62 s at the median. Separate inventory runs confirmed the SIP and CoAP fixtures in 11.5 ms and returned the OpenAFS fixture version in 11.0 ms at the median. [UDP discovery](docs/BENCHMARKS.md#udp-loopback-comparison) · [SIP and CoAP](docs/BENCHMARKS.md#udp-sip-and-coap-inventory) · [OpenAFS](docs/BENCHMARKS.md#cached-service-names-and-udp-openafs-inventory)
 
 ## Sources and License
 
