@@ -6,6 +6,12 @@
 
 The CLI and API agreed on open ports, Ubuntu OpenSSH metadata, and BIND versions and CPEs over both TCP and UDP on the isolated fixtures. Nmap used the same pinned upstream data for the nonstandard SSH port and agreed on the service, product, version, and its reported CPEs. Port retained the additional Ubuntu OS CPE in the upstream match. API job reuse and cancellation passed. Windows Dev and two running Debian guests produced matching CLI and API results. A regression test switched the catalog pointer mid-scan and verified that all catalog readers stayed on the pinned revision. The same source passed release-profile compile checks for Windows x86-64 GNU, Linux x86-64 GNU, and Linux ARM64 GNU. A separate offline check identified published IPv4 subjects, kept ambiguous and IPv6 evidence unknown, and rejected input containing two scan headers. [Published Linux subject](https://www.os3.nl/_media/2013-2014/courses/rp1/p46_report.pdf#page=15) · [Published Windows subject](https://github.com/nmap/nmap/issues/2370)
 
+### OS verification on Proxmox
+
+Guest-agent OS information and `/etc/os-release` established ground truth for all 14 running, owned guests. The installed OS family was Linux for 13 guests and Windows for one. Port's CLI and REST API scanned the same 27 TCP ports from macOS and agreed on the open ports, service results, and OS evidence for all 14. Live `-O` reported the correct family from service evidence for eight guests and returned `unknown` for six. It did not identify exact OS releases.
+
+A root Nmap reference run from the hypervisor saved six usable IPv4 subjects. On three, the highest-scoring OS matches named Linux only. On the other three, the highest-scoring matches included both Linux and RouterOS. All six had a best score of 97%. The other eight did not meet the run's open-and-closed-port requirement. Port accepted all six XML subjects and returned `unknown` because competing families fell within its confidence margin. It identified the separate published Linux and Windows subjects. Saved IPv6 subjects require a different model and return `unknown`. A reference label identifies a network stack and can cover multiple OS releases. [Nmap OS detection](https://nmap.org/book/man-os-detection.html)
+
 ### Full-range discovery
 
 Three rotating rounds on Apple M4 covered 65,535 TCP ports on loopback. The reference set contained four dedicated and ten existing listeners. Version detection was disabled, and only exact open-set runs count toward the comparison.

@@ -1,4 +1,4 @@
-use super::{MAX_UDP_RULES, Matcher, invalid, probe_ports, validate_match_lines};
+use super::{MAX_UDP_RULES, Matcher, active, invalid, probe_ports, validate_match_lines};
 use crate::report::{Confidence, Service};
 use std::io;
 use std::ops::Range;
@@ -184,6 +184,8 @@ fn sip_response(response: &[u8]) -> bool {
 pub(super) struct Rules {
     probe: &'static Probe,
     ports: Vec<u16>,
+    rarity: u8,
+    fallbacks: Vec<active::Fallback>,
     source: Range<usize>,
     matcher: OnceLock<Option<Matcher>>,
 }
@@ -213,17 +215,39 @@ pub(super) fn parse(source: &str) -> io::Result<(&str, Vec<Rules>)> {
             .find(|probe| probe.header == header)
             .filter(|probe| !rules.iter().any(|entry| entry.probe.kind == probe.kind))
             .ok_or_else(|| invalid("unknown or duplicate UDP inventory probe"))?;
-        let (ports, matches) = tail.split_once('\n').unwrap_or((tail, ""));
+        let (ports, mut matches) = tail.split_once('\n').unwrap_or((tail, ""));
         let mut ports = probe_ports(ports, "ports ")?;
         ports.retain(|port| probe.ports.contains(port));
+        let mut rarity = None;
+        let mut fallbacks = None;
+        while let Some(line) = matches.lines().next() {
+            if active::match_line(line) {
+                break;
+            }
+            if let Some(value) = line.strip_prefix("rarity ")
+                && rarity.is_none()
+            {
+                rarity = Some(active::parse_rarity(value)?);
+            } else if let Some(value) = line.strip_prefix("fallback ")
+                && fallbacks.is_none()
+            {
+                fallbacks = Some(active::parse_fallbacks(value));
+            } else {
+                return Err(invalid("invalid UDP probe metadata"));
+            }
+            matches = matches.split_once('\n').map_or("", |(_, tail)| tail);
+        }
         validate_match_lines(matches, MAX_UDP_RULES, |line| probe.allows_match(line))?;
         rules.push(Rules {
             probe,
             ports,
+            rarity: rarity.unwrap_or(active::DEFAULT_RARITY),
+            fallbacks: fallbacks.unwrap_or_default(),
             source: end - matches.len()..end,
             matcher: OnceLock::new(),
         });
     }
+    rules.sort_by_key(|entry| entry.rarity);
     Ok((tcp, rules))
 }
 
@@ -250,20 +274,32 @@ impl Inventory<'_> {
         self.rules.probe.request
     }
 
-    pub(crate) fn identify(self, response: &[u8]) -> Option<Service> {
-        let probe = self.rules.probe;
-        if !probe.correlates(response) {
-            return None;
-        }
-        self.match_response(response).or_else(|| {
-            (probe.kind == Kind::Dns).then(|| Service {
-                name: "domain".into(),
-                confidence: Confidence::Observed,
-                product: None,
-                version: None,
-                evidence: Some("DNS version query response".into()),
-                fingerprint: None,
-            })
+    pub(crate) fn eligible(self, intensity: u8, soft_service: Option<&str>) -> bool {
+        active::eligible(
+            self.source,
+            true,
+            self.rules.rarity,
+            intensity,
+            soft_service,
+        )
+    }
+
+    pub(super) fn correlates(self, response: &[u8]) -> bool {
+        self.rules.probe.correlates(response)
+    }
+
+    pub(super) fn fallbacks(&self) -> &[active::Fallback] {
+        &self.rules.fallbacks
+    }
+
+    pub(super) fn protocol_response(self) -> Option<Service> {
+        (self.rules.probe.kind == Kind::Dns).then(|| Service {
+            name: "domain".into(),
+            confidence: Confidence::Observed,
+            product: None,
+            version: None,
+            evidence: Some("DNS version query response".into()),
+            fingerprint: None,
         })
     }
 
@@ -279,10 +315,11 @@ impl Inventory<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::service_rules::RuleSet;
+    use crate::service_rules::{RuleSet, import};
+    use std::{fs, sync::Arc};
 
-    #[test]
-    fn identifies_correlated_udp_responses_using_only_the_registered_probe_rules() {
+    #[tokio::test]
+    async fn identifies_correlated_udp_responses_using_only_the_registered_probe_rules() {
         let mut source = "Exclude U:123\nmatch fixture m|^Fixture|\n".to_owned();
         let mut ntp = [0; 48];
         ntp[..2].copy_from_slice(b"$\x01");
@@ -350,18 +387,68 @@ mod tests {
                 probe.header
             ));
         }
-        let rules = RuleSet::parse_for(source, false).unwrap();
-        assert!(rules.udp_probe(123, false).is_none());
-        assert!(rules.udp_probe(9000, true).is_none());
+        let rules = Arc::new(RuleSet::parse_for(source, false).unwrap());
+        assert!(rules.udp_probes(123, false).next().is_none());
+        assert!(rules.udp_probes(9000, true).next().is_none());
         for (_, port, _, response, mismatch, version) in cases {
-            let inventory = rules.udp_probe(port, true).unwrap();
+            let inventory = rules.udp_probes(port, true).next().unwrap();
             assert_eq!(
-                inventory.identify(response).unwrap().version.as_deref(),
+                rules
+                    .identify_udp_response(inventory, response)
+                    .await
+                    .unwrap()
+                    .version
+                    .as_deref(),
                 version
             );
             let mut unrelated = response.to_vec();
             unrelated[mismatch] ^= 1;
-            assert!(inventory.identify(&unrelated).is_none());
+            assert!(
+                rules
+                    .identify_udp_response(inventory, &unrelated)
+                    .await
+                    .is_none()
+            );
         }
+    }
+
+    #[tokio::test]
+    async fn imported_udp_fallback_checks_correlated_replies_with_udp_rules_first() {
+        let source = format!(
+            "Probe TCP NULL q||\nmatch fixture m|^Fixture|\nProbe UDP {}\nports 5060,9000\nrarity 9\nfallback FixtureReply\n",
+            PROBES[2].header,
+        );
+        let (mut rules, _) = import::compile(&source, false).unwrap();
+        let archive = tempfile::NamedTempFile::new().unwrap();
+        fs::write(
+            archive.path(),
+            "Probe TCP FixtureReply q||\nmatch sip m|^SIP/2\\.0 200 | p/Other transport/\n\
+             Probe UDP FixtureReply q||\nmatch sip m|^SIP/2\\.0 200 | p/Fixture SIP/ v/2.4/ cpe:/a:example:sip:2.4/\n",
+        )
+        .unwrap();
+        rules.catalog_source_path = Some(archive.path().into());
+        let rules = Arc::new(rules);
+        assert!(rules.udp_probes(9000, true).next().is_none());
+        let inventory = rules.udp_probes(5060, false).next().unwrap();
+        assert!(inventory.eligible(2, None));
+        assert!(!inventory.eligible(2, Some("unrelated")));
+        let unrelated = b"SIP/2.0 200 OK\r\nCall-ID: 10000\r\nCSeq: 42 OPTIONS\r\n\r\n";
+        assert!(
+            rules
+                .identify_udp_response(inventory, unrelated)
+                .await
+                .is_none()
+        );
+        let response = b"SIP/2.0 200 OK\r\nCall-ID: 50000\r\nCSeq: 42 OPTIONS\r\n\r\n";
+        let matched = rules
+            .identify_udp_response(inventory, response)
+            .await
+            .unwrap();
+        assert_eq!(matched.product.as_deref(), Some("Fixture SIP"));
+        assert_eq!(matched.version.as_deref(), Some("2.4"));
+        assert_eq!(
+            matched.fingerprint.unwrap().cpes,
+            ["cpe:/a:example:sip:2.4"]
+        );
     }
 }

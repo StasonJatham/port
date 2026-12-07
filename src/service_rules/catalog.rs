@@ -35,7 +35,11 @@ struct Coverage {
     runtime_projection_sha256: String,
     passive_imported: usize,
     passive_unsupported: usize,
+    #[serde(default)]
+    service_table_runtime_omissions: Vec<ServiceTableOmission>,
     service_probe_runtime_omissions: Vec<Omission>,
+    #[serde(default)]
+    os_fingerprint_coverage: Option<OsFingerprintCoverage>,
 }
 
 #[derive(Deserialize, PartialEq, Serialize)]
@@ -52,6 +56,23 @@ struct Omission {
     count: usize,
     reason: String,
     source_lines: Vec<usize>,
+}
+
+#[derive(Deserialize, PartialEq, Serialize)]
+struct ServiceTableOmission {
+    protocol: String,
+    count: usize,
+    reason: String,
+    source_lines: Vec<usize>,
+}
+
+#[derive(Deserialize, PartialEq, Serialize)]
+struct OsFingerprintCoverage {
+    archive: String,
+    ipv4_references: usize,
+    offline_ipv4: String,
+    offline_ipv6: String,
+    live: String,
 }
 
 pub(crate) fn snapshot_directory(path: &Path) -> io::Result<Option<PathBuf>> {
@@ -160,12 +181,27 @@ fn publish(
         .iter()
         .map(|&(file, source)| (file.to_owned(), file_coverage(file, source)))
         .collect::<BTreeMap<_, _>>();
+    let service_table_runtime_omissions = service_table_omissions(services);
+    let os_fingerprint_coverage = Some(OsFingerprintCoverage {
+        archive: "Complete upstream nmap-os-db".into(),
+        ipv4_references: files[OS_DB]
+            .records
+            .get("Fingerprint")
+            .copied()
+            .unwrap_or_default(),
+        offline_ipv4: "Scores saved IPv4 subject fingerprints using upstream MatchPoints".into(),
+        offline_ipv6: "Unsupported: Nmap uses a separate IPv6 model".into(),
+        live: "Remote OS hints use observed service evidence; no live stack fingerprint scoring"
+            .into(),
+    });
     let runtime_sha256 = sha256(&runtime.source);
     if let Ok(previous) = current(pointer)
         && let Ok(old) = read_coverage(&previous)
         && old.upstream_revision == revision
         && old.files == files
         && old.runtime_projection_sha256 == runtime_sha256
+        && old.service_table_runtime_omissions == service_table_runtime_omissions
+        && old.os_fingerprint_coverage == os_fingerprint_coverage
         && let Ok(existing) = read_source(
             &previous.join(PROJECTION),
             MAX_FILE_BYTES,
@@ -201,7 +237,9 @@ fn publish(
         runtime_projection_sha256: runtime_sha256,
         passive_imported,
         passive_unsupported,
+        service_table_runtime_omissions,
         service_probe_runtime_omissions: probe_omissions(probes, &runtime.source),
+        os_fingerprint_coverage,
     };
     let serialized = serde_json::to_string(&report).map_err(io::Error::other)?;
     if serialized.len() > MAX_REPORT_BYTES {
@@ -254,6 +292,47 @@ fn data_lines(source: &str) -> impl Iterator<Item = &str> {
         .lines()
         .map(str::trim)
         .filter(|line| !line.is_empty() && !line.starts_with('#'))
+}
+
+fn service_table_omissions(source: &str) -> Vec<ServiceTableOmission> {
+    let mut seen = BTreeSet::new();
+    let mut omissions = BTreeMap::<(&str, &str), Vec<usize>>::new();
+    for (index, line) in source.lines().enumerate() {
+        let fields = line.split('#').next().unwrap_or_default();
+        let Some((port, protocol)) = fields
+            .split_whitespace()
+            .nth(1)
+            .and_then(|entry| entry.split_once('/'))
+        else {
+            continue;
+        };
+        let reason = match protocol {
+            "tcp" | "udp" => {
+                if port
+                    .parse::<u16>()
+                    .is_ok_and(|port| !seen.insert((protocol, port)))
+                {
+                    "duplicate TCP or UDP port entry; live catalog uses the first registration"
+                } else {
+                    continue;
+                }
+            }
+            _ => "protocol unsupported by live discovery",
+        };
+        omissions
+            .entry((protocol, reason))
+            .or_default()
+            .push(index + 1);
+    }
+    omissions
+        .into_iter()
+        .map(|((protocol, reason), source_lines)| ServiceTableOmission {
+            protocol: protocol.into(),
+            count: source_lines.len(),
+            reason: reason.into(),
+            source_lines,
+        })
+        .collect()
 }
 
 fn probe_omissions(upstream: &str, projection: &str) -> Vec<Omission> {
@@ -335,20 +414,40 @@ mod tests {
     fn invalid_snapshot_keeps_current_generation() {
         let directory = tempfile::tempdir().unwrap();
         let pointer = directory.path().join(POINTER);
-        let services = "example 123/tcp 0.1\nexample 123/udp 0.1\n";
+        let services =
+            "example 123/tcp 0.1\nexample 123/udp 0.1\nexample 123/sctp 0.1\nother 123/tcp 0.1\n";
         let probes = "Probe TCP NULL q||\nmatch fixture m|^Fixture|\nProbe TCP Outside q|unused|\nmatch unused m|^Unused|\n";
         let os = "MatchPoints\nFingerprint Fixture\nClass Vendor | FixtureOS | 1 | server\n";
         let first = publish(&pointer, "fixture", services, probes, os).unwrap();
         let unchanged = publish(&pointer, "fixture", services, probes, os).unwrap();
         assert_eq!(first, unchanged);
+        let manifest = first.join(REPORT);
+        let mut old_report: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&manifest).unwrap()).unwrap();
+        let fields = old_report.as_object_mut().unwrap();
+        fields.remove("service_table_runtime_omissions");
+        fields.remove("os_fingerprint_coverage");
+        persist_rules(&manifest, &old_report.to_string()).unwrap();
+        assert!(
+            read_coverage(&first)
+                .unwrap()
+                .os_fingerprint_coverage
+                .is_none()
+        );
+        let upgraded = publish(&pointer, "fixture", services, probes, os).unwrap();
+        assert_ne!(first, upgraded);
         assert!(publish(&pointer, "invalid", services, probes, "broken").is_err());
-        assert_eq!(current(&pointer).unwrap(), first);
+        assert_eq!(current(&pointer).unwrap(), upgraded);
         assert_eq!(
-            std::fs::read_to_string(first.join(SERVICE_PROBES)).unwrap(),
+            std::fs::read_to_string(upgraded.join(SERVICE_PROBES)).unwrap(),
             probes
         );
-        let report = read_coverage(&first).unwrap();
+        let report = read_coverage(&upgraded).unwrap();
         assert_eq!(report.files[SERVICE_PROBES].records["Probe"], 2);
+        assert_eq!(report.service_table_runtime_omissions[0].protocol, "sctp");
+        assert_eq!(report.service_table_runtime_omissions[0].source_lines, [3]);
+        assert_eq!(report.service_table_runtime_omissions[1].source_lines, [4]);
+        assert_eq!(report.os_fingerprint_coverage.unwrap().ipv4_references, 1);
         assert_eq!(report.service_probe_runtime_omissions.len(), 2);
         assert_eq!(report.service_probe_runtime_omissions[0].source_lines, [3]);
         assert_eq!(report.passive_imported, 1);

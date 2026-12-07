@@ -256,6 +256,9 @@ fn passive_rules(source: &str) -> io::Result<(String, usize, usize)> {
                     )));
                 }
             }
+            "rarity" | "fallback" if let Section::Udp(index) = section => {
+                udp_sections[index].metadata.push((number, line));
+            }
             "match" | "softmatch"
                 if let Section::Udp(index) = section
                     && PROBES[index].allows_match(line)

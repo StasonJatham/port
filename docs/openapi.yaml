@@ -175,6 +175,7 @@ components:
             HTTP and HTTPS fingerprints can include the Server header and page title.
             Version detection uses reviewed TCP queries with upstream port registration, rarity, and fallback rules. Intensity defaults to 9.
             Registered TCP version probes start eligible at every intensity. Below intensity 9, a soft match narrows follow-up probes to those that can identify the tentative service.
+            Reviewed UDP probes use upstream port registrations and fallback rules for reply matching.
             Open endpoints without a match can be labeled with an upstream service-catalog hint.
             Port selections and exclusions accept cached service names, `*` and `?` wildcards, and bracketed service ranges such as `[1-1024]`.
             `--allports` overrides exclusions from the service match rules.
@@ -276,7 +277,7 @@ components:
         address: {type: string}
         os:
           type: object
-          description: An inference from observed service data, with unknown as the fallback.
+          description: The local OS on loopback or an inference from observed service data for remote targets. Insufficient or conflicting evidence yields unknown.
           required: [family, evidence]
           properties:
             family: {type: string}

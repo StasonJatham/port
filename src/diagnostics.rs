@@ -89,21 +89,24 @@ fn infer_os(findings: &[Finding], address: IpAddr, catalog: Option<&OsCatalog>) 
         else {
             continue;
         };
-        let families = fingerprint
-            .os
+        let mut cpe_families = fingerprint
+            .cpes
             .iter()
-            .map(|family| (family.as_str(), None))
-            .chain(
-                fingerprint
-                    .cpes
-                    .iter()
-                    .filter(|_| fingerprint.os.is_none())
-                    .filter_map(|cpe| {
-                        let reference = catalog?.reference_for_cpe(cpe)?;
-                        Some((reference.family.as_str(), Some(cpe.as_str())))
-                    }),
-            );
-        for (family, cpe) in families {
+            .filter_map(|cpe| {
+                let reference = catalog?.reference_for_cpe(cpe)?;
+                Some((reference.family.as_str(), Some(cpe.as_str())))
+            })
+            .peekable();
+        let named_family = fingerprint.os.as_deref().and_then(|family| {
+            if let Some(reference) = catalog.and_then(|catalog| catalog.reference(family)) {
+                Some((reference.family.as_str(), None))
+            } else if cpe_families.peek().is_none() {
+                Some((family, None))
+            } else {
+                None
+            }
+        });
+        for (family, cpe) in named_family.into_iter().chain(cpe_families) {
             if let Some(previous) = &hint {
                 if !previous.family.eq_ignore_ascii_case(family) {
                     return unknown_os("Conflicting OS metadata from service fingerprints");
@@ -124,7 +127,9 @@ fn infer_os(findings: &[Finding], address: IpAddr, catalog: Option<&OsCatalog>) 
             });
         }
     }
-    hint.unwrap_or_else(|| unknown_os("No conclusive OS metadata in matched service fingerprints"))
+    hint.unwrap_or_else(|| {
+        unknown_os("Live service fingerprints supplied insufficient OS evidence")
+    })
 }
 
 fn unknown_os(evidence: &str) -> OsHint {
@@ -188,6 +193,48 @@ mod tests {
                 None
             )
             .family,
+            "unknown"
+        );
+    }
+
+    #[test]
+    fn reconciles_service_label_and_cpe_using_upstream_families() {
+        let catalog = crate::service_rules::os::parse(concat!(
+            "MatchPoints\nFingerprint Windows fixture\n",
+            "Class Microsoft | Windows | XP | general purpose\n",
+            "CPE cpe:/o:microsoft:windows_xp\n",
+            "Fingerprint Linux fixture\nClass Linux | Linux | 6.X | general purpose\n",
+            "CPE cpe:/o:linux:linux_kernel\n",
+        ))
+        .unwrap();
+        let address = "192.0.2.1".parse().unwrap();
+        let finding = |port, label: &str, cpe: &str| Finding {
+            address,
+            protocol: Protocol::Tcp,
+            port,
+            state: PortState::Open,
+            reason: "TCP connect",
+            service: Some(Service {
+                name: "fixture".into(),
+                confidence: Confidence::Observed,
+                product: None,
+                version: None,
+                evidence: None,
+                fingerprint: Some(Box::new(crate::report::ServiceFingerprint {
+                    os: Some(label.into()),
+                    cpes: vec![cpe.into()],
+                    ..Default::default()
+                })),
+            }),
+        };
+        let xp = finding(3389, "Windows XP", "cpe:/o:microsoft:windows_xp");
+        let windows = finding(445, "Windows", "cpe:/o:microsoft:windows_xp");
+        let evidence = infer_os(&[xp, windows], address, Some(&catalog));
+        assert_eq!(evidence.family, "Windows");
+        assert!(evidence.evidence.contains("cpe:/o:microsoft:windows_xp"));
+        let conflict = finding(22, "Windows", "cpe:/o:linux:linux_kernel");
+        assert_eq!(
+            infer_os(&[conflict], address, Some(&catalog)).family,
             "unknown"
         );
     }

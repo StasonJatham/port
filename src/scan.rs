@@ -99,7 +99,7 @@ pub(crate) async fn resolve_target(input: &str, options: Options) -> Result<Scan
 }
 
 pub(crate) fn normalize_options(options: &mut Options) {
-    if !options.version || options.tcp.is_empty() {
+    if !options.needs_service_rules() {
         options.version_intensity = DEFAULT_VERSION_INTENSITY;
     }
     if options.all_service_ports && !options.has_service_exclusions() {
@@ -438,9 +438,10 @@ struct Discovery {
 impl Discovery {
     fn sample_tcp(&mut self, stream: &mio::net::TcpStream, address: SocketAddr) {
         if let Some(fingerprints) = &mut self.tcp_fingerprints {
-            fingerprints
-                .entry(address.ip())
-                .or_insert_with(|| tcp_fingerprint::sample(stream, address.port()));
+            let sample = fingerprints.entry(address.ip()).or_default();
+            if sample.is_none() {
+                *sample = tcp_fingerprint::sample(stream, address.port());
+            }
         }
     }
 
@@ -509,41 +510,83 @@ async fn udp_probe(
     traffic: Option<&Traffic>,
     measurement: &mut Option<(Instant, u16)>,
 ) -> io::Result<(Outcome, Option<Service>)> {
-    let mut retries = options.max_retries;
-    let inventory = options
+    let inventories = options
         .service_rules
-        .as_deref()
-        .and_then(|rules| rules.udp_probe(address.port(), options.all_service_ports));
-    loop {
-        if let Some(pacing) = pacing {
-            let mut pacing = pacing.lock().await;
-            if pacing.next > Instant::now() {
-                sleep_until(pacing.next.into()).await;
-            }
-            pacing.next = Instant::now() + pacing.spacing;
-        }
-        if retries == options.max_retries {
-            attempted.fetch_add(1, Ordering::Relaxed);
-        }
-        if traffic.is_some() {
-            measurement.get_or_insert_with(|| (Instant::now(), 0)).1 += 1;
-        }
-        match timeout(
-            options.udp_timeout,
-            udp_response(address, inventory, traffic),
-        )
-        .await
+        .iter()
+        .flat_map(|rules| {
+            rules
+                .udp_probes(address.port(), options.all_service_ports)
+                .map(move |inventory| (rules, inventory))
+        })
+        .collect::<Vec<_>>();
+    let slots = inventories.len().max(1);
+    let wait = options.udp_timeout / slots as u32;
+    let open = (PortState::Open, "datagram received");
+    let mut received = false;
+    let mut best: Option<Service> = None;
+    let mut first_attempt = true;
+    for retries in (0..=options.max_retries).rev() {
+        for inventory in inventories
+            .iter()
+            .copied()
+            .map(Some)
+            .chain(std::iter::once(None))
+            .take(slots)
         {
-            Ok(Ok(service)) => return Ok(((PortState::Open, "datagram received"), service)),
-            Ok(Err(error)) if retries > 0 && error.kind() == io::ErrorKind::TimedOut => {}
-            Ok(Err(error)) => {
-                return classify_error(udp_error(error)).map(|outcome| (outcome, None));
+            if inventory.is_some_and(|(_, probe)| {
+                !probe.eligible(
+                    options.version_intensity,
+                    best.as_ref().map(|service| service.name.as_str()),
+                )
+            }) {
+                continue;
             }
-            Err(_) if retries > 0 => {}
-            Err(_) => return Ok(((PortState::OpenFiltered, "no matching reply"), None)),
+            if let Some(pacing) = pacing {
+                let mut pacing = pacing.lock().await;
+                if pacing.next > Instant::now() {
+                    sleep_until(pacing.next.into()).await;
+                }
+                pacing.next = Instant::now() + pacing.spacing;
+            }
+            if first_attempt {
+                attempted.fetch_add(1, Ordering::Relaxed);
+                first_attempt = false;
+            }
+            if traffic.is_some() {
+                measurement.get_or_insert_with(|| (Instant::now(), 0)).1 += 1;
+            }
+            match timeout(
+                wait,
+                udp_response(address, inventory, traffic, &mut received),
+            )
+            .await
+            {
+                Ok(Ok(service)) => {
+                    if service
+                        .as_ref()
+                        .is_some_and(|item| item.confidence == Confidence::Observed)
+                    {
+                        return Ok((open, service));
+                    }
+                    best = best.or(service);
+                }
+                Ok(Err(error)) if retries > 0 && error.kind() == io::ErrorKind::TimedOut => {}
+                Ok(Err(error)) => {
+                    let outcome = classify_error(udp_error(error))?;
+                    return Ok(if received {
+                        (open, best)
+                    } else {
+                        (outcome, None)
+                    });
+                }
+                Err(_) => {}
+            }
         }
-        retries -= 1;
+        if received {
+            return Ok((open, best));
+        }
     }
+    Ok(((PortState::OpenFiltered, "no matching reply"), None))
 }
 
 fn udp_error(error: io::Error) -> io::Error {
@@ -556,8 +599,9 @@ fn udp_error(error: io::Error) -> io::Error {
 
 async fn udp_response(
     address: SocketAddr,
-    inventory: Option<UdpInventory<'_>>,
+    inventory: Option<(&Arc<RuleSet>, UdpInventory<'_>)>,
     traffic: Option<&Traffic>,
+    received: &mut bool,
 ) -> io::Result<Option<Service>> {
     let source = if address.is_ipv6() {
         IpAddr::V6(Ipv6Addr::UNSPECIFIED)
@@ -568,7 +612,7 @@ async fn udp_response(
     socket.connect(address).await?;
     let mut basic = [0; 1];
     let mut inventory_buffer;
-    let response: &mut [u8] = if let Some(inventory) = inventory {
+    let response: &mut [u8] = if let Some((_, inventory)) = inventory {
         let sent = socket.send(inventory.request()).await?;
         if let Some(traffic) = traffic {
             traffic.sent(sent);
@@ -583,16 +627,23 @@ async fn udp_response(
         match socket.recv(response).await {
             Ok(0) => {}
             Ok(size) => {
+                *received = true;
                 if let Some(traffic) = traffic {
                     traffic.received(size);
                 }
-                return Ok(inventory.and_then(|probe| probe.identify(&response[..size])));
+                return Ok(match inventory {
+                    Some((rules, probe)) => {
+                        rules.identify_udp_response(probe, &response[..size]).await
+                    }
+                    None => None,
+                });
             }
             #[cfg(windows)]
             Err(err)
                 if err.raw_os_error()
                     == Some(windows_sys::Win32::Networking::WinSock::WSAEMSGSIZE) =>
             {
+                *received = true;
                 return Ok(None);
             }
             Err(err) => return Err(err),
@@ -699,36 +750,45 @@ ports 1967
 match domain m|Fixture DNS ([0-9.]+)| p/Fixture DNS/ v/$1/
 ";
         file.write_all(source.as_bytes()).unwrap();
-        let rules = RuleSet::read(file.path()).unwrap();
-        let probe = rules.udp_probe(1967, false).unwrap();
+        let rules = Arc::new(RuleSet::read(file.path()).unwrap());
+        let probe = rules.udp_probes(1967, false).next().unwrap();
         let request = probe.request();
         let sent = request.len() as u64;
-        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        let address = socket.local_addr().unwrap();
-        let server = tokio::spawn(async move {
-            let mut query = [0; 512];
-            let (length, client) = socket.recv_from(&mut query).await.unwrap();
-            assert_eq!(&query[..length], request);
-            let mut reply = query[..length].to_vec();
-            reply[2] |= 0x80;
-            reply[7] = 1;
-            reply.extend_from_slice(b"\xc0\x0c\0\x10\0\x03\0\0\0\0\0\x10\x0fFixture DNS 2.4");
-            socket.send_to(&reply, client).await.unwrap();
-            reply.len() as u64
-        });
-        let traffic = Traffic::default();
-        let service = timeout(
-            Duration::from_secs(1),
-            udp_response(address, Some(probe), Some(&traffic)),
-        )
-        .await
-        .unwrap()
-        .unwrap()
-        .unwrap();
-        assert_eq!(service.name, "domain");
-        assert_eq!(service.product.as_deref(), Some("Fixture DNS"));
-        assert_eq!(service.version.as_deref(), Some("2.4"));
-        assert_eq!(traffic.totals(), (sent, server.await.unwrap()));
+        for bind in ["127.0.0.1:0", "[::1]:0"] {
+            let socket = UdpSocket::bind(bind).await.unwrap();
+            let address = socket.local_addr().unwrap();
+            let server = tokio::spawn(async move {
+                let mut query = [0; 512];
+                let (length, client) = socket.recv_from(&mut query).await.unwrap();
+                assert_eq!(&query[..length], request);
+                let mut reply = query[..length].to_vec();
+                reply[2] |= 0x80;
+                reply[7] = 1;
+                reply.extend_from_slice(b"\xc0\x0c\0\x10\0\x03\0\0\0\0\0\x10\x0fFixture DNS 2.4");
+                socket.send_to(&reply, client).await.unwrap();
+                reply.len() as u64
+            });
+            let traffic = Traffic::default();
+            let mut received = false;
+            let service = timeout(
+                Duration::from_secs(1),
+                udp_response(
+                    address,
+                    Some((&rules, probe)),
+                    Some(&traffic),
+                    &mut received,
+                ),
+            )
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+            assert!(received);
+            assert_eq!(service.name, "domain");
+            assert_eq!(service.product.as_deref(), Some("Fixture DNS"));
+            assert_eq!(service.version.as_deref(), Some("2.4"));
+            assert_eq!(traffic.totals(), (sent, server.await.unwrap()));
+        }
     }
 
     #[cfg(target_os = "macos")]

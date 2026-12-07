@@ -5,6 +5,7 @@ use tokio::sync::OnceCell;
 
 const HEADER: &str = "\nProbe TCP ";
 pub(super) const MAX_MATCHES: usize = 1024;
+pub(super) const DEFAULT_RARITY: u8 = 5;
 pub(super) const REVIEWED: [(&str, &str); 16] = [
     (
         "GenericLines",
@@ -107,16 +108,52 @@ impl Probe {
         intensity: u8,
         soft_service: Option<&str>,
     ) -> bool {
-        if intensity == 9 {
-            return true;
-        }
-        if let Some(name) = soft_service {
-            return source[self.source.clone()]
-                .lines()
-                .any(|line| line.split_ascii_whitespace().nth(1) == Some(name));
-        }
-        self.registered(port) || self.rarity <= intensity
+        eligible(
+            &source[self.source.clone()],
+            self.registered(port),
+            self.rarity,
+            intensity,
+            soft_service,
+        )
     }
+}
+
+pub(super) fn eligible(
+    rules: &str,
+    registered: bool,
+    rarity: u8,
+    intensity: u8,
+    soft_service: Option<&str>,
+) -> bool {
+    if intensity == 9 {
+        return true;
+    }
+    if let Some(name) = soft_service {
+        return rules
+            .lines()
+            .any(|line| line.split_ascii_whitespace().nth(1) == Some(name));
+    }
+    registered || rarity <= intensity
+}
+
+pub(super) fn parse_rarity(value: &str) -> io::Result<u8> {
+    value
+        .parse::<u8>()
+        .ok()
+        .filter(|n| (1..=9).contains(n))
+        .ok_or_else(|| invalid("invalid active probe rarity"))
+}
+
+pub(super) fn parse_fallbacks(value: &str) -> Vec<Fallback> {
+    value
+        .split(',')
+        .map(str::trim)
+        .take(REVIEWED.len())
+        .map(|name| Fallback {
+            name: name.into(),
+            matcher: OnceCell::new(),
+        })
+        .collect()
 }
 
 pub(super) fn find_name(probe: &str) -> Option<usize> {
@@ -197,7 +234,7 @@ pub(super) fn parse(tcp: &str, prepare_tcp: bool) -> io::Result<(&str, Vec<Probe
             request,
             ports: Vec::new(),
             sslports: Vec::new(),
-            rarity: 5,
+            rarity: DEFAULT_RARITY,
             wait: Duration::from_millis(180),
             fallbacks: Vec::new(),
             source: offset..offset,
@@ -215,26 +252,14 @@ pub(super) fn parse(tcp: &str, prepare_tcp: bool) -> io::Result<(&str, Vec<Probe
             } else if line.starts_with("sslports ") {
                 probe.sslports = probe_ports(line, "sslports ")?;
             } else if let Some(value) = line.strip_prefix("rarity ") {
-                probe.rarity = value
-                    .parse::<u8>()
-                    .ok()
-                    .filter(|n| (1..=9).contains(n))
-                    .ok_or_else(|| invalid("invalid active probe rarity"))?;
+                probe.rarity = parse_rarity(value)?;
             } else if let Some(value) = line.strip_prefix("totalwaitms ") {
                 let millis = value
                     .parse::<u64>()
                     .map_err(|_| invalid("invalid active probe wait"))?;
                 probe.wait = Duration::from_millis(millis.clamp(1, 180));
             } else if let Some(value) = line.strip_prefix("fallback ") {
-                probe.fallbacks = value
-                    .split(',')
-                    .map(str::trim)
-                    .take(REVIEWED.len())
-                    .map(|name| Fallback {
-                        name: name.into(),
-                        matcher: OnceCell::new(),
-                    })
-                    .collect();
+                probe.fallbacks = parse_fallbacks(value);
             } else {
                 return Err(invalid("invalid active probe metadata"));
             }

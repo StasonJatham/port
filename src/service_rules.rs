@@ -1,5 +1,5 @@
 use crate::options::{Options, select};
-use crate::report::{Confidence, Service, ServiceFingerprint};
+use crate::report::{Confidence, Protocol, Service, ServiceFingerprint};
 use regex::bytes::{Regex, RegexBuilder};
 use regex_automata::{Input, MatchKind, PatternID, PatternSet, meta, nfa::thompson, util::syntax};
 use regex_syntax::hir::Hir;
@@ -632,25 +632,63 @@ impl RuleSet {
         if let Some(service) = self.identify_reviewed_response(probe, response).await {
             return Some(service);
         }
-        for fallback in &probe.fallbacks {
+        self.identify_fallbacks(&probe.fallbacks, Protocol::Tcp, response)
+            .await
+            .or_else(|| self.identify_tcp(response))
+    }
+
+    pub(crate) async fn identify_udp_response(
+        self: &Arc<Self>,
+        inventory: udp::Inventory<'_>,
+        response: &[u8],
+    ) -> Option<Service> {
+        if !inventory.correlates(response) {
+            return None;
+        }
+        if let Some(service) = inventory.match_response(response) {
+            return Some(service);
+        }
+        self.identify_fallbacks(inventory.fallbacks(), Protocol::Udp, response)
+            .await
+            .or_else(|| inventory.protocol_response())
+    }
+
+    async fn identify_fallbacks(
+        self: &Arc<Self>,
+        fallbacks: &[active::Fallback],
+        protocol: Protocol,
+        response: &[u8],
+    ) -> Option<Service> {
+        for fallback in fallbacks {
             let name = fallback.name.as_str();
+            let udp = udp::fallback(&self.udp_rules, &self.source, name);
             let service = match name {
+                _ if protocol == Protocol::Udp
+                    && let Some(probe) = udp =>
+                {
+                    probe.match_response(response)
+                }
+                _ if protocol == Protocol::Udp && self.catalog_source_path.is_some() => {
+                    self.identify_archived_response(fallback, protocol, response)
+                        .await
+                }
                 "NULL" => self.identify_tcp(response),
                 "GetRequest" => self.identify_http(response).await,
                 "redis-server" => self.identify_redis(response),
                 _ if let Some(probe) = active::by_name(&self.probes, name) => {
                     self.identify_reviewed_response(probe, response).await
                 }
-                _ if let Some(probe) = udp::fallback(&self.udp_rules, &self.source, name) => {
-                    probe.match_response(response)
+                _ if let Some(probe) = udp => probe.match_response(response),
+                _ => {
+                    self.identify_archived_response(fallback, protocol, response)
+                        .await
                 }
-                _ => self.identify_archived_response(fallback, response).await,
             };
             if service.is_some() {
                 return service;
             }
         }
-        self.identify_tcp(response)
+        None
     }
 
     async fn identify_reviewed_response(
@@ -675,6 +713,7 @@ impl RuleSet {
     async fn identify_archived_response(
         &self,
         fallback: &active::Fallback,
+        protocol: Protocol,
         response: &[u8],
     ) -> Option<Service> {
         let path = self.catalog_source_path.as_ref()?;
@@ -683,7 +722,7 @@ impl RuleSet {
             .get_or_init(|| async {
                 let path = path.clone();
                 let name = fallback.name.clone();
-                tokio::task::spawn_blocking(move || archived_matcher(&path, &name))
+                tokio::task::spawn_blocking(move || archived_matcher(&path, &name, protocol))
                     .await
                     .ok()
                     .flatten()
@@ -692,13 +731,16 @@ impl RuleSet {
         matcher.as_ref()?.identify(response)
     }
 
-    pub(crate) fn udp_probe(&self, port: u16, all_ports: bool) -> Option<udp::Inventory<'_>> {
-        if !all_ports && self.excluded_udp.binary_search(&port).is_ok() {
-            return None;
-        }
+    pub(crate) fn udp_probes(
+        &self,
+        port: u16,
+        all_ports: bool,
+    ) -> impl Iterator<Item = udp::Inventory<'_>> {
+        let excluded = !all_ports && self.excluded_udp.binary_search(&port).is_ok();
         self.udp_rules
             .iter()
-            .find_map(|rules| rules.inventory(port, &self.source))
+            .filter(move |_| !excluded)
+            .filter_map(move |rules| rules.inventory(port, &self.source))
     }
 
     pub(crate) async fn identify_http(self: &Arc<Self>, response: &[u8]) -> Option<Service> {
@@ -720,8 +762,12 @@ impl RuleSet {
     }
 }
 
-fn archived_matcher(path: &Path, name: &str) -> Option<Matcher> {
+fn archived_matcher(path: &Path, name: &str, preferred: Protocol) -> Option<Matcher> {
     let source = read_source(path, MAX_PROBE_FILE_BYTES, "Nmap probes exceed 8 MiB").ok()?;
+    let preferred_name = match preferred {
+        Protocol::Tcp => "TCP",
+        Protocol::Udp => "UDP",
+    };
     let mut matching_body = None;
     for (index, section) in source.split("\nProbe ").enumerate() {
         let section = if index == 0 {
@@ -740,7 +786,7 @@ fn archived_matcher(path: &Path, name: &str) -> Option<Matcher> {
         if fields.next() != Some(name) {
             continue;
         }
-        if protocol == Some("TCP") {
+        if protocol == Some(preferred_name) {
             matching_body = Some(body);
             break;
         }
