@@ -1,3 +1,4 @@
+use crate::diagnostics::{TcpFingerprints, tcp_fingerprint};
 use crate::options::Options;
 use crate::report::{Finding, PortState, Protocol, ScanReport, Service, hint};
 use crate::service;
@@ -94,13 +95,13 @@ pub async fn run_with_closed(
         if budget == 0 {
             return Err("descriptor limit is too low to open scan sockets".into());
         }
-        discover(&request, &state, &cancel, start, budget, keep_closed).await?;
+        let fingerprints = discover(&request, &state, &cancel, start, budget, keep_closed).await?;
         if !cancel.is_cancelled() && (request.options.version || !request.options.checks.is_empty())
         {
             enrich(&request, &state, &cancel, start, budget).await?;
         }
         if !cancel.is_cancelled() && (request.options.os || request.options.traceroute) {
-            crate::diagnostics::collect(&request, &state, &cancel).await;
+            crate::diagnostics::collect(&request, &state, fingerprints, &cancel).await;
         }
         Ok(())
     }
@@ -116,7 +117,7 @@ async fn discover(
     start: Instant,
     budget: usize,
     keep_closed: bool,
-) -> Result<(), String> {
+) -> Result<Option<TcpFingerprints>, String> {
     let mut progress = Discovery {
         state: Arc::clone(state),
         start,
@@ -125,6 +126,7 @@ async fn discover(
         pending: Vec::with_capacity(64),
         attempted: 0,
         completed: 0,
+        tcp_fingerprints: request.options.os.then(TcpFingerprints::new),
         pacing: request.options.max_rate.map(|rate| Pacer {
             next: start,
             spacing: Duration::from_nanos(1_000_000_000_u64.div_ceil(u64::from(rate.get()))),
@@ -134,7 +136,7 @@ async fn discover(
         progress = tcp::discover(Arc::clone(request), progress, cancel, budget).await?;
     }
     if request.options.udp.is_empty() || cancel.is_cancelled() {
-        return Ok(());
+        return Ok(progress.tcp_fingerprints);
     }
 
     let attempted = AtomicUsize::new(progress.attempted);
@@ -187,7 +189,7 @@ async fn discover(
     }
     progress.attempted = attempted.load(Ordering::Relaxed);
     progress.publish();
-    Ok(())
+    Ok(progress.tcp_fingerprints)
 }
 
 type Outcome = (PortState, &'static str);
@@ -205,10 +207,19 @@ struct Discovery {
     pending: Vec<Finding>,
     attempted: usize,
     completed: usize,
+    tcp_fingerprints: Option<TcpFingerprints>,
     pacing: Option<Pacer>,
 }
 
 impl Discovery {
+    fn sample_tcp(&mut self, stream: &mio::net::TcpStream, address: SocketAddr) {
+        if let Some(fingerprints) = &mut self.tcp_fingerprints {
+            fingerprints
+                .entry(address.ip())
+                .or_insert_with(|| tcp_fingerprint::sample(stream, address.port()));
+        }
+    }
+
     fn record(
         &mut self,
         address: SocketAddr,
@@ -406,6 +417,40 @@ mod tests {
         let listener = TcpListener::bind(address).await.unwrap();
         let address = listener.local_addr().unwrap();
         assert!(tcp::retry_connect(address, Err(rejected)).is_ok());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn os_scan_reports_one_tcp_fingerprint_per_address() {
+        let first = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let second = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let ports = [
+            first.local_addr().unwrap().port(),
+            second.local_addr().unwrap().port(),
+        ];
+        let request = resolve(
+            "127.0.0.1",
+            Options::parse(&[
+                "-O".into(),
+                "-p".into(),
+                format!("{},{}", ports[0], ports[1]),
+            ])
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+        let state = Arc::new(Mutex::new(ScanReport::new(&request)));
+        run(request, Arc::clone(&state), CancellationToken::new()).await;
+        let report = state.lock().unwrap();
+        assert_eq!(report.status, Status::Completed);
+        assert_eq!(report.coverage.completed, 2);
+        assert_eq!(report.host_diagnostics.len(), 1);
+        let diagnostic = &report.host_diagnostics[0];
+        let fingerprint = diagnostic.tcp_fingerprint.as_ref().unwrap();
+        assert!(ports.contains(&fingerprint.port));
+        assert!(fingerprint.send_mss > 0);
+        assert!(fingerprint.sack.is_some());
+        assert_eq!(diagnostic.os.as_ref().unwrap().family, "unknown");
     }
 
     #[tokio::test]

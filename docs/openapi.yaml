@@ -160,7 +160,7 @@ components:
             `--exclude-ports`, `-sT`, `-sU`, `-6`, `-sV`, `-sC`,
             `--script` for built-in inventory checks, `--details`, and `--open`.
             `--tcp-timeout`, `--udp-timeout`, `--max-retries`, and `--max-rate`
-            control discovery. `-O` adds service-derived OS hints, `--traceroute`
+            control discovery. `-O` adds TCP fingerprints and service-derived OS hints, `--traceroute`
             adds route diagnostics, and `-A` combines these with service checks.
             `-n` and `-Pn` are accepted because reverse DNS and host discovery are already disabled.
             Use a separate array item for values. Omit flags to use scan defaults.
@@ -202,7 +202,7 @@ components:
             $ref: '#/components/schemas/Finding'
         host_diagnostics:
           type: array
-          description: Optional OS hints and route diagnostics for the pinned addresses.
+          description: Optional TCP fingerprints, OS hints, and route diagnostics for the pinned addresses.
           items:
             $ref: '#/components/schemas/HostDiagnostic'
         error:
@@ -219,6 +219,16 @@ components:
           properties:
             family: {type: string}
             evidence: {type: string}
+        tcp_fingerprint:
+          type: object
+          description: Kernel-reported TCP characteristics from one successful connection to the address.
+          required: [port, send_mss, timestamps]
+          properties:
+            port: {type: integer, minimum: 1, maximum: 65535}
+            send_mss: {type: integer, minimum: 1, description: Effective send maximum segment size in bytes.}
+            timestamps: {type: boolean}
+            sack: {type: boolean, description: Negotiated selective acknowledgment when the kernel reports it.}
+            window_scale: {type: integer, minimum: 0, maximum: 14, description: Negotiated peer window scale when available.}
         route:
           type: object
           required: [hops]

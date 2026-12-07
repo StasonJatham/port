@@ -23,7 +23,7 @@ Scan options:
   --service-matches <file>    Use this passive TCP rule file instead of the cache
   -sC                         Run default read-only inventory checks
   --script <names>            Select built-in read-only inventory checks
-  -O                          Report OS hints from observed service evidence
+  -O                          Collect TCP fingerprints and service-derived OS hints
   --traceroute                Trace the route to the resolved target
   -A                          Combine service checks, OS hints, and traceroute
   --details                   Identify services and run default checks

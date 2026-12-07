@@ -1,8 +1,10 @@
 use crate::report::{
-    Confidence, Finding, HostDiagnostic, OsHint, PortState, ScanReport, TraceHop, TraceRoute,
+    Confidence, Finding, HostDiagnostic, OsHint, PortState, ScanReport, TcpFingerprint, TraceHop,
+    TraceRoute,
 };
 use crate::request::ScanRequest;
 use futures_util::future::join_all;
+use std::collections::BTreeMap;
 use std::env;
 use std::io;
 use std::net::IpAddr;
@@ -15,6 +17,10 @@ use tokio::process::Command;
 use tokio::time::timeout;
 use tokio_util::sync::CancellationToken;
 
+pub(crate) mod tcp_fingerprint;
+
+pub(crate) type TcpFingerprints = BTreeMap<IpAddr, Option<TcpFingerprint>>;
+
 const MAX_HOPS: u8 = 16;
 const MAX_OUTPUT: usize = 8192;
 const TRACE_DEADLINE: Duration = Duration::from_secs(18);
@@ -22,6 +28,7 @@ const TRACE_DEADLINE: Duration = Duration::from_secs(18);
 pub(crate) async fn collect(
     request: &ScanRequest,
     report: &Mutex<ScanReport>,
+    mut fingerprints: Option<TcpFingerprints>,
     cancel: &CancellationToken,
 ) {
     let mut hosts = {
@@ -35,6 +42,10 @@ pub(crate) async fn collect(
                     .options
                     .os
                     .then(|| infer_os(&report.findings, address)),
+                tcp_fingerprint: fingerprints
+                    .as_mut()
+                    .and_then(|samples| samples.remove(&address))
+                    .flatten(),
                 route: None,
             })
             .collect::<Vec<_>>()

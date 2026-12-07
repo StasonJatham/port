@@ -101,6 +101,8 @@ pub struct HostDiagnostic {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub os: Option<OsHint>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub tcp_fingerprint: Option<TcpFingerprint>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub route: Option<TraceRoute>,
 }
 
@@ -108,6 +110,17 @@ pub struct HostDiagnostic {
 pub struct OsHint {
     pub family: String,
     pub evidence: String,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct TcpFingerprint {
+    pub port: u16,
+    pub send_mss: u32,
+    pub timestamps: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sack: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub window_scale: Option<u8>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -230,6 +243,20 @@ impl ScanReport {
             )?;
         }
         for diagnostic in &self.host_diagnostics {
+            if let Some(tcp) = &diagnostic.tcp_fingerprint {
+                write!(
+                    out,
+                    "TCP fingerprint for {}  {}/tcp, send MSS {}, timestamps {}",
+                    diagnostic.address, tcp.port, tcp.send_mss, tcp.timestamps
+                )?;
+                if let Some(sack) = tcp.sack {
+                    write!(out, ", SACK {sack}")?;
+                }
+                if let Some(scale) = tcp.window_scale {
+                    write!(out, ", window scale {scale}")?;
+                }
+                writeln!(out)?;
+            }
             if let Some(os) = &diagnostic.os {
                 writeln!(
                     out,

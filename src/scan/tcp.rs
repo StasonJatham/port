@@ -189,7 +189,12 @@ impl Inventory {
             let attempt = connection.attempt;
             match connection.outcome() {
                 Ok(None) => continue,
-                Ok(Some(outcome)) => record(progress, &mut self.retries, attempt, Ok(outcome))?,
+                Ok(Some(outcome)) => {
+                    if outcome.0 == PortState::Open {
+                        progress.sample_tcp(&connection.stream, attempt.address);
+                    }
+                    record(progress, &mut self.retries, attempt, Ok(outcome))?;
+                }
                 Err(error) => record(progress, &mut self.retries, attempt, Err(error))?,
             }
             self.slots[index] = None;

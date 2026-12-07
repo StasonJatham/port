@@ -34,7 +34,7 @@ port --details -p 22,80,443 -oJ inventory.json 127.0.0.1
 port -sT -sU -p T:8080,U:53 --json 127.0.0.1
 ```
 
-Run `port --help` for the full menu. Use `-p-` to select all 65,535 ports on the chosen transport, `-sV` for service identification, and `-sC` for the built-in read-only checks. [Agent skill and CLI reference](.agents/skills/port/SKILL.md)
+Run `port --help` for the full menu. Use `-p-` to select all 65,535 ports, `-sV` for service identification, `-sC` for built-in read-only checks, and `-O` for TCP fingerprints and OS hints. [Agent skill and CLI reference](.agents/skills/port/SKILL.md)
 
 ### API
 
