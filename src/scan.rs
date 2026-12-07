@@ -389,7 +389,7 @@ async fn enrich(
             .map(|(index, address)| async move {
                 (index, address, service::identify(address, rules).await)
             })
-            .buffer_unordered(budget.min(16)),
+            .buffer_unordered(budget.min(64)),
     );
     while let Some((index, address, identification)) = tokio::select! {
         biased;

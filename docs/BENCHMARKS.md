@@ -32,6 +32,32 @@ The full release with the Mio TCP engine at `1c9fc7c` ran against RustScan 2.4.1
 | Nmap | 0.893 s | 0.873 s | 13.27 MiB | 3/3 |
 | Naabu | 4.326 s | 5.126 s | 354.94 MiB | 3/3 |
 
+## TCP inventory with service versions and HTTP headers
+
+The Apple M4 fixture requested 128 loopback TCP ports. One listener sent a fixed OpenSSH greeting, one served HTTP with a known `Server` header and page title, and the other 126 ports were reserved without listeners. Both discovery tools used a 500 ms timeout, one attempt, and a 512-socket budget. RustScan 2.4.1 launched Nmap 7.993 on the ports it found through its built-in follow-up. The comparison pipeline ran `port` discovery and gave its open set to the same Nmap executable. Both pipelines then imported the saved report as JSON. [RustScan's Nmap launcher](https://github.com/bee-san/RustScan/blob/b46f982b9ba5cee8feb79cfca2208f1809f31fd8/src/scripts/mod.rs#L89-L96)
+
+The Nmap runs used TCP connect, skipped DNS and host discovery, and used `-sV --version-light` with `http-server-header` and `http-title`. The harness checked both open ports, the OpenSSH product and version, CPEs, active HTTP identification, the exact header and title, and preservation of those fields in JSON. Wall time includes process startup and JSON output. CPU time includes child processes. Peak RSS is the largest process peak in each run, measured by macOS, with Nmap counted in both pipelines. [Nmap version detection](https://nmap.org/book/man-version-detection.html) · [HTTP Server header](https://nmap.org/nsedoc/scripts/http-server-header.html)
+
+| Discovery and service pipeline | Median wall | p95 wall | Median CPU | Median peak RSS | Exact findings |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| RustScan → Nmap → JSON import | 6.689 s | 6.692 s | 0.171 s | 177.36 MiB | 9/9 |
+| `port` → Nmap → JSON import | 6.671 s | 6.687 s | 0.154 s | 177.34 MiB | 9/9 |
+
+RustScan with its usual Nmap follow-up, measured through the saved XML report, had a 6.683 s median. The discovery engine swap moved the end-to-end median by 18 ms. An earlier nine-round run had the two pipelines 8 ms apart in the opposite order. Nmap accounted for about 6.16 s of the `port` pipeline and essentially all of its peak RSS.
+
+The Nmap runs were external benchmark stages. Native `port -sV` found both open ports and identified the OpenSSH version and CPE through the shared passive fingerprint cache. The HTTP service, header, and title required the Nmap follow-up. The native CLI and API share the passive matcher.
+
+### Native passive fingerprint performance
+
+The native runs used a warm cache with 3,964 rules imported from Nmap 7.993. Cache loading now reuses each parsed pattern for validation and index construction. Native service reads run up to 64 at a time within the scanner's socket budget, keeping the per-port wait. Every run matched the fixture's open set, OpenSSH version, and CPE.
+
+| Native workload | Pairs | Median wall before → after | Median CPU before → after | Median peak RSS before → after |
+| --- | ---: | ---: | ---: | ---: |
+| OpenSSH and HTTP fixture, final matcher | 9 | 1.620 → 1.596 s | 0.116 → 0.090 s | 45.14 → 41.73 MiB |
+| Same fixture with 32 additional silent listeners, wider service concurrency | 7 | 3.628 → 1.621 s | 0.117 → 0.115 s | 45.22 → 44.31 MiB |
+
+Both comparisons used `853fea9` as the baseline. The crowded fixture exercised the wider fan-out before the final fingerprint parser change. The mixed fixture used the final build and spent about 1.5 s waiting for discovery and greeting deadlines, so most of the CPU saving did not translate directly into wall time.
+
 ## Routed TCP comparison
 
 These runs measured the route from the same Mac to an anonymous public IPv4 endpoint. Both tools used TCP connect, a 500 ms deadline, and a 512-socket budget. The order alternated across three pairs per workload. The endpoint resolved to the same address at the end of the run.
@@ -82,6 +108,14 @@ rustscan --no-config --greppable --scripts none -a 127.0.0.1 -r 1-65535 -b 512 -
 Masscan 1.3.9-integration passed its self-test. A one-port run on `lo0` failed when macOS denied access to the packet-capture device. Its offline run sent zero packets, so the charts contain live measurements for the connect scanners only. [Masscan offline mode](https://github.com/robertdavidgraham/masscan/blob/8e6b3b0c07a81e8ea61d557c06134a21a6881614/README.md#L584)
 
 ## Performance history
+
+Seven full-range discovery rounds after the service-path optimization compared `port`, the `853fea9` baseline, and RustScan 2.4.1 on Apple M4. All 21 runs matched the independent loopback reference. Both `port` builds completed all 65,535 probes per run. At this sample size, p95 is the slowest run.
+
+| Scanner | Median wall | p95 wall | Median CPU | Median peak RSS |
+| --- | ---: | ---: | ---: | ---: |
+| `port` | 0.769 s | 1.111 s | 0.759 s | 3.11 MiB |
+| `port` at `853fea9` | 0.808 s | 1.110 s | 0.763 s | 3.09 MiB |
+| RustScan | 0.827 s | 1.028 s | 0.817 s | 4.73 MiB |
 
 After the automatic cache refresh change, five full-range loopback rounds compared the smaller TCP polling path, its preceding build, and RustScan 2.4.1 on Apple M4. All 15 runs matched the reference open set. Both `port` builds completed all 65,535 probes per run.
 

@@ -1,7 +1,7 @@
 use crate::options::{Options, select};
 use crate::report::{Confidence, Service, ServiceFingerprint};
-use regex::bytes::{Regex, RegexBuilder, RegexSet, RegexSetBuilder};
-use regex_automata::{nfa::thompson, util::syntax};
+use regex::bytes::{Regex, RegexBuilder};
+use regex_automata::{Input, MatchKind, PatternSet, meta, nfa::thompson, util::syntax};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
@@ -35,7 +35,7 @@ const UPDATE_TIMEOUT: Duration = Duration::from_secs(30);
 pub(crate) struct RuleSet {
     source: String,
     rules: Vec<Rule>,
-    index: Vec<RegexSet>,
+    index: Vec<meta::Regex>,
     excluded_tcp: Vec<u16>,
     passive_wait: Option<Duration>,
     tcpwrapped_wait: Option<Duration>,
@@ -329,41 +329,54 @@ impl RuleSet {
         }
         rules.sort_by_key(|(_, rule)| rule.soft);
         let index = if rules.len() > MAX_UNINDEXED_RULES {
+            let validator = Pattern::validator();
+            let syntax = syntax::Config::new().unicode(false).utf8(false);
+            let mut builder = meta::Regex::builder();
+            builder.configure(
+                meta::Config::new()
+                    .match_kind(MatchKind::All)
+                    .utf8_empty(false)
+                    .which_captures(thompson::WhichCaptures::None)
+                    .nfa_size_limit(Some(MAX_INDEX_BYTES))
+                    .hybrid_cache_capacity(MAX_INDEX_CACHE_BYTES)
+                    .dfa(false)
+                    .onepass(false),
+            );
             rules
                 .chunks(INDEX_BATCH_RULES)
                 .map(|batch| {
-                    let patterns = batch.iter().map(|(_, rule)| rule.pattern.source());
-                    RegexSetBuilder::new(patterns)
-                        .unicode(false)
-                        .size_limit(MAX_INDEX_BYTES)
-                        .dfa_size_limit(MAX_INDEX_CACHE_BYTES)
-                        .build()
+                    let patterns = batch
+                        .iter()
+                        .map(|(line, rule)| {
+                            let expression = syntax::parse_with(rule.pattern.source(), &syntax)
+                                .map_err(|error| {
+                                    invalid(format!(
+                                        "service match line {line}: invalid byte regex: {error}"
+                                    ))
+                                })?;
+                            validator.build_from_hir(&expression).map_err(|error| {
+                                invalid(format!(
+                                    "service match line {line}: invalid byte regex: {error}"
+                                ))
+                            })?;
+                            Ok(expression)
+                        })
+                        .collect::<io::Result<Vec<_>>>()?;
+                    builder
+                        .build_many_from_hir(&patterns)
                         .map_err(|error| invalid(format!("invalid passive regex index: {error}")))
                 })
                 .collect::<io::Result<Vec<_>>>()?
         } else {
+            for (line, rule) in &mut rules {
+                rule.pattern = Pattern::Compiled(
+                    Pattern::compile(rule.pattern.source())
+                        .map_err(|error| invalid(format!("service match line {line}: {error}")))?,
+                );
+            }
             Vec::new()
         };
-        let validator = (!index.is_empty()).then(Pattern::validator);
-        let rules = rules
-            .into_iter()
-            .map(|(line, mut rule)| {
-                let source = rule.pattern.source();
-                if let Some(validator) = &validator {
-                    validator.build(source).map_err(|error| {
-                        invalid(format!(
-                            "service match line {line}: invalid byte regex: {error}"
-                        ))
-                    })?;
-                } else {
-                    rule.pattern =
-                        Pattern::Compiled(Pattern::compile(source).map_err(|error| {
-                            invalid(format!("service match line {line}: {error}"))
-                        })?);
-                }
-                Ok(rule)
-            })
-            .collect::<io::Result<Vec<_>>>()?;
+        let rules = rules.into_iter().map(|(_, rule)| rule).collect();
         let (excluded_tcp, _) = excluded.unwrap_or_default();
         Ok(Self {
             source,
@@ -392,14 +405,17 @@ impl RuleSet {
         if self.index.is_empty() {
             return self.rules.iter().find_map(|rule| rule.identify(greeting));
         }
+        let input = Input::new(greeting);
+        let mut matches = PatternSet::new(INDEX_BATCH_RULES);
         self.index
             .iter()
             .zip(self.rules.chunks(INDEX_BATCH_RULES))
             .find_map(|(index, rules)| {
-                index
-                    .matches(greeting)
+                matches.clear();
+                index.which_overlapping_matches(&input, &mut matches);
+                matches
                     .iter()
-                    .find_map(|index| rules[index].identify(greeting))
+                    .find_map(|id| rules[id.as_usize()].identify(greeting))
             })
     }
 }
