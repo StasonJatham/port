@@ -342,10 +342,12 @@ fn persist_rules(cache: &Path, source: &str) -> io::Result<()> {
 }
 
 fn read_source(path: &Path, limit: usize, limit_message: &str) -> io::Result<String> {
-    if !path.metadata()?.is_file() {
+    let metadata = path.metadata()?;
+    if !metadata.is_file() {
         return Err(invalid("service match rules require a regular file"));
     }
-    let mut source = String::new();
+    let capacity = metadata.len().saturating_add(1).min((limit + 1) as u64);
+    let mut source = String::with_capacity(capacity as usize);
     File::open(path)?
         .take((limit + 1) as u64)
         .read_to_string(&mut source)?;

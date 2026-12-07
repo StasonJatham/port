@@ -91,16 +91,7 @@ fn match_os_inputs(inputs: &[impl AsRef<str>]) -> io::Result<Vec<fingerprint::Os
         "Nmap OS database exceeds 8 MiB",
     )
     .map_err(database_error)?;
-    subjects
-        .iter()
-        .map(|subject| {
-            if subject.ipv6 {
-                Ok(fingerprint::OsMatch::unknown(IPV6_UNSUPPORTED))
-            } else {
-                subject.classify(&database).map_err(database_error)
-            }
-        })
-        .collect()
+    fingerprint::classify(&subjects, &database).map_err(database_error)
 }
 
 fn subject_text(input: &str) -> io::Result<Cow<'_, str>> {

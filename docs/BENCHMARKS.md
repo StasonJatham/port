@@ -1,5 +1,7 @@
 # Benchmark methods and results
 
+The [performance audit](../PERFORMANCE.md) records the release baseline, optimization trials, and reproduction steps for saved OS matching.
+
 ## Inventory and cache lifecycle verification
 
 CLI and REST runs returned the same two upstream NSE results on a local HTTP fixture, including duplicate headers in response order. Two distinct loopback jobs ran concurrently within the shared socket budget. Cancelling one job left the other running, and equivalent requests reused the same job ID.

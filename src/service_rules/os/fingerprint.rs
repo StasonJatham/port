@@ -1,7 +1,7 @@
-use super::invalid;
+use super::{IPV6_UNSUPPORTED, invalid};
 use serde::Serialize;
 use std::cmp::Ordering;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::io;
 
 const MIN_GROUPS: usize = 3;
@@ -10,8 +10,11 @@ const MIN_COVERAGE_PERCENT: u32 = 80;
 const MIN_MATCH_PERCENT: f64 = 95.0;
 const MIN_FAMILY_MARGIN: f64 = 5.0;
 const MAX_CANDIDATES: usize = 5;
+const MAX_WEIGHT_FIELDS: usize = 256;
 
 type Field<'a> = (&'a str, &'a str);
+type Families<'a> = BTreeMap<String, (&'a str, &'a str, Score)>;
+type Weights<'a> = BTreeMap<&'a str, WeightedGroup<'a>>;
 
 pub(super) struct Subject<'a> {
     fields: BTreeMap<Field<'a>, Option<&'a str>>,
@@ -55,6 +58,25 @@ struct Score {
     compared_points: u32,
     observed_points: u32,
     compared_groups: usize,
+}
+
+struct Weight {
+    points: u32,
+    index: usize,
+    group: Option<usize>,
+    nested: bool,
+}
+
+struct WeightedGroup<'a> {
+    index: usize,
+    fields: BTreeMap<&'a str, Weight>,
+}
+
+struct Comparison<'a, 'db> {
+    values: [Option<&'a str>; MAX_WEIGHT_FIELDS],
+    groups: [bool; MAX_WEIGHT_FIELDS],
+    score: Score,
+    families: Families<'db>,
 }
 
 impl Score {
@@ -109,112 +131,208 @@ impl<'a> Subject<'a> {
         Ok(subject)
     }
 
-    pub(super) fn classify(&self, database: &str) -> io::Result<OsMatch> {
-        let mut records = database.split("\nFingerprint ");
-        let header = records
-            .next()
-            .ok_or_else(|| invalid("missing Nmap OS MatchPoints"))?;
-        let mut observations = BTreeMap::new();
-        let mut groups = BTreeSet::new();
-        let mut observed_points = 0;
+    #[cfg(test)]
+    fn classify(&self, database: &str) -> io::Result<OsMatch> {
+        Ok(classify(std::slice::from_ref(self), database)?.remove(0))
+    }
+}
 
-        let weights = header
-            .lines()
-            .map(str::trim)
-            .skip_while(|&line| line != "MatchPoints")
-            .skip(1)
-            .filter(|line| !line.is_empty() && !line.starts_with('#'));
-        let mut weight_fields = BTreeSet::new();
-        for line in weights {
-            let (group, fields) = group_fields(line)?;
-            for field in fields.split_terminator('%') {
-                let (key, points) = attribute(field)?;
-                let weight = points
-                    .parse::<u16>()
-                    .map_err(|_| invalid("invalid Nmap OS MatchPoints weight"))?;
-                if !weight_fields.insert((group, key)) || weight_fields.len() > 256 {
-                    return Err(invalid("invalid or duplicate Nmap OS MatchPoints field"));
-                }
-                if weight > 0
-                    && let Some(Some(value)) = self.fields.get(&(group, key))
-                {
-                    observations.insert((group, key), (*value, u32::from(weight)));
-                    observed_points += u32::from(weight);
-                    if key != "R" {
-                        groups.insert(group);
-                    }
-                }
-            }
-        }
-        if weight_fields.is_empty() {
-            return Err(invalid("missing Nmap OS MatchPoints"));
-        }
-        if observed_points < MIN_POINTS || groups.len() < MIN_GROUPS {
-            return Ok(OsMatch::unknown("Insufficient weighted IPv4 observations"));
-        }
-
-        let mut families = BTreeMap::new();
-        for record in records {
-            let mut lines = record.lines();
-            let name = lines.next().unwrap_or_default().trim();
-            let mut score = Score {
-                observed_points,
-                ..Score::default()
+fn weights(header: &str) -> io::Result<Weights<'_>> {
+    let lines = header
+        .lines()
+        .map(str::trim)
+        .skip_while(|&line| line != "MatchPoints")
+        .skip(1)
+        .filter(|line| !line.is_empty() && !line.starts_with('#'));
+    let mut weights = BTreeMap::new();
+    let mut count = 0;
+    for line in lines {
+        let (group, fields) = group_fields(line)?;
+        for field in fields.split_terminator('%') {
+            let (key, points) = attribute(field)?;
+            let points = points
+                .parse::<u16>()
+                .map_err(|_| invalid("invalid Nmap OS MatchPoints weight"))?;
+            let next_group = weights.len();
+            let group_weights = weights.entry(group).or_insert_with(|| WeightedGroup {
+                index: next_group,
+                fields: BTreeMap::new(),
+            });
+            let weight = Weight {
+                points: u32::from(points),
+                index: count,
+                group: (key != "R").then_some(group_weights.index),
+                nested: group == "OPS" || key == "O",
             };
-            let mut classes = BTreeSet::new();
-            let mut compared = BTreeSet::new();
-            let mut compared_groups = BTreeSet::new();
-            for line in lines.map(str::trim) {
-                if let Some(class) = line.strip_prefix("Class ") {
-                    let family = class
-                        .split('|')
-                        .nth(1)
-                        .map(str::trim)
-                        .filter(|family| !family.is_empty())
-                        .ok_or_else(|| invalid("invalid Nmap OS class"))?;
-                    classes.insert(family);
-                } else if !line.is_empty() && !line.starts_with('#') && !line.starts_with("CPE ") {
-                    let (group, fields) = group_fields(line)?;
-                    for field in fields.split_terminator('%') {
-                        let (key, expression) = attribute(field)?;
-                        if let Some(&(value, weight)) = observations.get(&(group, key)) {
-                            if !compared.insert((group, key)) {
-                                return Err(invalid("duplicate Nmap OS reference field"));
-                            }
-                            score.compared_points += weight;
-                            if key != "R" {
-                                compared_groups.insert(group);
-                            }
-                            if expression_matches(value, expression, group == "OPS" || key == "O") {
-                                score.matched_points += weight;
-                            }
+            if count == MAX_WEIGHT_FIELDS || group_weights.fields.insert(key, weight).is_some() {
+                return Err(invalid("invalid or duplicate Nmap OS MatchPoints field"));
+            }
+            count += 1;
+        }
+    }
+    if weights.is_empty() {
+        return Err(invalid("missing Nmap OS MatchPoints"));
+    }
+    Ok(weights)
+}
+
+pub(super) fn classify(subjects: &[Subject<'_>], database: &str) -> io::Result<Vec<OsMatch>> {
+    let mut records = database.split("\nFingerprint ");
+    let weights = weights(records.next().unwrap_or_default())?;
+    let mut comparisons: Vec<_> = subjects
+        .iter()
+        .map(|subject| Comparison::new(subject, &weights))
+        .collect();
+    if comparisons.iter().any(Option::is_some) {
+        score_records(records, &weights, &mut comparisons)?;
+    }
+    Ok(comparisons
+        .into_iter()
+        .zip(subjects)
+        .map(|(comparison, subject)| match comparison {
+            Some(comparison) => comparison.finish(),
+            None if subject.ipv6 => OsMatch::unknown(IPV6_UNSUPPORTED),
+            None => OsMatch::unknown("Insufficient weighted IPv4 observations"),
+        })
+        .collect())
+}
+
+fn score_records<'db>(
+    records: impl Iterator<Item = &'db str>,
+    weights: &Weights<'_>,
+    comparisons: &mut [Option<Comparison<'_, 'db>>],
+) -> io::Result<()> {
+    let mut classes = Vec::new();
+    let mut keys = BTreeMap::<&str, String>::new();
+    for record in records {
+        let mut lines = record.lines();
+        let name = lines.next().unwrap_or_default().trim();
+        classes.clear();
+        let mut compared = [false; MAX_WEIGHT_FIELDS];
+        for comparison in comparisons.iter_mut().flatten() {
+            comparison.reset();
+        }
+        for line in lines.map(str::trim) {
+            if let Some(class) = line.strip_prefix("Class ") {
+                let family = class
+                    .split('|')
+                    .nth(1)
+                    .map(str::trim)
+                    .filter(|family| !family.is_empty())
+                    .ok_or_else(|| invalid("invalid Nmap OS class"))?;
+                classes.push(family);
+            } else if !line.is_empty() && !line.starts_with('#') && !line.starts_with("CPE ") {
+                let (group, fields) = group_fields(line)?;
+                let group_weights = weights.get(group);
+                for field in fields.split_terminator('%') {
+                    let (key, expression) = attribute(field)?;
+                    if let Some(weight) = group_weights.and_then(|group| group.fields.get(key)) {
+                        let mut observed = false;
+                        for comparison in comparisons.iter_mut().flatten() {
+                            observed |= comparison.compare(weight, expression);
+                        }
+                        if observed && std::mem::replace(&mut compared[weight.index], true) {
+                            return Err(invalid("duplicate Nmap OS reference field"));
                         }
                     }
                 }
             }
-            score.compared_groups = compared_groups.len();
-            if score.compared_groups < MIN_GROUPS
-                || score.compared_points < MIN_POINTS
-                || score.compared_points * 100 < observed_points * MIN_COVERAGE_PERCENT
-            {
-                continue;
+        }
+        classes.sort_unstable();
+        classes.dedup();
+        for &family in &classes {
+            let key = keys
+                .entry(family)
+                .or_insert_with(|| family.to_ascii_lowercase());
+            for comparison in comparisons.iter_mut().flatten() {
+                comparison.rank(key, family, name);
             }
-            for family in classes {
-                let entry = families
-                    .entry(family.to_ascii_lowercase())
-                    .or_insert((family, name, score));
-                if score.compare(entry.2).is_gt() {
-                    *entry = (family, name, score);
+        }
+    }
+    Ok(())
+}
+
+impl<'a, 'db> Comparison<'a, 'db> {
+    fn new(subject: &Subject<'a>, weights: &Weights<'_>) -> Option<Self> {
+        if subject.ipv6 {
+            return None;
+        }
+        let mut values = [None; MAX_WEIGHT_FIELDS];
+        let mut groups = [false; MAX_WEIGHT_FIELDS];
+        let mut observed_points = 0;
+        let mut observed_groups = 0;
+        for (&(group, field), value) in &subject.fields {
+            if let Some(value) = *value
+                && let Some(weight) = weights.get(group).and_then(|group| group.fields.get(field))
+                && weight.points > 0
+            {
+                values[weight.index] = Some(value);
+                observed_points += weight.points;
+                if let Some(group) = weight.group {
+                    observed_groups += usize::from(!std::mem::replace(&mut groups[group], true));
                 }
             }
         }
+        if observed_points < MIN_POINTS || observed_groups < MIN_GROUPS {
+            return None;
+        }
+        Some(Self {
+            values,
+            groups,
+            score: Score {
+                observed_points,
+                ..Score::default()
+            },
+            families: BTreeMap::new(),
+        })
+    }
 
-        let mut ranked: Vec<_> = families.into_values().collect();
+    fn reset(&mut self) {
+        self.groups.fill(false);
+        self.score = Score {
+            observed_points: self.score.observed_points,
+            ..Score::default()
+        };
+    }
+
+    fn compare(&mut self, weight: &Weight, expression: &str) -> bool {
+        let Some(value) = self.values[weight.index] else {
+            return false;
+        };
+        self.score.compared_points += weight.points;
+        if let Some(group) = weight.group {
+            self.score.compared_groups +=
+                usize::from(!std::mem::replace(&mut self.groups[group], true));
+        }
+        if expression_matches(value, expression, weight.nested) {
+            self.score.matched_points += weight.points;
+        }
+        true
+    }
+
+    fn rank(&mut self, key: &str, family: &'db str, name: &'db str) {
+        let score = self.score;
+        if score.compared_groups < MIN_GROUPS
+            || score.compared_points < MIN_POINTS
+            || score.compared_points * 100 < score.observed_points * MIN_COVERAGE_PERCENT
+        {
+            return;
+        }
+        let candidate = (family, name, score);
+        if let Some(entry) = self.families.get_mut(key) {
+            if score.compare(entry.2).is_gt() {
+                *entry = candidate;
+            }
+        } else {
+            self.families.insert(key.to_owned(), candidate);
+        }
+    }
+
+    fn finish(self) -> OsMatch {
+        let mut ranked: Vec<_> = self.families.into_values().collect();
         ranked.sort_by(|a, b| b.2.compare(a.2));
         let Some(&(family, name, strongest)) = ranked.first() else {
-            return Ok(OsMatch::unknown(
-                "No reference fingerprint covers sufficient observations",
-            ));
+            return OsMatch::unknown("No reference fingerprint covers sufficient observations");
         };
         let mut result = if strongest.percent() < MIN_MATCH_PERCENT {
             OsMatch::unknown("No sufficiently close IPv4 OS reference match")
@@ -241,7 +359,7 @@ impl<'a> Subject<'a> {
                 score,
             })
             .collect();
-        Ok(result)
+        result
     }
 }
 
@@ -419,5 +537,35 @@ mod tests {
         assert_eq!(repeated.fields[&("T1", "R")], None);
         assert_eq!(repeated.fields[&("T1", "S")], Some("A"));
         assert!(Subject::parse("SCAN(E=4)T1(R=Y)SCAN(E=4)T2(R=N)").is_err());
+    }
+
+    #[test]
+    fn shared_reference_pass_keeps_individual_results_and_duplicate_checks() {
+        let inputs = [
+            "SEQ(SP=15%GCD=2)OPS(O1=M180NW4ST11)WIN(W1=10000)",
+            "SEQ(SP=21%GCD=3)OPS(O1=M100ST11)WIN(W1=FFFF)",
+            "SEQ(SP=15)T5(R=N)",
+            "SCAN(E=6)S1(P=...)",
+        ];
+        let subjects = inputs.map(|input| Subject::parse(input).unwrap());
+        let results = classify(&subjects, DATABASE).unwrap();
+        assert_eq!(
+            results
+                .iter()
+                .map(|result| result.family.as_str())
+                .collect::<Vec<_>>(),
+            ["Linux", "Windows", "unknown", "unknown"]
+        );
+        for (subject, result) in subjects.iter().zip(results) {
+            assert_eq!(
+                serde_json::to_value(result).unwrap(),
+                serde_json::to_value(subject.classify(DATABASE).unwrap()).unwrap()
+            );
+        }
+        let duplicate = DATABASE.replace("WIN(W1=FFFF)", "WIN(W1=FFFF)\nWIN(W1=FFFF)");
+        assert_eq!(
+            classify(&subjects, &duplicate).err().unwrap().to_string(),
+            "duplicate Nmap OS reference field"
+        );
     }
 }
