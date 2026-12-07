@@ -1,4 +1,4 @@
-# Full-range TCP loopback benchmark
+# TCP discovery benchmarks
 
 The fixture opens and drains four owned TCP listeners on `127.0.0.1` at ports 18080, 18443, 31080, and 60221. An independent, sequential TCP connect pass checks all 65,535 ports before and after the benchmark. A run is comparable only if that reference set remains stable. Each tool's results are checked against the exact set, including existing listeners on the development machine.
 
@@ -91,6 +91,30 @@ python3 benchmarks/compare_rustscan.py --rustscan /path/to/rustscan --output tar
 
 Add `--baseline` with a prior `port` executable to include it in the rotation. Use `--workload full --samples 21` for repeated full-range pairs. The harness warms each executable with `--version`, captures process CPU and RSS using `wait4`, and keeps raw timing samples in the JSON file.
 
+## Four-scanner loopback comparison
+
+The full release with the Mio TCP engine at `1c9fc7c` ran against RustScan 2.4.1 (`b46f982`), Nmap 7.993, and Naabu 2.8.0 (`0c92bf0`). Three full-range runs per scanner used the same Apple M4 fixture and tool flags listed below. Run order varied, with a two-second pause after each scan. All 12 runs matched the independent reference of four fixture listeners and eight ambient listeners.
+
+| Scanner | Median wall | Median CPU | Median peak RSS | Exact open set |
+| --- | ---: | ---: | ---: | ---: |
+| `port` | 0.803 s | 0.783 s | 2.88 MiB | 3/3 |
+| RustScan | 0.928 s | 0.895 s | 4.58 MiB | 3/3 |
+| Nmap | 0.893 s | 0.873 s | 13.27 MiB | 3/3 |
+| Naabu | 4.326 s | 5.126 s | 354.94 MiB | 3/3 |
+
+## Routed TCP comparison
+
+These runs measured the route from the same Mac to an anonymous public IPv4 endpoint. Both tools used TCP connect, a 500 ms deadline, and a 512-socket budget. The order alternated across three pairs per workload. The endpoint resolved to the same address at the end of the run.
+
+| TCP ports | Scanner | Median wall | Median CPU | Median peak RSS |
+| ---: | --- | ---: | ---: | ---: |
+| 4,096 | `port` | 4.052 s | 0.207 s | 2.72 MiB |
+| 4,096 | RustScan | 4.055 s | 0.193 s | 4.50 MiB |
+| 65,535 | `port` | 64.254 s | 3.790 s | 2.86 MiB |
+| 65,535 | RustScan | 64.339 s | 3.536 s | 4.73 MiB |
+
+The 4,096-port findings matched in all three pairs. Full-range findings matched in two of three pairs. A separate full-range diagnostic classified 61 ports as closed and 65,474 as inconclusive after their deadlines expired. Both full-range wall times were close to the roughly 64 seconds required for 128 waves of 500 ms timeouts.
+
 ## Reproduce locally
 
 Start the four loopback listeners and run the standalone executables with their working directories free of scan configuration overrides. The Naabu run used an empty YAML configuration file. Rotate the command order between rounds and compare the reported open ports to the independent reference.
@@ -114,3 +138,7 @@ Masscan separates packet transmission and response processing into paired worker
 The native Masscan 1.3.9-integration build passed `--selftest`. A one-port probe bound to `lo0` failed with `FAIL: permission denied` and `if:lo0:init: failed`. macOS restricts the packet capture device on this host. A live Masscan result requires an isolated fixture with packet-capture privileges.
 
 The offline run exercised the full iteration range and sent zero packets. It provides no live timing, coverage, or speed ranking against the connect scanners. [Masscan offline mode](https://github.com/robertdavidgraham/masscan/blob/8e6b3b0c07a81e8ea61d557c06134a21a6881614/README.md#L584)
+
+## Render the README charts
+
+With Matplotlib installed, run `python3 benchmarks/plot.py`. The script uses the published medians and writes the PNGs into `assets/`.

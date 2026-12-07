@@ -84,4 +84,4 @@ Nmap service fingerprints (`nmap-service-probes`) and network-stack OS fingerpri
 - [ ] Compare discovery to RustScan, Naabu, Nmap, and Masscan on the same fixtures, recording each tool's version, scan method, timeout, and coverage. Report time to first open port, time to all known open ports, total time, CPU time, and peak RSS. Measure service enrichment and interactive rendering separately.
 - [ ] Require zero missed known listeners and zero falsely confirmed open ports in the reference fixtures before comparing timings. Treat Masscan as the single-target TCP discovery speed reference. Publish performance claims only for measured results with comparable coverage and clearly stated test conditions.
 
-The first macOS result is recorded in [the benchmark report](BENCHMARKS.md). A live Masscan run and a filtered-network comparison remain open.
+The [benchmark report](BENCHMARKS.md) records the macOS loopback and routed TCP comparisons. Comparative UDP benchmarks, a live Masscan run, and native Windows and Linux runtime tests remain open.
