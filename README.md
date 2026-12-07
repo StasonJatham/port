@@ -62,10 +62,10 @@ port import-nmap --json scan.xml
 
 ### API
 
-Start the API with an explicit target allowlist. Its version scans use the same fingerprint cache as the CLI and pick up cache updates on new jobs.
+Start the loopback API with `port serve` and specify the target in each scan request. Use `--allow <ip>` to opt into an IP allowlist. Version scans use the same fingerprint cache as the CLI and pick up cache updates on new jobs.
 
 ```sh
-port serve --allow 127.0.0.1
+port serve
 ```
 
 Submit a scan from another terminal and replace `SCAN_ID` with the returned `id` to follow its progress.

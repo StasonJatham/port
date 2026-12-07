@@ -116,7 +116,6 @@ button:hover:enabled { opacity: .83; }
     color: var(--text);
 }
 
-.hint { margin-top: 11px; color: var(--muted); font-size: .79rem; }
 .results { margin-top: 14px; }
 .results-header, .actions { display: flex; align-items: center; gap: 12px; }
 .results-header { justify-content: space-between; min-height: 34px; }

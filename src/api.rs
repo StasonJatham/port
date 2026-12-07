@@ -351,8 +351,8 @@ async fn submit(
     let mut request = scan::resolve_target(&body.target, options)
         .await
         .map_err(|message| ApiError(StatusCode::BAD_REQUEST, message))?;
-    if request.addresses.is_empty()
-        || request
+    if !api.allowed.is_empty()
+        && request
             .addresses
             .iter()
             .any(|ip| !api.allowed.contains(&ip.to_canonical()))

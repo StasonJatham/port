@@ -6,6 +6,18 @@ use std::time::{Duration, Instant};
 
 struct Server(Child);
 
+impl Server {
+    fn start(command: &mut Command) -> (Self, String) {
+        let mut server = Self(command.stderr(Stdio::piped()).spawn().unwrap());
+        let mut line = String::new();
+        BufReader::new(server.0.stderr.take().unwrap())
+            .read_line(&mut line)
+            .unwrap();
+        let address = line.trim().strip_prefix("port API listening on ").unwrap();
+        (server, format!("{address}/v1/scans"))
+    }
+}
+
 impl Drop for Server {
     fn drop(&mut self) {
         let _ = self.0.kill();
@@ -45,6 +57,42 @@ fn finished(agent: &ureq::Agent, url: &str) -> Value {
         assert!(Instant::now() < deadline, "{snapshot}");
         std::thread::sleep(Duration::from_millis(10));
     }
+}
+
+#[test]
+fn local_api_accepts_a_target_without_a_startup_allowlist() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let (_server, scans) = Server::start(Command::new(env!("CARGO_BIN_EXE_port")).args([
+        "serve",
+        "--bind",
+        "127.0.0.1:0",
+    ]));
+    let agent = ureq::Agent::config_builder()
+        .proxy(None)
+        .http_status_as_error(false)
+        .timeout_global(Some(Duration::from_secs(3)))
+        .build()
+        .new_agent();
+    let scan = json!({"target":"127.0.0.1","flags":["--open","-p",port.to_string()]});
+    let cross_origin = agent
+        .post(&scans)
+        .header("Origin", "https://example.invalid")
+        .header("Content-Type", "application/json")
+        .send(scan.to_string())
+        .unwrap();
+    assert_eq!(cross_origin.status().as_u16(), 403);
+    assert_eq!(
+        request(&agent, "POST", &scans, json!({"target":"0.0.0.0"})).0,
+        400
+    );
+    let (status, accepted) = request(&agent, "POST", &scans, scan);
+    assert_eq!(status, 202);
+    let id = accepted["id"].as_str().unwrap();
+    let report = finished(&agent, &format!("{scans}/{id}"));
+    assert_eq!(report["status"], "completed");
+    assert_eq!(report["findings"][0]["port"], port);
+    assert_eq!(report["findings"][0]["state"], "open");
 }
 
 #[test]
@@ -156,20 +204,11 @@ fn cli_and_api_inventory_use_the_same_results_and_support_cancellation() {
     let text = String::from_utf8(text.stdout).unwrap();
     assert!(text.contains("REASON") && text.contains("connected"));
 
-    let mut server = Server(
+    let (_server, scans) = Server::start(
         Command::new(binary)
             .args(["serve", "--bind", "127.0.0.1:0", "--allow", "127.0.0.1"])
-            .env("PORT_CACHE_DIR", cache.path())
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap(),
+            .env("PORT_CACHE_DIR", cache.path()),
     );
-    let mut line = String::new();
-    BufReader::new(server.0.stderr.take().unwrap())
-        .read_line(&mut line)
-        .unwrap();
-    let address = line.trim().strip_prefix("port API listening on ").unwrap();
-    let scans = format!("{address}/v1/scans");
     let agent = ureq::Agent::config_builder()
         .proxy(None)
         .http_status_as_error(false)
@@ -313,6 +352,7 @@ fn cli_and_api_inventory_use_the_same_results_and_support_cancellation() {
 
     #[cfg(unix)]
     {
+        let mut server = _server;
         assert_eq!(
             unsafe { libc::kill(server.0.id() as libc::pid_t, libc::SIGTERM) },
             0

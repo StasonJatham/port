@@ -29,10 +29,10 @@ port --json -sT -sU -sV -p T:8080,U:53 127.0.0.1
 
 ## REST API
 
-Use the caller's loopback instance, or start one with an explicit allowlist. For a local example, start the server in a separate terminal:
+Use the caller's loopback instance, or start one in a separate terminal. Each request specifies the target. An optional `--allow <ip>` restricts the server to specific IP addresses.
 
 ```sh
-port serve --bind 127.0.0.1:8080 --allow 127.0.0.1
+port serve --bind 127.0.0.1:8080
 ```
 
 Submit once, save the returned `id`, and replace `SCAN_ID` in the GET request.

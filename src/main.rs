@@ -11,7 +11,7 @@ const HELP: &str = "port — TCP and UDP service inventory
 
 Usage:
   port [options] <host>
-  port serve --allow <ip> [--allow <ip> ...] [--bind <loopback:port>]
+  port serve [--bind <loopback:port>] [--allow <ip> ...]
   port -update
   port import-nmap [--json] <report.xml|->
 
@@ -72,9 +72,7 @@ fn command(args: &[OsString]) -> io::Result<ExitCode> {
                 args.get(1).and_then(|arg| arg.to_str()),
                 Some("-h" | "--help")
             ) {
-                println!(
-                    "Usage: port serve --allow <ip> [--allow <ip> ...] [--bind <loopback:port>]"
-                );
+                println!("Usage: port serve [--bind <loopback:port>] [--allow <ip> ...]");
             } else {
                 let server = server_options(&args[1..])?;
                 runtime()?.block_on(api::serve(server.bind, server.allow))?;
@@ -166,9 +164,6 @@ fn server_options(args: &[OsString]) -> io::Result<ServerOptions> {
     }
     if !bind.ip().is_loopback() {
         return Err(invalid("the API must bind to a loopback address"));
-    }
-    if allow.is_empty() {
-        return Err(invalid("provide an explicit --allow IP address"));
     }
     Ok(ServerOptions { bind, allow })
 }

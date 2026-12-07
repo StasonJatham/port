@@ -3,7 +3,7 @@ info:
   title: port local HTTP API
   version: 1.0.0
   description: |
-    Local API for authorized inventory of a single allowlisted target.
+    Local API for authorized inventory of one target per scan. Use the optional startup IP allowlist to restrict targets.
     Bind to loopback and pin the validated addresses for the duration of a scan.
     Version scans, named or ranked port selections, OS reference lookups, and reviewed script runs fetch upstream data on first use and refresh it after seven days. Cache updates apply to new jobs.
 servers:
@@ -52,7 +52,7 @@ paths:
               schema:
                 $ref: '#/components/schemas/Error'
         '403':
-          description: The target is outside the allowlist or the request is cross-origin.
+          description: The request is cross-origin or a resolved address is outside the configured IP allowlist.
           content:
             application/json:
               schema:
@@ -154,7 +154,7 @@ components:
         target:
           type: string
           minLength: 1
-          description: One hostname or IP address from the startup allowlist.
+          description: One hostname or IP address. If an IP allowlist is configured, all resolved addresses must be on it.
         flags:
           type: array
           items:
