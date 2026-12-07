@@ -24,17 +24,29 @@ pub(crate) async fn collect(
         request
             .addresses
             .iter()
-            .map(|&address| HostDiagnostic {
-                address,
-                os: request
+            .map(|&address| {
+                let os = request
                     .options
                     .os
-                    .then(|| infer_os(&report.findings, address)),
-                tcp_fingerprint: fingerprints
-                    .as_mut()
-                    .and_then(|samples| samples.remove(&address))
-                    .flatten(),
-                route: None,
+                    .then(|| infer_os(&report.findings, address));
+                let nmap_os_reference = os.as_ref().and_then(|hint| {
+                    request
+                        .options
+                        .os_catalog
+                        .as_ref()?
+                        .reference(&hint.family)
+                        .cloned()
+                });
+                HostDiagnostic {
+                    address,
+                    os,
+                    nmap_os_reference,
+                    tcp_fingerprint: fingerprints
+                        .as_mut()
+                        .and_then(|samples| samples.remove(&address))
+                        .flatten(),
+                    route: None,
+                }
             })
             .collect::<Vec<_>>()
     };

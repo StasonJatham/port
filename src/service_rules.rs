@@ -14,6 +14,8 @@ use tokio::sync::OnceCell;
 
 mod http;
 mod import;
+pub(crate) mod nse;
+pub(crate) mod os;
 mod pattern;
 pub(crate) mod ports;
 mod template;
@@ -821,6 +823,7 @@ impl Rule {
             device: render(&self.metadata.device),
             http_server: None,
             http_title: None,
+            scripts: Default::default(),
             cpes: self
                 .metadata
                 .cpes

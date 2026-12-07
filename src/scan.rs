@@ -28,6 +28,11 @@ pub async fn resolve(input: &str, options: Options) -> Result<ScanRequest, Strin
         .resolve_ports()
         .await
         .map_err(|error| error.to_string())?;
+    request
+        .options
+        .prepare_inventory()
+        .await
+        .map_err(|error| error.to_string())?;
     if request.options.needs_service_rules() && request.options.service_rules.is_none() {
         let path = Options::service_match_cache().ok_or(MISSING_FINGERPRINTS)?;
         let prepare_tcp = !request.options.tcp.is_empty();
@@ -458,6 +463,7 @@ async fn enrich(
                         target,
                         rules,
                         request.options.explicit_http(address.port()),
+                        request.options.http_title_script.as_deref(),
                     )
                     .await,
                 )

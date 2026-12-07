@@ -183,6 +183,20 @@ fn cli_and_api_inventory_use_the_same_results_and_support_cancellation() {
     assert_eq!(status, 200);
     assert_eq!(named["id"], completed["id"]);
 
+    std::fs::write(
+        cache.path().join("service-matches"),
+        concat!(
+            "match fixture m|^Fixture|\n",
+            "Probe TCP GetRequest q|GET / HTTP/1.0\\r\\n\\r\\n|\nports 80\n",
+            "match http m|^HTTP/1\\.0 200 OK\\r\\nServer: Fixture| p/Fixture/ o/FixtureOS/\n",
+        ),
+    )
+    .unwrap();
+    std::fs::write(
+        cache.path().join("nmap-os-db"),
+        "MatchPoints\nFingerprint Fixture\nClass Vendor | FixtureOS | 1 | server\n",
+    )
+    .unwrap();
     let web = TcpListener::bind("127.0.0.1:0").unwrap();
     let web_port = web.local_addr().unwrap().port().to_string();
     let responder = std::thread::spawn(move || {
@@ -198,7 +212,7 @@ fn cli_and_api_inventory_use_the_same_results_and_support_cancellation() {
             }
         }
     });
-    let flags = ["--open", "-p", &web_port, "--http-ports", &web_port];
+    let flags = ["--open", "-O", "-p", &web_port, "--http-ports", &web_port];
     let output = Command::new(binary)
         .args(["--json", "127.0.0.1"])
         .args(flags)
@@ -214,6 +228,9 @@ fn cli_and_api_inventory_use_the_same_results_and_support_cancellation() {
     let service = &report["findings"][0]["service"];
     assert_eq!(service["name"], "http");
     assert_eq!(service["fingerprint"]["http_title"], "Test inventory");
+    let reference = &report["host_diagnostics"][0]["nmap_os_reference"];
+    assert_eq!(reference["family"], "FixtureOS");
+    assert_eq!(reference["vendors"], json!(["Vendor"]));
     let (status, web) = request(
         &agent,
         "POST",
@@ -222,7 +239,9 @@ fn cli_and_api_inventory_use_the_same_results_and_support_cancellation() {
     );
     assert_eq!(status, 202);
     let job = format!("{scans}/{}", web["id"].as_str().unwrap());
-    assert_eq!(finished(&agent, &job)["findings"][0]["service"], *service);
+    let api = finished(&agent, &job);
+    assert_eq!(api["findings"][0]["service"], *service);
+    assert_eq!(api["host_diagnostics"][0]["nmap_os_reference"], *reference);
     responder.join().unwrap();
 
     let timeout_flags = |duration| {

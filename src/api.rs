@@ -370,6 +370,14 @@ async fn submit(
         };
         ApiError(status, error.to_string())
     })?;
+    request.options.prepare_inventory().await.map_err(|error| {
+        let status = if error.kind() == io::ErrorKind::InvalidInput {
+            StatusCode::BAD_REQUEST
+        } else {
+            StatusCode::SERVICE_UNAVAILABLE
+        };
+        ApiError(status, error.to_string())
+    })?;
     if request.options.needs_service_rules() {
         request.options.service_rules = Some(
             api.fingerprints

@@ -1,5 +1,7 @@
 use crate::request::ScanRequest;
+pub use crate::service_rules::nse::Output as NseHttpTitle;
 use serde::Serialize;
+use std::collections::BTreeMap;
 use std::io::{self, Write};
 use std::net::IpAddr;
 use std::path::Path;
@@ -79,6 +81,8 @@ pub struct ServiceFingerprint {
     pub http_server: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub http_title: Option<String>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub scripts: BTreeMap<String, NseHttpTitle>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub cpes: Vec<String>,
 }
@@ -121,9 +125,18 @@ pub struct HostDiagnostic {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub os: Option<OsHint>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub nmap_os_reference: Option<NmapOsReference>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub tcp_fingerprint: Option<TcpFingerprint>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub route: Option<TraceRoute>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct NmapOsReference {
+    pub family: String,
+    pub vendors: Vec<String>,
+    pub device_types: Vec<String>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -310,6 +323,14 @@ impl ScanReport {
                 for cpe in &fingerprint.cpes {
                     writeln!(out, "  CPE  {}", display_safe(cpe))?;
                 }
+                for (id, script) in &fingerprint.scripts {
+                    writeln!(
+                        out,
+                        "  {}  {}",
+                        display_safe(id),
+                        display_safe(script.error.as_deref().unwrap_or(&script.text))
+                    )?;
+                }
             }
         }
         for diagnostic in &self.host_diagnostics {
@@ -334,6 +355,13 @@ impl ScanReport {
                     diagnostic.address,
                     display_safe(&os.family),
                     display_safe(&os.evidence),
+                )?;
+            }
+            if let Some(reference) = &diagnostic.nmap_os_reference {
+                writeln!(
+                    out,
+                    "Nmap OS reference  {}",
+                    display_safe(&reference.family)
                 )?;
             }
             if let Some(route) = &diagnostic.route {

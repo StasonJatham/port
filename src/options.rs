@@ -1,10 +1,13 @@
 use crate::service_rules::{
     HttpTransport,
+    nse::Script,
+    os::{self, OsCatalog},
     ports::{self, Catalog, Rank, Selection},
 };
 use std::collections::BTreeSet;
 use std::io;
 use std::num::NonZeroU32;
+use std::sync::Arc;
 use std::time::Duration;
 
 const TCP_COMMON: &[u16] = &[
@@ -23,6 +26,9 @@ pub struct Options {
     http_ports: Vec<u16>,
     https_ports: Vec<u16>,
     pub os: bool,
+    pub(crate) os_catalog: Option<Arc<OsCatalog>>,
+    pub(crate) http_title_script: Option<Arc<Script>>,
+    run_http_title: bool,
     pub traceroute: bool,
     pub open_only: bool,
     pub tcp_timeout: Duration,
@@ -54,6 +60,8 @@ impl Options {
         let mut http_ports = None;
         let mut https_ports = None;
         let mut os = false;
+        let mut run_http_title = false;
+        let mut details_and_diagnostics = false;
         let mut traceroute = false;
         let mut open_only = false;
         let mut ports = None;
@@ -111,6 +119,7 @@ impl Options {
                     version = true;
                     os = true;
                     traceroute = true;
+                    details_and_diagnostics = true;
                 }
                 "-p" => set_once(&mut ports, required()?, name)?,
                 "-F" => fast = true,
@@ -144,14 +153,21 @@ impl Options {
                 }
                 "--max-retries" => set_once(&mut max_retries, number(required()?, name)?, name)?,
                 "--max-rate" => set_once(&mut max_rate, number(required()?, name)?, name)?,
-                "-sC" | "--script" => {
-                    return Err("NSE execution is unavailable in port. Use import-nmap to read saved script results.".into());
-                }
+                "-sC" => run_http_title = true,
+                "--script" if required()? == "http-title" => run_http_title = true,
+                "--script" => return Err("the supported NSE script is http-title".into()),
                 _ => return Err(format!("unknown scan option {flag:?}")),
             }
         }
         if !udp {
             tcp = true;
+        }
+        run_http_title |= tcp && details_and_diagnostics;
+        if run_http_title {
+            if !tcp {
+                return Err("http-title requires a TCP scan".into());
+            }
+            version = true;
         }
         let http_ports = http_ports.unwrap_or_default();
         let https_ports = https_ports.unwrap_or_default();
@@ -228,6 +244,9 @@ impl Options {
             http_ports,
             https_ports,
             os,
+            os_catalog: None,
+            http_title_script: None,
+            run_http_title,
             traceroute,
             open_only,
             tcp_timeout: tcp_timeout.unwrap_or(Duration::from_millis(500)),
@@ -269,6 +288,27 @@ impl Options {
         } else {
             None
         }
+    }
+
+    pub(crate) async fn prepare_inventory(&mut self) -> io::Result<()> {
+        let os = self.os;
+        let run_http_title = self.run_http_title && !self.tcp.is_empty();
+        if !os && !run_http_title {
+            return Ok(());
+        }
+        (self.os_catalog, self.http_title_script) = tokio::task::spawn_blocking(move || {
+            let catalog = os.then(os::load).transpose().ok().flatten().map(Arc::new);
+            let script = run_http_title.then(Script::load).transpose()?.map(Arc::new);
+            Ok::<_, io::Error>((catalog, script))
+        })
+        .await
+        .map_err(io::Error::other)??;
+        Ok(())
+    }
+
+    pub fn update_inventory() -> io::Result<()> {
+        os::update()?;
+        Script::update()
     }
 }
 
@@ -776,12 +816,20 @@ mod tests {
     }
 
     #[test]
-    fn nse_flags_report_that_scripts_are_unavailable() {
-        for flag in ["-sC", "--script=banner", "--script=*.nse"] {
+    fn nse_flags_select_only_the_reviewed_inventory_script() {
+        let defaults = Options::parse(&["-sC".into()]).unwrap();
+        assert!(defaults.run_http_title && defaults.version);
+        let explicit = Options::parse(&["--script=http-title".into()]).unwrap();
+        assert_eq!(defaults, explicit);
+        for flag in [
+            "--script=banner",
+            "--script=*.nse",
+            "--script=./http-title.nse",
+        ] {
             assert!(
                 Options::parse(&[flag.into()])
                     .unwrap_err()
-                    .contains("NSE execution is unavailable")
+                    .contains("the supported NSE script is http-title")
             );
         }
         assert!(Options::parse(&["--script-args=key=value".into()]).is_err());

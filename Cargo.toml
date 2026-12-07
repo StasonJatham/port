@@ -1,6 +1,6 @@
 [package]
 name = "port"
-version = "0.4.0"
+version = "0.5.0"
 edition = "2024"
 description = "TCP and UDP service inventory for authorized hosts"
 license = "MIT"
@@ -15,11 +15,13 @@ futures-util = { version = "0.3", default-features = false, features = ["std"] }
 html5gum = "0.9"
 httparse = "1"
 mio = { version = "1", features = ["net", "os-poll"] }
+mlua = { version = "0.12.3", default-features = false, features = ["lua54", "vendored"] }
 pcre2 = "0.2.11"
 ratatui = { version = "0.30.2", default-features = false, features = ["crossterm"] }
 regex = { version = "1", default-features = false, features = ["std", "perf"] }
 regex-automata = { version = "0.4", default-features = false, features = ["syntax", "nfa-thompson"] }
 regex-syntax = { version = "0.8", default-features = false, features = ["std"] }
+ring = "0.17"
 roxmltree = "0.21.2"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 serde = { version = "1", features = ["derive"] }

@@ -30,9 +30,10 @@ Scan options:
   --allports                  Override service match port exclusions
   --http-ports <ports>         Probe HTTP on these selected TCP ports
   --https-ports <ports>        Probe HTTPS on these selected TCP ports
-  -O                          Collect TCP fingerprints and service-derived OS hints
+  -O                          Report service-derived OS hints with Nmap reference metadata
+  -sC / --script http-title   Run the reviewed upstream HTTP title inventory script
   --traceroute                Trace the route to the resolved target using native ICMP
-  -A                          Combine service detection, OS diagnostics, and traceroute
+  -A                          Combine version detection, reviewed scripts, and diagnostics
   --details                   Enable service detection
   --tcp-timeout <duration>    TCP deadline per attempt
   --udp-timeout <duration>    UDP deadline per attempt
@@ -129,8 +130,9 @@ fn update_cache(args: &[OsString]) -> io::Result<()> {
     }
     let (imported, unsupported) = options::Options::update_fingerprints()?;
     options::Options::update_port_frequencies()?;
+    options::Options::update_inventory()?;
     println!(
-        "Updated service probes and port frequencies. Imported {imported} passive fingerprints ({unsupported} unsupported)."
+        "Updated service probes, port frequencies, OS reference data, and the reviewed NSE script. Imported {imported} passive fingerprints ({unsupported} unsupported)."
     );
     Ok(())
 }

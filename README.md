@@ -34,13 +34,18 @@ Check `port --version` and `port --help` in the same terminal. Use the same inst
 port -p 22,80,443 --open 127.0.0.1
 port --details -p 22,80,443 -oJ inventory.json 127.0.0.1
 port -sT -sU -sV -p T:8080,U:53 --json 127.0.0.1
+port -sC --http-ports 8080 -p 8080 --json 127.0.0.1
 ```
 
 `--details` and `-sV` match passive TCP fingerprints and use upstream HTTP, HTTPS, and Redis probes. For web services on nonstandard ports, pass `--http-ports` or `--https-ports` with the selected TCP ports. UDP inventory uses upstream DNS, NTP, SIP, CoAP, rpcbind, XDMCP, and OpenAFS probes on their supported ports. The executable fetches rules on first use and refreshes them after seven days. Run `port -update` to refresh an older cache. [Nmap probe data](https://github.com/nmap/nmap/blob/master/nmap-service-probes)
 
+`-sC` and `--script http-title` run the reviewed upstream NSE script in Port using the HTTP response it already collected. Port caches the exact reviewed script revision and verifies its SHA-256 digest. Redirect locations are reported in the script results. [Nmap http-title](https://nmap.org/nsedoc/scripts/http-title.html)
+
 Use `-F` for the 100 highest-frequency ports per protocol, `--top-ports <count>` to choose the count, or `--port-ratio <ratio>` to set a frequency threshold. `-p` and `--exclude-ports` accept service names, wildcard masks, and bracketed ranges from the cached Nmap service table. Quote selectors such as `'http*'` so your shell passes them to `port`. [Nmap service table](https://github.com/nmap/nmap/blob/master/nmap-services) · [CLI reference and agent skill](.agents/skills/port/SKILL.md)
 
 Use `--reason` to include classification reasons in the text report. `--scan-delay 50ms` spaces discovery attempts. `--host-timeout 2s` stops a running scan at its deadline and preserves partial results in a `failed` report. `--traceroute` uses native ICMP. Linux reports a notice if the host denies unprivileged ICMP sockets. [Hoptrace permission behavior](https://docs.rs/hoptrace/0.1.0/hoptrace/#permissions)
+
+`-O` reports any OS family identified by the upstream service fingerprint. When that family appears in the cached Nmap OS database, `nmap_os_reference` lists its published vendors and device types. Nmap's active OS fingerprinting uses additional packet tests. [Nmap OS database format](https://nmap.org/book/osdetect-fingerprint-format.html)
 
 ### Nmap reports
 
@@ -108,4 +113,4 @@ Thank you to the maintainers and contributors of the scanners that informed the 
 
 Nmap publishes separate license terms for its code, scripts, and fingerprint data. [Nmap Public Source License](https://nmap.org/npsl/npsl-annotated.html)
 
-PCRE2 provides a bounded interpreter for compatible upstream fingerprints outside Rust's linear regex engine. Hoptrace provides native ICMP tracing on macOS and Linux. [Third-party notices](THIRD_PARTY_NOTICES.md)
+PCRE2 provides a bounded interpreter for compatible upstream fingerprints outside Rust's linear regex engine. Hoptrace provides native ICMP tracing on macOS and Linux. Lua and mlua run the reviewed NSE inventory script. [Third-party notices](THIRD_PARTY_NOTICES.md)
