@@ -29,8 +29,6 @@ Scan options:
   -h, --help                  Show help
   -V, --version               Show version";
 
-const LOGO: &str = include_str!("../assets/port-banner.txt");
-
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> ExitCode {
     let args = std::env::args_os().skip(1).collect::<Vec<_>>();
@@ -132,17 +130,18 @@ async fn scan_command(args: &[OsString]) -> io::Result<ExitCode> {
     let live =
         interactive && !command.plain && std::env::var_os("TERM").is_none_or(|term| term != "dumb");
     if interactive && !command.plain {
-        if crossterm::terminal::size().is_ok_and(|(width, _)| width >= 16) {
-            eprintln!("{LOGO}port\n");
-        } else {
-            eprintln!("port");
-        }
+        tui::banner(live);
     }
     let display = live.then(|| {
         let state = state.clone();
         let monochrome = std::env::var_os("NO_COLOR").is_some();
         let done = CancellationToken::new();
-        let task = tokio::spawn(tui::watch_until(state, monochrome, done.clone()));
+        let task = tokio::spawn(tui::watch_scan(
+            state,
+            monochrome,
+            done.clone(),
+            tui::Scope::from(&request.options),
+        ));
         (done.drop_guard(), task)
     });
     let keep_closed = stdout_is_json || command.json_file.is_some();

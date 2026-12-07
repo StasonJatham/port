@@ -33,7 +33,7 @@ pub enum PortState {
 }
 
 impl PortState {
-    fn label(self) -> &'static str {
+    pub(crate) fn label(self) -> &'static str {
         match self {
             Self::Open => "open",
             Self::Closed => "closed",
@@ -228,7 +228,7 @@ impl ScanReport {
     }
 }
 
-fn display_safe(value: &str) -> String {
+pub(crate) fn display_safe(value: &str) -> String {
     value
         .chars()
         .filter(|ch| {

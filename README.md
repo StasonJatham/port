@@ -2,7 +2,7 @@
 
 <img src="assets/port.png" width="96" height="96" alt="Black-and-white pixel-art network jack">
 
-`port` is a Rust TCP and UDP port scanner for authorized inventory of a single host. Run it unprivileged from the terminal or through a loopback HTTP API. Ordinary scans report results in plain text. An interactive terminal shows the pixel-art banner and live Ratatui progress.
+`port` is a Rust TCP and UDP port scanner for authorized inventory of a single host. Run it unprivileged from the terminal or through a loopback HTTP API.
 
 ## Run
 
@@ -14,6 +14,8 @@ target/release/port -sV -sC -p 8080,8443 -oJ inventory.json 127.0.0.1
 ```
 
 With no port list, TCP checks 34 common ports and UDP checks 12 common ports. `-p-` selects 1 through 65,535 for each chosen protocol. `-oN` writes native text and `-oJ` writes JSON. Native text omits closed ports from the table. Use `--open` to limit either format to confirmed open ports.
+
+Interactive scans show the pixel-art logo. Longer scans open a live dashboard with coverage, elapsed time, probe counts, and recent findings. The layout adapts when you resize the terminal. At completion, the full report prints in normal terminal scrollback. Use `--plain` for plain text or set `NO_COLOR` for a monochrome dashboard.
 
 `-sV` identifies recognized service greetings, HTTP response headers on conventional ports, and TLS peer fingerprints. `-sC` enables the read-only `http-headers` and `ssh-greeting` checks. Select either check with `--script`. `--details` combines identification and the default checks. Nmap's `-A` and `-O` return an unsupported diagnostic.
 

@@ -68,7 +68,7 @@ Nmap service fingerprints (`nmap-service-probes`) and network-stack OS fingerpri
 
 ### 4. Ratatui live view
 
-- [x] Use the [monochrome startup mark](../assets/port-banner.txt) on stderr for interactive scans. Render a compact waiting indicator with elapsed time, completion counts, and new open ports. Use color for state and progress, following `NO_COLOR` and terminal capabilities.
+- [x] Use the [monochrome startup mark](../assets/port-banner.txt) on stderr for interactive scans. Show a responsive Ratatui dashboard with scan coverage, elapsed time, discovery rate, and recent findings with service details. Use color for state and progress, following `NO_COLOR` and terminal capabilities.
 - [x] Use plain text when stderr is redirected or `--plain` is set. Use the plain `port` wordmark on terminals too narrow for the banner. Keep JSON mode free of terminal decoration and restore the terminal on success, error, and Ctrl-C. Verify on a pseudo-terminal and through a pipe. [Ratatui render loop](https://ratatui.rs/concepts/rendering/)
 
 ### 5. Local HTTP API
