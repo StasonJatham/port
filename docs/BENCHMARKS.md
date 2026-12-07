@@ -34,6 +34,24 @@ Repeated runs exposed an early-abort bug in `port`. Darwin returns `EINVAL` if a
 
 A two-worker prototype split the range across two processes with 256 sockets each. Three complete pairs had medians of 0.767 s with two workers and 1.019 s with one. During the fourth pair, the single-process control returned a local `ENOBUFS` error under repeated load. These provisional results leave parallel socket processing as an experiment.
 
+## macOS native TCP discovery
+
+The new path runs two `kqueue` workers within the same 512-socket budget. It batches event registrations and reads Darwin's refusal error from the readiness notification, avoiding a separate socket-error lookup for each refused port. The discovery-only build uses this engine without starting Tokio or loading the system TLS frameworks. The default build retains the CLI, API, and enrichment features. [XNU socket readiness source](https://github.com/apple-oss-distributions/xnu/blob/main/bsd/kern/uipc_socket.c#L6707)
+
+`futures-buffered` was evaluated as a pooled replacement for the existing futures queue. Its lower allocation count in library benchmarks did not translate to a speed win in our initial complete trials. Compio and Monoio also use platform polling on macOS. Linux's `io_uring` can submit asynchronous TCP connects and remains a separate platform result to measure. [Buffered futures benchmarks](https://docs.rs/futures-buffered/0.2.14/futures_buffered/struct.BufferUnordered.html), [Compio](https://docs.rs/crate/compio/0.19.2), [Monoio](https://github.com/monoio-rs/monoio), [liburing connect](https://man7.org/linux/man-pages/man3/io_uring_prep_connect.3.html)
+
+The first unpaced trial hit system socket-buffer pressure and was discarded. In paced tests, the three-worker variant used more CPU with similar wall time. The `poll()` variant took 0.536 s versus 0.429 s for the two-worker `kqueue` build.
+
+The final comparison used five rotating rounds and a two-second pause between runs. Each tool matched the stable reference set. Both `port` builds completed all 65,535 probes per run, and the system counter for denied network memory requests stayed constant.
+
+| Scanner | Median wall | Median CPU | Median peak RSS | Exact open set |
+|---|---:|---:|---:|---:|
+| RustScan 2.4.1, `b46f982` | 0.812 s | 0.779 s | 4.7 MiB | 5/5 |
+| `port`, full | 0.441 s | 0.852 s | 6.8 MiB | 5/5 |
+| `port`, discovery-only | 0.438 s | 0.850 s | 2.2 MiB | 5/5 |
+
+The discovery-only build delivered 1.85× the throughput and used 53% less peak memory in this comparison. Aggregate CPU time was 9% higher. [Build command and supported options](../README.md#macos-discovery-only-build)
+
 ## Reproduce locally
 
 Start the four loopback listeners and run the standalone executables with their working directories free of scan configuration overrides. The Naabu run used an empty YAML configuration file. Rotate the command order between rounds and compare the reported open ports to the independent reference.

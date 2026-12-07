@@ -1,7 +1,5 @@
 use crate::options::Options;
-use crate::report::{
-    Confidence, Finding, PortState, Protocol, ReportError, ScanReport, Service, Status,
-};
+use crate::report::{Finding, PortState, Protocol, ScanReport, hint};
 use crate::service;
 use futures_util::{StreamExt, stream};
 use std::io;
@@ -17,12 +15,7 @@ const TCP_DEADLINE: Duration = Duration::from_millis(500);
 const UDP_DEADLINE: Duration = Duration::from_millis(300);
 const REPORT_INTERVAL: Duration = Duration::from_millis(75);
 
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct ScanRequest {
-    pub target: String,
-    pub addresses: Vec<IpAddr>,
-    pub options: Options,
-}
+pub use crate::request::ScanRequest;
 
 pub async fn resolve(input: &str, options: Options) -> Result<ScanRequest, String> {
     let literal = input.parse::<IpAddr>().ok();
@@ -93,31 +86,39 @@ pub async fn run(request: ScanRequest, state: Arc<Mutex<ScanReport>>, cancel: Ca
         enrich(&request, &state, &cancel, start).await;
     }
     let mut report = state.lock().unwrap_or_else(|e| e.into_inner());
-    report.elapsed_ms = elapsed_ms(start);
-    report.sort();
-    report.status = match result {
-        Err(err) => {
-            report.error = Some(ReportError { message: err });
-            Status::Failed
-        }
-        Ok(()) if cancel.is_cancelled() => Status::Cancelled,
-        Ok(()) => Status::Completed,
-    };
+    report.finish(result, cancel.is_cancelled(), start.elapsed());
 }
 
 async fn discover(
     request: &ScanRequest,
-    state: &Mutex<ScanReport>,
+    state: &Arc<Mutex<ScanReport>>,
     cancel: &CancellationToken,
     start: Instant,
 ) -> Result<(), String> {
-    let soft_limit = rlimit::Resource::NOFILE
-        .get()
-        .map_err(|e| format!("cannot read socket budget: {e}"))?
-        .0;
-    let budget = soft_limit.saturating_sub(32).min(512) as usize;
+    let budget =
+        crate::request::socket_budget().map_err(|e| format!("cannot read socket budget: {e}"))?;
     if budget == 0 {
         return Err("descriptor limit is too low to open scan sockets".into());
+    }
+    #[cfg(target_os = "macos")]
+    if let [IpAddr::V4(ip)] = request.addresses.as_slice()
+        && request.options.open_only
+        && request.options.udp.is_empty()
+        && request.options.tcp.len() >= 1024
+        && budget >= 64
+    {
+        let (state, cancel, ports, ip) = (
+            state.clone(),
+            cancel.clone(),
+            request.options.tcp.clone(),
+            *ip,
+        );
+        return tokio::task::spawn_blocking(move || {
+            crate::macos_tcp::discover(ip, &ports, budget, || cancel.is_cancelled(), &state)
+        })
+        .await
+        .map_err(|err| err.to_string())?
+        .map_err(|err| format!("TCP scan of {ip} failed: {err}"));
     }
     let attempted = AtomicUsize::new(0);
     let mut completed = 0;
@@ -340,30 +341,6 @@ async fn enrich(
     }
 }
 
-fn hint(protocol: Protocol, port: u16) -> Option<Service> {
-    let name = match (protocol, port) {
-        (Protocol::Tcp, 21) => "ftp",
-        (Protocol::Tcp, 22) => "ssh",
-        (Protocol::Tcp, 25 | 587) => "smtp",
-        (_, 53) => "dns",
-        (Protocol::Tcp, 80 | 8000 | 8080) => "http",
-        (Protocol::Tcp, 443 | 8443) => "https",
-        (Protocol::Tcp, 445) => "smb",
-        (Protocol::Tcp, 3306) => "mysql",
-        (Protocol::Tcp, 5432) => "postgresql",
-        (Protocol::Tcp, 6379) => "redis",
-        (Protocol::Udp, 123) => "ntp",
-        _ => return None,
-    };
-    Some(Service {
-        name: name.into(),
-        confidence: Confidence::Hint,
-        product: None,
-        version: None,
-        evidence: None,
-    })
-}
-
 fn elapsed_ms(start: Instant) -> u64 {
     start.elapsed().as_millis() as u64
 }
@@ -371,6 +348,7 @@ fn elapsed_ms(start: Instant) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::report::Status;
     use tokio::net::TcpListener;
 
     #[cfg(target_os = "macos")]

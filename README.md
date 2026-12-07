@@ -19,6 +19,15 @@ With no port list, TCP checks 34 common ports and UDP checks 12 common ports. `-
 
 UDP reports a nonempty reply as open and a connection refusal as closed when the OS delivers it. Silence and empty replies are reported as `open|filtered`. The latter also avoids counting the scanner's own empty datagrams on loopback.
 
+## macOS discovery-only build
+
+```sh
+cargo build --release --locked --no-default-features --target-dir target/discovery
+target/discovery/release/port --json -sT -p- 127.0.0.1
+```
+
+This build reports confirmed open TCP ports for one explicit IPv4 address. It supports text, JSON, files, and Ctrl-C. The default build provides hostname resolution, UDP, IPv6, service identification, Ratatui, and the HTTP API. On macOS, the default build also uses the native TCP engine for `--open` scans of at least 1,024 TCP ports on one IPv4 address with a sufficient descriptor limit. [Benchmark report](docs/BENCHMARKS.md)
+
 ## HTTP API
 
 ```sh

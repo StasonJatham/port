@@ -1,8 +1,9 @@
-use crate::scan::ScanRequest;
+use crate::request::ScanRequest;
 use serde::Serialize;
 use std::io::{self, Write};
 use std::net::IpAddr;
 use std::path::Path;
+use std::time::Duration;
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -125,6 +126,19 @@ impl ScanReport {
         }
     }
 
+    pub fn finish(&mut self, result: Result<(), String>, cancelled: bool, elapsed: Duration) {
+        self.elapsed_ms = elapsed.as_millis() as u64;
+        self.sort();
+        self.status = match result {
+            Err(message) => {
+                self.error = Some(ReportError { message });
+                Status::Failed
+            }
+            Ok(()) if cancelled => Status::Cancelled,
+            Ok(()) => Status::Completed,
+        };
+    }
+
     pub fn sort(&mut self) {
         self.findings
             .sort_unstable_by_key(|row| (row.address, row.protocol, row.port));
@@ -221,4 +235,28 @@ fn display_safe(value: &str) -> String {
             !ch.is_control() && !matches!(ch, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
         })
         .collect()
+}
+
+pub(crate) fn hint(protocol: Protocol, port: u16) -> Option<Service> {
+    let name = match (protocol, port) {
+        (Protocol::Tcp, 21) => "ftp",
+        (Protocol::Tcp, 22) => "ssh",
+        (Protocol::Tcp, 25 | 587) => "smtp",
+        (_, 53) => "dns",
+        (Protocol::Tcp, 80 | 8000 | 8080) => "http",
+        (Protocol::Tcp, 443 | 8443) => "https",
+        (Protocol::Tcp, 445) => "smb",
+        (Protocol::Tcp, 3306) => "mysql",
+        (Protocol::Tcp, 5432) => "postgresql",
+        (Protocol::Tcp, 6379) => "redis",
+        (Protocol::Udp, 123) => "ntp",
+        _ => return None,
+    };
+    Some(Service {
+        name: name.into(),
+        confidence: Confidence::Hint,
+        product: None,
+        version: None,
+        evidence: None,
+    })
 }
