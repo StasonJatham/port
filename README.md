@@ -37,7 +37,7 @@ port -sT -sU -sV -p T:8080,U:53 --json 127.0.0.1
 port -sC --http-ports 8080 -p 8080 --json 127.0.0.1
 ```
 
-`--details` and `-sV` match passive TCP fingerprints and use upstream HTTP, HTTPS, and Redis probes. For web services on nonstandard ports, pass `--http-ports` or `--https-ports` with the selected TCP ports. UDP inventory uses upstream DNS, NTP, SIP, CoAP, rpcbind, XDMCP, and OpenAFS probes on their supported ports. The executable fetches rules on first use and refreshes them after seven days. Run `port -update` to refresh an older cache. [Nmap probe data](https://github.com/nmap/nmap/blob/master/nmap-service-probes)
+`--details` and `-sV` match passive TCP fingerprints and use reviewed upstream probes, including HTTP, HTTPS, Redis, and Remote Desktop. For web services on nonstandard ports, pass `--http-ports` or `--https-ports` with the selected TCP ports. UDP inventory uses upstream DNS, NTP, SIP, CoAP, rpcbind, XDMCP, and OpenAFS probes on their supported ports. The executable fetches rules on first use and refreshes them after seven days. Run `port -update` to refresh an older cache. [Nmap probe data](https://github.com/nmap/nmap/blob/master/nmap-service-probes)
 
 Version detection defaults to intensity 9 (`--version-all`) for the reviewed TCP queries. It prioritizes probes registered for each open port, then tries other probes by rarity. `--version-light` and `--version-intensity` adjust that rarity limit. An upstream `softmatch` can identify a service from its response while leaving its exact version unknown. Unidentified open TCP and UDP endpoints can receive a service-name hint from the full cached upstream catalog. [Nmap probe selection](https://nmap.org/book/vscan-fileformat.html)
 

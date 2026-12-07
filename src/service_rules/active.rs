@@ -5,7 +5,7 @@ use tokio::sync::OnceCell;
 
 const HEADER: &str = "\nProbe TCP ";
 pub(super) const MAX_MATCHES: usize = 1024;
-pub(super) const REVIEWED: [(&str, &str); 14] = [
+pub(super) const REVIEWED: [(&str, &str); 16] = [
     (
         "GenericLines",
         "dba5166ad9db9ba648c1032ebbd34dcd0d085b50023b839ef5c68ca1db93a563",
@@ -37,6 +37,14 @@ pub(super) const REVIEWED: [(&str, &str); 14] = [
     (
         "SMBProgNeg",
         "4c8b954e7bc1bc076c8d1bd64820e67fbb3e1da322c17a78553f3d8df8a1ba7c",
+    ),
+    (
+        "TerminalServerCookie",
+        "0b433ea46fa14da59e4ac0ed3d8d3eac67fc6d0b98c0721a846c603dfe8030e2",
+    ),
+    (
+        "TerminalServer",
+        "6771a78868614c6768349c36da4591da8e91b035f54679d6f7afe51f0ea8b14a",
     ),
     (
         "SIPOptions",

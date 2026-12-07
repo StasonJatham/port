@@ -169,7 +169,7 @@ components:
           description: |
             Individual CLI tokens. Supported scan options include `-p`, `-p-`, `-F`, `-r`, `--top-ports`, `--port-ratio`,
             `--exclude-ports`, `-sT`, `-sU`, `-6`, `-sV`, `--details`, and `--open`.
-            Version scans use cached TCP fingerprints and registered web, Redis, DNS, NTP, SIP, CoAP, rpcbind, XDMCP, and OpenAFS inventory probes.
+            Version scans use cached TCP fingerprints and reviewed web, Redis, Remote Desktop, DNS, NTP, SIP, CoAP, rpcbind, XDMCP, and OpenAFS inventory probes.
             `--http-ports` and `--https-ports` select an explicit web probe on open ports within the TCP scan scope.
             Ranked scans use cached Nmap service frequencies. Exclusions apply before ranking.
             HTTP and HTTPS fingerprints can include the Server header and page title.
