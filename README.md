@@ -1,8 +1,10 @@
-# port
+# port · TCP and UDP port scanner
 
 <img src="assets/port.png" width="96" height="96" alt="Black-and-white pixel-art network jack">
 
-`port` is a Rust TCP and UDP port scanner for authorized inventory of a single host. Run it unprivileged from the terminal or through a loopback HTTP API.
+`port` is a fast TCP and UDP port scanner written in Rust for macOS, Linux, and Windows. Find open ports and identify running services on a single host without administrator privileges. Follow scans in a live terminal UI, export text or JSON reports, or submit scans through the loopback REST API.
+
+**Topics** · [port-scanner](https://github.com/topics/port-scanner) · [port-enumeration](https://github.com/topics/port-enumeration) · [service-discovery](https://github.com/topics/service-discovery) · [rust](https://github.com/topics/rust) · [cli](https://github.com/topics/cli)
 
 Scan only systems you own or have explicit permission to test.
 
