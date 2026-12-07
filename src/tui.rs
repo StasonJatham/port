@@ -3,6 +3,7 @@ use crossterm::cursor::MoveToColumn;
 use crossterm::queue;
 use crossterm::style::SetForegroundColor;
 use crossterm::terminal::{Clear, ClearType, size};
+use ratatui::backend::IntoCrossterm;
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Style};
@@ -84,12 +85,12 @@ fn write_frame(line: Line<'_>) -> io::Result<()> {
     for cell in buffer.content() {
         if cell.fg != fg {
             fg = cell.fg;
-            queue!(bytes, SetForegroundColor(fg.into()))?;
+            queue!(bytes, SetForegroundColor(fg.into_crossterm()))?;
         }
         bytes.write_all(cell.symbol().as_bytes())?;
     }
     if fg != Color::Reset {
-        queue!(bytes, SetForegroundColor(Color::Reset.into()))?;
+        queue!(bytes, SetForegroundColor(Color::Reset.into_crossterm()))?;
     }
     let mut stderr = io::stderr().lock();
     stderr.write_all(&bytes)?;
