@@ -43,7 +43,9 @@ port -sC --http-ports 8080 -p 8080 --json 127.0.0.1
 
 Use `-F` for the 100 highest-frequency ports per protocol, `--top-ports <count>` to choose the count, or `--port-ratio <ratio>` to set a frequency threshold. `-p` and `--exclude-ports` accept service names, wildcard masks, and bracketed ranges from the cached Nmap service table. Quote selectors such as `'http*'` so your shell passes them to `port`. [Nmap service table](https://github.com/nmap/nmap/blob/master/nmap-services) · [CLI reference and agent skill](.agents/skills/port/SKILL.md)
 
-Use `--reason` to include classification reasons in the text report. `--scan-delay 50ms` spaces discovery attempts. `--host-timeout 2s` stops a running scan at its deadline and preserves partial results in a `failed` report. `--traceroute` uses native ICMP. Linux reports a notice if the host denies unprivileged ICMP sockets. [Hoptrace permission behavior](https://docs.rs/hoptrace/0.1.0/hoptrace/#permissions)
+The live view and default text report show confirmed open and closed ports. Use `--open` to show only open ports or `--reason` to include uncertain states and reasons in the text report. JSON and API results include uncertain states by default.
+
+`--scan-delay 50ms` spaces discovery attempts. `--host-timeout 2s` stops a running scan at its deadline and preserves partial results in a `failed` report. `--traceroute` uses native ICMP. Linux reports a notice if the host denies unprivileged ICMP sockets. [Hoptrace permission behavior](https://docs.rs/hoptrace/0.1.0/hoptrace/#permissions)
 
 `-O` reports any OS family identified by the upstream service fingerprint. When that family appears in the cached Nmap OS database, `nmap_os_reference` lists its published vendors and device types. Nmap's active OS fingerprinting uses additional packet tests. [Nmap OS database format](https://nmap.org/book/osdetect-fingerprint-format.html)
 

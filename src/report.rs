@@ -243,7 +243,7 @@ impl ScanReport {
         let visible = self
             .findings
             .iter()
-            .filter(|row| show_reasons || row.state != PortState::Closed);
+            .filter(|row| show_reasons || matches!(row.state, PortState::Open | PortState::Closed));
         let reason_width = show_reasons.then(|| {
             visible
                 .clone()

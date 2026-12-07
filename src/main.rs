@@ -42,7 +42,7 @@ Scan options:
   --max-retries <count>       Retry timed-out discovery probes
   --max-rate <probes/s>       Limit discovery starts per second
   --open                      Include only confirmed open ports
-  --reason                    Show why each port was classified in the text report
+  --reason                    Include uncertain port states and reasons in text output
   --plain                     Disable the live terminal view
   --json                      Print a JSON report to stdout
   -oN <file> / -oJ <file>      Write native text / JSON to a file
@@ -212,8 +212,7 @@ async fn scan_command(args: &[OsString]) -> io::Result<ExitCode> {
         ));
         (done.drop_guard(), task)
     });
-    let keep_closed = stdout_is_json || command.json_file.is_some() || command.show_reasons;
-    scan::run_with_closed(request, state.clone(), cancel.clone(), keep_closed).await;
+    scan::run(request, state.clone(), cancel.clone()).await;
     if let Some((done, task)) = display {
         drop(done);
         let _ = task.await;

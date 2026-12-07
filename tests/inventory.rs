@@ -48,6 +48,58 @@ fn finished(agent: &ureq::Agent, url: &str) -> Value {
 }
 
 #[test]
+fn cli_text_displays_confirmed_states_and_can_show_uncertain_results() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let transient = TcpListener::bind("127.0.0.1:0").unwrap();
+    let silent = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let open = listener.local_addr().unwrap().port();
+    let closed = transient.local_addr().unwrap().port();
+    let udp = silent.local_addr().unwrap().port();
+    drop(transient);
+    let selection = format!("T:{open},{closed},U:{udp}");
+    let scan = |flags: &[&str]| {
+        let output = Command::new(env!("CARGO_BIN_EXE_port"))
+            .args([
+                "--plain",
+                "-sT",
+                "-sU",
+                "-p",
+                &selection,
+                "--udp-timeout",
+                "50ms",
+            ])
+            .args(flags)
+            .arg("127.0.0.1")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8(output.stdout).unwrap()
+    };
+
+    let directory = tempfile::tempdir().unwrap();
+    let file = directory.path().join("scan.txt");
+    let text = scan(&["-oN", file.to_str().unwrap()]);
+    assert_eq!(text, std::fs::read_to_string(file).unwrap());
+    assert!(text.contains(&format!("{open}/tcp")));
+    assert!(text.contains(&format!("{closed}/tcp")) && text.contains("closed"));
+    assert!(!text.contains(&format!("{udp}/udp")));
+    assert!(text.contains("3/3 ports completed, 1 open."));
+
+    let reasons = scan(&["--reason"]);
+    assert!(reasons.contains("open|filtered") && reasons.contains("no matching reply"));
+    let open_only = scan(&["--open", "--reason"]);
+    assert!(!open_only.contains(&format!("{closed}/tcp")));
+    assert!(!open_only.contains(&format!("{udp}/udp")));
+    let json: Value = serde_json::from_str(&scan(&["--json"])).unwrap();
+    assert_eq!(json["findings"].as_array().unwrap().len(), 3);
+    assert_eq!(json["findings"][2]["state"], "open|filtered");
+}
+
+#[test]
 fn cli_and_api_inventory_use_the_same_results_and_support_cancellation() {
     let binary = env!("CARGO_BIN_EXE_port");
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();

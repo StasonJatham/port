@@ -138,9 +138,9 @@ struct Activity {
     seen: usize,
     open: usize,
     open_tcp: bool,
-    uncertain: usize,
+    closed: usize,
     recent_open: VecDeque<usize>,
-    recent_uncertain: VecDeque<usize>,
+    recent_closed: VecDeque<usize>,
 }
 
 struct View {
@@ -150,7 +150,7 @@ struct View {
     coverage: Coverage,
     open: usize,
     open_tcp: bool,
-    uncertain: usize,
+    closed: usize,
     recent: Vec<Finding>,
 }
 
@@ -165,16 +165,16 @@ impl Activity {
         }
         for (index, row) in report.findings.iter().enumerate().skip(self.seen) {
             let recent = match row.state {
-                PortState::Closed => continue,
                 PortState::Open => {
                     self.open += 1;
                     self.open_tcp |= row.protocol == Protocol::Tcp;
                     &mut self.recent_open
                 }
-                _ => {
-                    self.uncertain += 1;
-                    &mut self.recent_uncertain
+                PortState::Closed => {
+                    self.closed += 1;
+                    &mut self.recent_closed
                 }
+                _ => continue,
             };
             if recent.len() == MAX_ROWS {
                 recent.pop_front();
@@ -186,7 +186,7 @@ impl Activity {
             .recent_open
             .iter()
             .rev()
-            .chain(self.recent_uncertain.iter().rev())
+            .chain(self.recent_closed.iter().rev())
             .take(MAX_ROWS)
             .map(|&index| report.findings[index].clone())
             .collect();
@@ -197,7 +197,7 @@ impl Activity {
             coverage: report.coverage,
             open: self.open,
             open_tcp: self.open_tcp,
-            uncertain: self.uncertain,
+            closed: self.closed,
             recent,
         })
     }
@@ -318,11 +318,8 @@ fn draw(
         Span::styled(format!("{} open", view.open), accent(Color::Green, mono)),
         Span::raw(format!("  ·  {seconds:.1}s")),
     ];
-    if area.width >= 42 && view.uncertain > 0 {
-        stats.push(Span::styled(
-            format!("  ·  {} uncertain", view.uncertain),
-            accent(Color::Yellow, mono),
-        ));
+    if area.width >= 42 && view.closed > 0 {
+        stats.push(Span::raw(format!("  ·  {} closed", view.closed)));
     }
     if area.width >= 56 && !services {
         let in_flight = attempted.saturating_sub(completed);
@@ -338,7 +335,7 @@ fn draw(
 }
 
 fn draw_findings(frame: &mut Frame<'_>, area: Rect, view: &View, mono: bool) {
-    let visible = view.open + view.uncertain;
+    let visible = view.open + view.closed;
     if area.height < 4 {
         if let Some(row) = view.recent.first() {
             let latest = format!(
@@ -399,16 +396,11 @@ fn draw_findings(frame: &mut Frame<'_>, area: Rect, view: &View, mono: bool) {
         let color = if finding.state == PortState::Open {
             Color::Green
         } else {
-            Color::Yellow
-        };
-        let state = match (compact, finding.state) {
-            (true, PortState::OpenFiltered) => "no reply",
-            (true, PortState::Inconclusive) => "unknown",
-            _ => finding.state.label(),
+            Color::Gray
         };
         let mut cells = vec![
             Cell::from(format!("{}/{}", finding.port, finding.protocol.label())),
-            Cell::from(state).style(accent(color, mono)),
+            Cell::from(finding.state.label()).style(accent(color, mono)),
             Cell::from(Text::raw(detail)),
         ];
         if wide_address {
@@ -488,6 +480,14 @@ mod tests {
         report.findings.push(Finding {
             address,
             protocol: Protocol::Tcp,
+            port: 443,
+            state: PortState::Closed,
+            reason: "connection refused",
+            service: None,
+        });
+        report.findings.push(Finding {
+            address,
+            protocol: Protocol::Tcp,
             port: 22,
             state: PortState::Open,
             reason: "connected",
@@ -497,8 +497,8 @@ mod tests {
         let mut activity = Activity::default();
         let initial = activity.observe(&state).unwrap();
         assert_eq!(
-            (initial.open, initial.uncertain, initial.recent.len()),
-            (1, 20, MAX_ROWS)
+            (initial.open, initial.closed, initial.recent.len()),
+            (1, 1, 2)
         );
         assert!(initial.recent[0].service.is_none());
         state.lock().unwrap().findings.last_mut().unwrap().service = Some(Service {
@@ -532,6 +532,8 @@ mod tests {
             if width >= 64 {
                 assert!(screen.contains("▄████") && screen.contains("ssh · 9.6"));
                 assert!(screen.contains("ADDRESS") && screen.contains("18 in flight"));
+                assert!(screen.contains("443/tcp") && screen.contains("1 closed"));
+                assert!(!screen.contains("uncertain"));
             }
             if mono {
                 assert!(buffer.content().iter().all(|cell| cell.fg == Color::Reset));
