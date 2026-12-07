@@ -22,7 +22,7 @@
                     <input id="target" name="target" value="127.0.0.1" placeholder="IP address or hostname" required maxlength="253" autocomplete="off" spellcheck="false">
                 </label>
                 <label for="ports">Ports
-                    <input id="ports" name="ports" placeholder="Common ports" maxlength="4096" autocomplete="off" spellcheck="false">
+                    <input id="ports" name="ports" placeholder="All ports (1–65535)" maxlength="4096" autocomplete="off" spellcheck="false">
                 </label>
                 <label for="protocol">Protocol
                     <select id="protocol" name="protocol">
@@ -52,6 +52,8 @@
                 </dl>
                 <progress id="progress" aria-label="Scan progress" value="0" max="1"></progress>
                 <dl id="resources" class="resources" hidden>
+                    <div><dt>Closed</dt><dd id="closed-count">—</dd></div>
+                    <div><dt>Unconfirmed</dt><dd id="uncertain-count">—</dd></div>
                     <div><dt>Scan rate</dt><dd id="scan-rate">—</dd></div>
                     <div><dt>CPU time</dt><dd id="cpu-time">—</dd></div>
                     <div><dt title="Peak resident memory of the port API process">Peak process RAM</dt><dd id="peak-ram">—</dd></div>
@@ -63,10 +65,14 @@
             <p id="empty" class="empty">Open ports and service details will appear here.</p>
             <div id="findings" class="findings" hidden>
                 <table aria-label="Open ports">
-                    <thead><tr><th scope="col">Port</th><th scope="col">Address</th><th scope="col">Service</th><th scope="col">Version</th><th scope="col">Timing</th></tr></thead>
+                    <thead><tr><th scope="col">Port</th><th scope="col">Address</th><th scope="col">Service</th><th scope="col">Version</th><th scope="col">Timing</th><th scope="col">Details</th></tr></thead>
                     <tbody id="rows"></tbody>
                 </table>
             </div>
+            <section id="host-details" class="host-details" aria-labelledby="host-details-title" hidden>
+                <h3 id="host-details-title">Host diagnostics</h3>
+                <div id="hosts"></div>
+            </section>
         </section>
     </main>
 </body>

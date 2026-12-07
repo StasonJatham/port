@@ -9,12 +9,15 @@ const metrics = byId("metrics");
 const progress = byId("progress");
 const findings = byId("findings");
 const rows = byId("rows");
+const hostDetails = byId("host-details");
+const hosts = byId("hosts");
 const number = new Intl.NumberFormat();
 const decimal = new Intl.NumberFormat(undefined, { maximumFractionDigits: 2 });
 const states = { running: "Scanning…", completed: "Complete", cancelled: "Cancelled", failed: "Failed" };
 let active = null;
 let cancelling = false;
 let renderedFindings = "";
+let renderedHosts = "";
 
 function showStatus(state, label = states[state]) {
     status.dataset.state = state;
@@ -27,7 +30,8 @@ function showError(message = "") {
 }
 
 async function request(path, options) {
-    const response = await fetch(path, { ...options, signal: AbortSignal.timeout(7000) });
+    const wait = options?.method === "POST" ? 62000 : 7000;
+    const response = await fetch(path, { ...options, signal: AbortSignal.timeout(wait) });
     if (!response.ok) {
         const type = response.headers.get("content-type") || "";
         const message = type.includes("application/json") ? (await response.json()).message : await response.text();
@@ -53,6 +57,117 @@ function bytes(value) {
     return `${decimal.format(value)} ${units[unit]}`;
 }
 
+function addText(parent, tag, value) {
+    const element = document.createElement(tag);
+    element.textContent = value;
+    parent.append(element);
+    return element;
+}
+
+function detailList(parent, entries) {
+    const list = document.createElement("dl");
+    list.className = "detail-list";
+    for (const [label, value] of entries) {
+        if (value == null || value === "") continue;
+        const group = document.createElement("div");
+        addText(group, "dt", label);
+        addText(group, "dd", typeof value === "boolean" ? (value ? "Yes" : "No") : value);
+        list.append(group);
+    }
+    if (list.childElementCount) parent.append(list);
+}
+
+function addPortDetails(body, row, finding, timing, key, expanded, index) {
+    const service = finding.service;
+    const fingerprint = service?.fingerprint;
+    const detail = document.createElement("tr");
+    detail.className = "detail-row";
+    detail.id = `port-details-${index}`;
+    const button = addText(row.insertCell(), "button", "Details");
+    button.type = "button";
+    button.className = "detail-toggle";
+    button.dataset.endpoint = key;
+    button.setAttribute("aria-controls", detail.id);
+    button.setAttribute("aria-label", `Details for ${finding.port}/${finding.protocol} on ${finding.address}`);
+    const setExpanded = open => {
+        detail.hidden = !open;
+        button.setAttribute("aria-expanded", String(open));
+    };
+    setExpanded(expanded);
+    button.addEventListener("click", () => setExpanded(detail.hidden));
+
+    const cell = detail.insertCell();
+    cell.colSpan = row.cells.length;
+    detailList(cell, [
+        ["State", finding.state],
+        ["Probe result", finding.reason],
+        ["Attempts", timing?.attempts],
+        ["Service", service?.name],
+        ["Identification", service?.confidence],
+        ["Evidence", service?.evidence],
+        ["Server header", fingerprint?.http_server],
+        ["Page title", fingerprint?.http_title],
+        ["Fingerprint info", fingerprint?.info],
+        ["Hostname", fingerprint?.hostname],
+        ["Service OS", fingerprint?.os],
+        ["Device", fingerprint?.device],
+        ["CPEs", fingerprint?.cpes?.join("\n")],
+    ]);
+    for (const [name, script] of Object.entries(fingerprint?.scripts ?? {})) {
+        addText(cell, "h4", name).className = "detail-heading";
+        detailList(cell, [
+            ["HTTP status", script.status],
+            ["Title", script.title],
+            ["Redirect", script.redirect_url],
+            ["Output", script.text],
+            ["Error", script.error],
+        ]);
+    }
+    body.append(row, detail);
+}
+
+function renderHosts(diagnostics = []) {
+    hostDetails.hidden = diagnostics.length === 0;
+    const snapshot = JSON.stringify(diagnostics);
+    if (snapshot === renderedHosts) return;
+    renderedHosts = snapshot;
+    const expanded = new Set(Array.from(hosts.querySelectorAll("details[open]"), node => node.dataset.address));
+    const body = document.createDocumentFragment();
+    for (const { address, os, nmap_os_reference: reference, tcp_fingerprint: tcp, route } of diagnostics) {
+        const panel = document.createElement("details");
+        panel.dataset.address = address;
+        panel.open = expanded.has(address);
+        addText(panel, "summary", address);
+        detailList(panel, [
+            ["OS inference", os?.family],
+            ["OS evidence", os?.evidence],
+            ["Nmap reference family", reference?.family],
+            ["Reference vendors", reference?.vendors?.join(", ")],
+            ["Reference device types", reference?.device_types?.join(", ")],
+            ["TCP sample port", tcp?.port],
+            ["TCP send MSS", tcp ? `${tcp.send_mss} B` : null],
+            ["TCP timestamps", tcp?.timestamps],
+            ["TCP SACK", tcp?.sack],
+            ["TCP window scale", tcp?.window_scale],
+        ]);
+        if (route) {
+            addText(panel, "h4", "Route").className = "detail-heading";
+            if (route.notice) addText(panel, "p", route.notice);
+            if (route.hops.length) {
+                const hops = document.createElement("ol");
+                hops.className = "route-hops";
+                for (const hop of route.hops) {
+                    const rtt = hop.rtt_ms == null ? "" : ` · ${decimal.format(hop.rtt_ms)} ms`;
+                    addText(hops, "li", `${hop.address ?? "No reply"}${rtt}`).value = hop.number;
+                }
+                panel.append(hops);
+            }
+        }
+        body.append(panel);
+    }
+    hosts.replaceChildren(body);
+}
+
 function render({ report, stats, port_timings = [] }) {
     const open = report.findings.filter(finding => finding.state === "open");
     const { completed, total } = report.coverage;
@@ -66,6 +181,8 @@ function render({ report, stats, port_timings = [] }) {
     const phases = byId("phases");
     phases.hidden = true;
     if (stats) {
+        byId("closed-count").textContent = number.format(stats.outcomes.closed);
+        byId("uncertain-count").textContent = number.format(stats.outcomes.uncertain);
         byId("scan-rate").textContent = `${number.format(Math.round(stats.discovery_ports_per_second))} ports/s`;
         byId("cpu-time").textContent = duration(stats.process_cpu_us);
         byId("peak-ram").textContent = stats.process_peak_rss_bytes == null ? "—" : bytes(stats.process_peak_rss_bytes);
@@ -85,24 +202,30 @@ function render({ report, stats, port_timings = [] }) {
     findings.hidden = open.length === 0;
     empty.hidden = open.length !== 0;
     empty.textContent = report.status === "running" ? "Waiting for open ports…" : "No open ports confirmed.";
+    renderHosts(report.host_diagnostics);
 
     const snapshot = JSON.stringify([open, port_timings]);
     if (snapshot === renderedFindings) return;
     renderedFindings = snapshot;
     const timings = new Map(port_timings.map(timing => [`${timing.protocol}/${timing.endpoint}`, timing]));
+    const expanded = new Set(Array.from(rows.querySelectorAll('[aria-expanded="true"]'), node => node.dataset.endpoint));
     const body = document.createDocumentFragment();
-    for (const finding of open) {
+    for (const [index, finding] of open.entries()) {
         const row = document.createElement("tr");
         const service = finding.service;
         const values = [
             `${finding.port}/${finding.protocol}`,
             finding.address,
-            service?.product || service?.name || "—",
+            service?.product || service?.name || "Unidentified",
             service?.version || "—",
         ];
         for (const value of values) row.insertCell().textContent = value;
+        if (service?.fingerprint?.http_server) {
+            addText(row.cells[2], "small", `Server: ${service.fingerprint.http_server}`).className = "service-header";
+        }
         const address = finding.address.includes(":") ? `[${finding.address}]` : finding.address;
-        const timing = timings.get(`${finding.protocol}/${address}:${finding.port}`);
+        const key = `${finding.protocol}/${address}:${finding.port}`;
+        const timing = timings.get(key);
         const cell = row.insertCell();
         cell.className = "port-timing";
         cell.textContent = duration(timing?.discovery_us);
@@ -114,7 +237,7 @@ function render({ report, stats, port_timings = [] }) {
                 cell.append(serviceTime);
             }
         }
-        body.append(row);
+        addPortDetails(body, row, finding, timing, key, expanded.has(key), index);
     }
     rows.replaceChildren(body);
 }
@@ -150,15 +273,19 @@ form.addEventListener("submit", async event => {
         byId("target").focus();
         return;
     }
-    const flags = ["-sV", "--open"];
+    const flags = ["-A", "--version-all", "--open"];
     if (protocol !== "udp") flags.push("-sT");
     if (protocol !== "tcp") flags.push("-sU");
     if (target.includes(":")) flags.push("-6");
     if (ports) flags.push("-p", ports);
+    else flags.push("-p-");
 
     fields.disabled = true;
     showError();
-    metrics.hidden = findings.hidden = true;
+    metrics.hidden = findings.hidden = hostDetails.hidden = true;
+    rows.replaceChildren();
+    hosts.replaceChildren();
+    renderedFindings = renderedHosts = "";
     empty.hidden = false;
     empty.textContent = "Submitting scan…";
     showStatus("running", "Starting…");

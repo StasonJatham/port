@@ -150,13 +150,19 @@ async fn job(State(app): State<App>, Path(id): Path<Uuid>, method: Method) -> Re
 }
 
 async fn forward(app: App, method: Method, path: &str, body: Body) -> Response {
+    let response_timeout = if method == Method::POST { 60 } else { 5 };
     let request = Request::builder()
         .method(method)
         .uri(format!("http://{}{}", app.api, path))
         .header(header::CONTENT_TYPE, "application/json")
         .body(body)
         .expect("a loopback address and a fixed API route form a valid request");
-    match timeout(Duration::from_secs(5), app.client.request(request)).await {
+    match timeout(
+        Duration::from_secs(response_timeout),
+        app.client.request(request),
+    )
+    .await
+    {
         Ok(Ok(response)) => {
             let (mut parts, body) = response.into_parts();
             let mut response = (parts.status, Body::new(body)).into_response();
