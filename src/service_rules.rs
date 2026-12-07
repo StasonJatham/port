@@ -2,11 +2,11 @@ use crate::options::{Options, select};
 use crate::report::{Confidence, Service, ServiceFingerprint};
 use regex::bytes::{Regex, RegexBuilder, RegexSet, RegexSetBuilder};
 use regex_automata::{nfa::thompson, util::syntax};
-use std::fs::{self, File};
+use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 mod import;
 mod pattern;
@@ -26,6 +26,10 @@ const MAX_INDEX_CACHE_BYTES: usize = 256 * 1024;
 const MAX_TEMPLATE_BYTES: usize = 128;
 const MAX_GREETING_BYTES: usize = 512;
 const MAX_PASSIVE_WAIT_MS: u32 = 1_000;
+const CACHE_AGE: Duration = Duration::from_secs(7 * 24 * 60 * 60);
+const REFRESH_RETRY: Duration = Duration::from_secs(5 * 60);
+const SCAN_REFRESH_TIMEOUT: Duration = Duration::from_secs(5);
+const UPDATE_TIMEOUT: Duration = Duration::from_secs(30);
 
 #[derive(Debug)]
 pub(crate) struct RuleSet {
@@ -138,31 +142,52 @@ impl Options {
             .is_some_and(|rules| self.tcp.iter().any(|&port| rules.excludes(port)))
     }
 
-    pub fn load_fingerprints(&mut self) -> io::Result<()> {
-        if self.version
-            && let Some(cache) = Self::service_match_cache()
-        {
-            match RuleSet::refresh(&cache, None) {
-                Ok(rules) => self.service_rules = Some(rules),
-                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-                Err(error) => return Err(error),
-            }
-        }
-        Ok(())
-    }
-
     pub fn update_fingerprints() -> io::Result<(usize, usize)> {
         let cache = Self::service_match_cache()
             .ok_or_else(|| invalid("could not find the fingerprint cache directory"))?;
-        import::update(&cache)
+        let lock = refresh_lock(&cache)?;
+        mark_attempt(&lock)?;
+        import::update(&cache, UPDATE_TIMEOUT).map(|(_, counts)| counts)
     }
 }
 
-fn persist_rules(cache: &Path, source: &str) -> io::Result<()> {
-    let parent = cache
+fn cache_directory(cache: &Path) -> &Path {
+    cache
         .parent()
         .filter(|path| !path.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
+        .unwrap_or_else(|| Path::new("."))
+}
+
+fn refresh_lock(cache: &Path) -> io::Result<File> {
+    fs::create_dir_all(cache_directory(cache))?;
+    let lock = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(cache.with_extension("lock"))?;
+    lock.lock()?;
+    Ok(lock)
+}
+
+fn mark_attempt(lock: &File) -> io::Result<()> {
+    lock.set_len(1)?;
+    lock.set_modified(SystemTime::now())
+}
+
+fn is_recent(metadata: &fs::Metadata, max_age: Duration) -> bool {
+    metadata
+        .modified()
+        .is_ok_and(|modified| modified.elapsed().unwrap_or_default() < max_age)
+}
+
+fn cache_recent(path: &Path) -> bool {
+    path.metadata()
+        .is_ok_and(|metadata| is_recent(&metadata, CACHE_AGE))
+}
+
+fn persist_rules(cache: &Path, source: &str) -> io::Result<()> {
+    let parent = cache_directory(cache);
     fs::create_dir_all(parent)?;
     let mut file = tempfile::NamedTempFile::new_in(parent)?;
     file.write_all(source.as_bytes())?;
@@ -196,6 +221,37 @@ impl RuleSet {
     }
 
     pub(crate) fn refresh(path: &Path, previous: Option<&Arc<Self>>) -> io::Result<Arc<Self>> {
+        Self::refresh_with(path, previous, |path| {
+            import::update(path, SCAN_REFRESH_TIMEOUT).map(|(rules, _)| rules)
+        })
+    }
+
+    fn refresh_with(
+        path: &Path,
+        previous: Option<&Arc<Self>>,
+        download: impl FnOnce(&Path) -> io::Result<Self>,
+    ) -> io::Result<Arc<Self>> {
+        if cache_recent(path) {
+            return Self::cached(path, previous);
+        }
+
+        let updated = (|| {
+            let lock = refresh_lock(path)?;
+            let attempt = lock.metadata()?;
+            if cache_recent(path) || (attempt.len() > 0 && is_recent(&attempt, REFRESH_RETRY)) {
+                return Ok(None);
+            }
+            mark_attempt(&lock)?;
+            download(path).map(Some)
+        })();
+        match updated {
+            Ok(Some(rules)) => Ok(Arc::new(rules)),
+            Ok(None) => Self::cached(path, previous),
+            Err(error) => Self::cached(path, previous).or(Err(error)),
+        }
+    }
+
+    fn cached(path: &Path, previous: Option<&Arc<Self>>) -> io::Result<Arc<Self>> {
         let source = read_source(path, MAX_FILE_BYTES, "service match rules exceed 1 MiB")?;
         if let Some(previous) = previous.filter(|previous| previous.source == source) {
             return Ok(Arc::clone(previous));
@@ -748,5 +804,49 @@ mod tests {
         import::install(second, &cache).unwrap();
         let rules = RuleSet::read(&cache).unwrap();
         assert_eq!(rules.source, second);
+    }
+
+    #[test]
+    fn refresh_downloads_missing_or_expired_rules_and_keeps_good_data_after_failure() {
+        let directory = tempfile::tempdir().unwrap();
+        let cache = directory.path().join("service-matches");
+        let original = "Probe TCP NULL q||\nmatch original m|^fixture|\n";
+        let revised = "Probe TCP NULL q||\nmatch revised m|^fixture|\n";
+        let first = RuleSet::refresh_with(&cache, None, |path| {
+            import::install(original, path).map(|(rules, _)| rules)
+        })
+        .unwrap();
+        let fresh =
+            RuleSet::refresh_with(&cache, Some(&first), |_| panic!("fresh cache downloaded"))
+                .unwrap();
+        assert!(Arc::ptr_eq(&first, &fresh));
+
+        File::open(&cache)
+            .unwrap()
+            .set_modified(SystemTime::now() - CACHE_AGE - Duration::from_secs(1))
+            .unwrap();
+        let attempt = File::open(cache.with_extension("lock")).unwrap();
+        attempt
+            .set_modified(SystemTime::now() - REFRESH_RETRY - Duration::from_secs(1))
+            .unwrap();
+        let stale =
+            RuleSet::refresh_with(&cache, Some(&first), |_| Err(io::Error::other("offline")))
+                .unwrap();
+        assert!(Arc::ptr_eq(&first, &stale));
+        assert_eq!(fs::read_to_string(&cache).unwrap(), original);
+        RuleSet::refresh_with(&cache, Some(&first), |_| {
+            panic!("retry backoff was ignored")
+        })
+        .unwrap();
+
+        attempt
+            .set_modified(SystemTime::now() - REFRESH_RETRY - Duration::from_secs(1))
+            .unwrap();
+        let updated = RuleSet::refresh_with(&cache, Some(&first), |path| {
+            import::install(revised, path).map(|(rules, _)| rules)
+        })
+        .unwrap();
+        assert_eq!(first.identify_tcp(b"fixture").unwrap().name, "original");
+        assert_eq!(updated.identify_tcp(b"fixture").unwrap().name, "revised");
     }
 }

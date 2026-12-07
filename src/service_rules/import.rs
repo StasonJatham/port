@@ -12,14 +12,14 @@ use ureq::tls::TlsConfig;
 const SERVICE_PROBES_URL: &str =
     "https://raw.githubusercontent.com/nmap/nmap/master/nmap-service-probes";
 
-pub(super) fn update(cache: &Path) -> io::Result<(usize, usize)> {
+pub(super) fn update(cache: &Path, timeout: Duration) -> io::Result<(RuleSet, (usize, usize))> {
     #[allow(deprecated)]
     let provider = rustls::crypto::ring::default_provider();
     let tls = TlsConfig::builder()
         .unversioned_rustls_crypto_provider(Arc::new(provider))
         .build();
     let agent = ureq::Agent::config_builder()
-        .timeout_global(Some(Duration::from_secs(30)))
+        .timeout_global(Some(timeout))
         .max_redirects(0)
         .tls_config(tls)
         .build()
@@ -44,11 +44,11 @@ fn download_error(error: impl std::fmt::Display) -> io::Error {
     io::Error::other(format!("could not download Nmap fingerprints: {error}"))
 }
 
-pub(super) fn install(source: &str, cache: &Path) -> io::Result<(usize, usize)> {
+pub(super) fn install(source: &str, cache: &Path) -> io::Result<(RuleSet, (usize, usize))> {
     let (source, imported, unsupported) = passive_rules(source)?;
     let rules = RuleSet::parse(source)?;
     persist_rules(cache, &rules.source)?;
-    Ok((imported, unsupported))
+    Ok((rules, (imported, unsupported)))
 }
 
 enum Section {

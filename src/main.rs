@@ -164,8 +164,7 @@ async fn scan_command(args: &[OsString]) -> io::Result<ExitCode> {
             .json_file
             .as_ref()
             .is_some_and(|p| p.as_os_str() == "-");
-    let mut options = options::Options::parse(&command.flags).map_err(invalid)?;
-    options.load_fingerprints()?;
+    let options = options::Options::parse(&command.flags).map_err(invalid)?;
     let request = scan::resolve(&command.target, options)
         .await
         .map_err(invalid)?;

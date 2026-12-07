@@ -159,15 +159,19 @@ impl Inventory {
             } else {
                 self.next_report
             };
-            self.slots
-                .iter()
-                .flatten()
-                .map(|connection| connection.deadline)
-                .min()
-                .unwrap_or(self.next_report)
-                .min(self.next_report)
-                .min(next_attempt)
-                .saturating_duration_since(now)
+            if next_attempt <= now {
+                Duration::ZERO
+            } else {
+                self.slots
+                    .iter()
+                    .flatten()
+                    .map(|connection| connection.deadline)
+                    .min()
+                    .unwrap_or(self.next_report)
+                    .min(self.next_report)
+                    .min(next_attempt)
+                    .saturating_duration_since(now)
+            }
         } else {
             Duration::ZERO
         };
@@ -199,6 +203,9 @@ impl Inventory {
             }
             self.slots[index] = None;
             self.free.push(index);
+        }
+        if self.free.len() == self.slots.len() {
+            return Ok(!self.has_endpoints());
         }
         let now = Instant::now();
         for (index, slot) in self.slots.iter_mut().enumerate() {

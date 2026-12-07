@@ -30,7 +30,7 @@ port --details -p http,https -oJ inventory.json 127.0.0.1
 | --- | --- |
 | Select ports | `-p` accepts numbers, ranges, and common service names. Quote wildcards such as `-p 'http*'` to match built-in names with `*` or `?`. Use `-p '[-1024]'` for named ports through 1,024. A `T:` or `U:` selector applies until the next selector. `-p-` checks all 65,535 ports on the selected protocols. `--exclude-ports` uses the same selection syntax. The defaults are 34 TCP and 12 UDP ports. |
 | Select transport | `-sT` uses unprivileged TCP connect and is the default. `-sU` selects UDP. Pass both to scan both protocols. `-6` selects IPv6. `-n` and `-Pn` are accepted since reverse DNS and host discovery are already disabled. |
-| Identify services | `-sV` and `--details` match unsolicited TCP greetings against the shared fingerprint cache. Initialize it with `port -update`. `--allports` overrides service exclusions in the loaded rule file. UDP reports discovery states. |
+| Identify services | `-sV` and `--details` match unsolicited TCP greetings against the shared fingerprint cache. Version scans populate the cache on first use and refresh it after seven days. `--allports` overrides service exclusions in the loaded rule file. UDP reports discovery states. |
 | Add host context | `-O` reports OS metadata from observed matches and, where available, a kernel TCP fingerprint. `--traceroute` uses the operating system's route utility. `-A` combines passive matching, OS diagnostics, and traceroute. |
 | Control scan timing | `--tcp-timeout` and `--udp-timeout` take a duration in `ms`, `s`, or `m`, with bare numbers in milliseconds. Defaults are 500 ms TCP and 300 ms UDP per attempt. `--max-retries` retries timed-out discovery probes. `--max-rate` caps discovery starts per second across both protocols. |
 | Read and save results | `--json` writes JSON to stdout. `-oJ <file>` writes JSON and `-oN <file>` writes native text. `--open` restricts the report to confirmed open ports. `--plain` disables the live terminal view. |
@@ -39,7 +39,7 @@ For automation, check the exit code and `status` and compare `coverage.completed
 
 ### Passive service match files
 
-Run `port -update` to fetch the upstream Nmap service-probe database and atomically replace the shared cache with supported passive TCP NULL rules. The command reports unsupported rules. Discovery works before the cache is initialized. Version scans require its rules and leave unmatched services unidentified. Use `PORT_CACHE_DIR` to relocate the cache.
+Run `port -update` to force an immediate refresh of the shared cache. The updater reports unsupported rules and keeps the previous cache if fetching or validation fails. Automatic retries wait five minutes after a failed attempt. Version scans leave unmatched services unidentified. Use `PORT_CACHE_DIR` to relocate the cache.
 
 Matching reads up to 512 unsolicited bytes per eligible TCP port and uses the imported rule order. The default wait is 150 ms. Imported timing directives apply within a one-second limit. Hard matches supply observed evidence and soft matches supply hints. Product, version, OS, and CPE metadata come from the matching rule. [Nmap service probe format](https://nmap.org/book/vscan-fileformat.html)
 

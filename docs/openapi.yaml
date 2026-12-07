@@ -5,7 +5,7 @@ info:
   description: |
     Local API for authorized inventory of a single allowlisted target.
     Bind to loopback and pin the validated addresses for the duration of a scan.
-    Version scans use the local passive TCP fingerprint cache. Cache updates apply to new jobs.
+    Version scans fetch passive TCP fingerprints on first use and refresh the local cache after seven days. Cache updates apply to new jobs.
 servers:
   - url: http://127.0.0.1:8080
     description: Example loopback listener
@@ -70,7 +70,11 @@ paths:
               schema:
                 $ref: '#/components/schemas/Error'
         '503':
-          $ref: '#/components/responses/ShuttingDown'
+          description: The server is shutting down or valid fingerprints are temporarily unavailable.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
   /v1/scans/{id}:
     parameters:
       - name: id
@@ -159,7 +163,7 @@ components:
           description: |
             Individual CLI tokens. Supported scan options include `-p`, `-p-`,
             `--exclude-ports`, `-sT`, `-sU`, `-6`, `-sV`, `--details`, and `--open`.
-            Version scans require the local passive fingerprint cache. New jobs read the current cache.
+            Version scans fetch and refresh passive fingerprints through a shared local cache. New jobs read the current rules.
             Port selections accept `*` and `?` in built-in service names and bracketed service ranges such as `[1-1024]`.
             `--allports` overrides exclusions from the service match rules.
             `--tcp-timeout`, `--udp-timeout`, `--max-retries`, and `--max-rate`

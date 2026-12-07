@@ -215,7 +215,7 @@ impl FingerprintCache {
         .map_err(|error: io::Error| match error.kind() {
             io::ErrorKind::NotFound => fingerprints_required(),
             _ => ApiError(
-                StatusCode::BAD_REQUEST,
+                StatusCode::SERVICE_UNAVAILABLE,
                 format!("Cannot load the service fingerprint cache ({error}). Run port -update."),
             ),
         })
@@ -224,7 +224,7 @@ impl FingerprintCache {
 
 fn fingerprints_required() -> ApiError {
     ApiError(
-        StatusCode::BAD_REQUEST,
+        StatusCode::SERVICE_UNAVAILABLE,
         "Version scans require a service fingerprint cache. Run port -update.".into(),
     )
 }
@@ -332,12 +332,9 @@ async fn submit(
         };
         ApiError(status, error.body_text())
     })?;
-    let mut options = Options::parse(&body.flags)
+    let options = Options::parse(&body.flags)
         .map_err(|message| ApiError(StatusCode::BAD_REQUEST, message))?;
-    if options.version {
-        options.service_rules = Some(api.fingerprints.rules().await?);
-    }
-    let request = scan::resolve(&body.target, options)
+    let mut request = scan::resolve_target(&body.target, options)
         .await
         .map_err(|message| ApiError(StatusCode::BAD_REQUEST, message))?;
     if request.addresses.is_empty()
@@ -351,6 +348,10 @@ async fn submit(
             "The target is outside the configured IP allowlist".into(),
         ));
     }
+    if request.options.version {
+        request.options.service_rules = Some(api.fingerprints.rules().await?);
+    }
+    scan::normalize_options(&mut request.options);
 
     let mut jobs = lock(&api.jobs);
     let (job, status) = jobs.reserve(request, &api.shutdown)?;
@@ -413,12 +414,6 @@ mod tests {
             path: Some(path.clone()),
             previous: Arc::new(AsyncMutex::new(None)),
         };
-        assert!(matches!(
-            cache.rules().await,
-            Err(ApiError(StatusCode::BAD_REQUEST, message))
-                if message.contains("port -update")
-        ));
-
         std::fs::write(&path, "match original m|^fixture|\n").unwrap();
         let initial = cache.rules().await.unwrap();
         assert!(Arc::ptr_eq(&initial, &cache.rules().await.unwrap()));

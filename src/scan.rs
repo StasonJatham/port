@@ -21,10 +21,22 @@ pub use crate::request::ScanRequest;
 
 const MISSING_FINGERPRINTS: &str = "Service fingerprints are required. Run port -update.";
 
-pub async fn resolve(input: &str, mut options: Options) -> Result<ScanRequest, String> {
-    if options.version && options.service_rules.is_none() {
-        return Err(MISSING_FINGERPRINTS.into());
+pub async fn resolve(input: &str, options: Options) -> Result<ScanRequest, String> {
+    let mut request = resolve_target(input, options).await?;
+    if request.options.version && request.options.service_rules.is_none() {
+        let path = Options::service_match_cache().ok_or(MISSING_FINGERPRINTS)?;
+        request.options.service_rules = Some(
+            tokio::task::spawn_blocking(move || RuleSet::refresh(&path, None))
+                .await
+                .map_err(|error| error.to_string())?
+                .map_err(|error| format!("{MISSING_FINGERPRINTS} {error}"))?,
+        );
     }
+    normalize_options(&mut request.options);
+    Ok(request)
+}
+
+pub(crate) async fn resolve_target(input: &str, options: Options) -> Result<ScanRequest, String> {
     let literal = input.parse::<IpAddr>().ok();
     let target = match literal {
         Some(ip) => ip.to_string(),
@@ -58,14 +70,17 @@ pub async fn resolve(input: &str, mut options: Options) -> Result<ScanRequest, S
     }) {
         return Err("target must be a unicast address in its native IP family".into());
     }
-    if options.all_service_ports && !options.has_service_exclusions() {
-        options.all_service_ports = false;
-    }
     Ok(ScanRequest {
         target,
         addresses,
         options,
     })
+}
+
+pub(crate) fn normalize_options(options: &mut Options) {
+    if options.all_service_ports && !options.has_service_exclusions() {
+        options.all_service_ports = false;
+    }
 }
 
 fn hostname(value: &str) -> Result<String, String> {

@@ -83,6 +83,14 @@ Masscan 1.3.9-integration passed its self-test. A one-port run on `lo0` failed w
 
 ## Performance history
 
+After the automatic cache refresh change, five full-range loopback rounds compared the smaller TCP polling path, its preceding build, and RustScan 2.4.1 on Apple M4. All 15 runs matched the reference open set. Both `port` builds completed all 65,535 probes per run.
+
+| Scanner | Median wall | p95 wall | Median CPU | Median peak RSS |
+| --- | ---: | ---: | ---: | ---: |
+| `port` | 0.763 s | 0.873 s | 0.755 s | 3.09 MiB |
+| `port` before the polling change | 0.771 s | 1.157 s | 0.747 s | 3.08 MiB |
+| RustScan | 0.808 s | 0.818 s | 0.790 s | 4.73 MiB |
+
 The built-in HTTPS updater increased release size from 3.50 MB to 5.31 MB. Across 21 paired `--version` launches on Apple M4, median wall time went from 2.49 ms to 2.60 ms and peak RSS from 2.00 MiB to 2.05 MiB.
 
 After removal of the legacy detectors, an Apple M4 compared the release with `70c39c2`. The builds imported byte-identical sets of 3,964 Nmap 7.993 rules and produced the same OpenSSH fingerprint on loopback. The executable shrank from 4,189,264 to 3,497,264 bytes.
