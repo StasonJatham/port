@@ -34,18 +34,16 @@ The full release with the Mio TCP engine at `1c9fc7c` ran against RustScan 2.4.1
 
 ## TCP inventory with service versions and HTTP headers
 
-The Apple M4 fixture requested 128 loopback TCP ports. One listener sent a fixed OpenSSH greeting, one served HTTP with a known `Server` header and page title, and the other 126 ports were reserved without listeners. Both discovery tools used a 500 ms timeout, one attempt, and a 512-socket budget. RustScan 2.4.1 launched Nmap 7.993 on the ports it found through its built-in follow-up. The comparison pipeline ran `port` discovery and gave its open set to the same Nmap executable. Both pipelines then imported the saved report as JSON. [RustScan's Nmap launcher](https://github.com/bee-san/RustScan/blob/b46f982b9ba5cee8feb79cfca2208f1809f31fd8/src/scripts/mod.rs#L89-L96)
+The Apple M4 fixture included an OpenSSH greeting, an HTTP service with a known `Server` header and page title, and 126 reserved ports without listeners. Both scanners requested the full TCP range and excluded other listeners identified by an independent loopback pass. Discovery used a 500 ms timeout, one attempt, and a 512-socket budget. The fixture's two open ports were verified before and after the benchmark. [RustScan's Nmap launcher](https://github.com/bee-san/RustScan/blob/b46f982b9ba5cee8feb79cfca2208f1809f31fd8/src/scripts/mod.rs#L89-L96)
 
-The Nmap runs used TCP connect, skipped DNS and host discovery, and used `-sV --version-light` with `http-server-header` and `http-title`. The harness checked both open ports, the OpenSSH product and version, CPEs, active HTTP identification, the exact header and title, and preservation of those fields in JSON. Wall time includes process startup and JSON output. CPU time includes child processes. Peak RSS is the largest process peak in each run, measured by macOS, with Nmap counted in both pipelines. [Nmap version detection](https://nmap.org/book/man-version-detection.html) · [HTTP Server header](https://nmap.org/nsedoc/scripts/http-server-header.html)
+Native `port -sV` used the cached Nmap rules and wrote its own JSON. RustScan 2.4.1 launched Nmap 7.993 on the discovered ports. Nmap used TCP connect, skipped DNS and host discovery, and ran standard version detection with `http-server-header` and `http-title`. Wall time includes startup and report output. CPU includes child processes. Peak RSS is the largest process peak in each run, measured by macOS. [Nmap version detection](https://nmap.org/book/man-version-detection.html) · [HTTP Server header](https://nmap.org/nsedoc/scripts/http-server-header.html)
 
-| Discovery and service pipeline | Median wall | p95 wall | Median CPU | Median peak RSS | Exact findings |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| RustScan → Nmap → JSON import | 6.689 s | 6.692 s | 0.171 s | 177.36 MiB | 9/9 |
-| `port` → Nmap → JSON import | 6.671 s | 6.687 s | 0.154 s | 177.34 MiB | 9/9 |
+Each of the nine pairs scanned 65,527 ports. Both tools found the exact open set, OpenSSH product and version, and a service CPE. Nmap also identified the HTTP service and returned the expected server header and page title. The timing comparison covers each tool's actual output. In seven additional full-range discovery pairs, `port` and RustScan both found the exact open set and took 0.765 s and 0.817 s at the median, with 3.11 MiB and 4.73 MiB peak RSS respectively.
 
-RustScan with its usual Nmap follow-up, measured through the saved XML report, had a 6.683 s median. The discovery engine swap moved the end-to-end median by 18 ms. An earlier nine-round run had the two pipelines 8 ms apart in the opposite order. Nmap accounted for about 6.16 s of the `port` pipeline and essentially all of its peak RSS.
-
-The Nmap runs were external benchmark stages. Native `port -sV` found both open ports and identified the OpenSSH version and CPE through the shared passive fingerprint cache. The HTTP service, header, and title required the Nmap follow-up. The native CLI and API share the passive matcher.
+| Scanner | Median wall | p95 wall | Median CPU | Median peak RSS |
+| --- | ---: | ---: | ---: | ---: |
+| Native `port -sV` | 2.243 s | 2.281 s | 0.808 s | 36.03 MiB |
+| RustScan with Nmap follow-up | 7.414 s | 7.449 s | 0.971 s | 179.98 MiB |
 
 ### Native passive fingerprint performance
 
@@ -57,6 +55,13 @@ The native runs used a warm cache with 3,964 rules imported from Nmap 7.993. Cac
 | Same fixture with 32 additional silent listeners, wider service concurrency | 7 | 3.628 → 1.621 s | 0.117 → 0.115 s | 45.22 → 44.31 MiB |
 
 Both comparisons used `853fea9` as the baseline. The crowded fixture exercised the wider fan-out before the final fingerprint parser change. The mixed fixture used the final build and spent about 1.5 s waiting for discovery and greeting deadlines, so most of the CPU saving did not translate directly into wall time.
+
+The release candidate uses a forward NFA for overlapping fingerprint matches. The index resolves matching rule IDs, then uses the existing capture matcher to extract the fields of the selected rule. Nine paired runs on each 128-port workload compared the new index with `fca72f6`. The unrecognized greetings were 512 bytes each. The runs preserved every finding, including the absence of a match for the unrecognized greetings.
+
+| Native workload | Median wall before → after | Median CPU before → after | Median peak RSS before → after |
+| --- | ---: | ---: | ---: |
+| 32 OpenSSH greetings | 0.615 → 0.612 s | 0.110 → 0.108 s | 41.98 → 35.58 MiB |
+| 32 unrecognized greetings alongside OpenSSH and HTTP | 1.580 → 1.573 s | 0.211 → 0.209 s | 41.73 → 35.41 MiB |
 
 ## Routed TCP comparison
 

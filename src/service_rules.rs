@@ -22,7 +22,6 @@ const INDEX_BATCH_RULES: usize = 256;
 const MAX_LINE_BYTES: usize = 4096;
 const MAX_REGEX_BYTES: usize = 128 * 1024;
 const MAX_INDEX_BYTES: usize = 4 * 1024 * 1024;
-const MAX_INDEX_CACHE_BYTES: usize = 256 * 1024;
 const MAX_TEMPLATE_BYTES: usize = 128;
 const MAX_GREETING_BYTES: usize = 512;
 const MAX_PASSIVE_WAIT_MS: u32 = 1_000;
@@ -338,9 +337,10 @@ impl RuleSet {
                     .utf8_empty(false)
                     .which_captures(thompson::WhichCaptures::None)
                     .nfa_size_limit(Some(MAX_INDEX_BYTES))
-                    .hybrid_cache_capacity(MAX_INDEX_CACHE_BYTES)
+                    .hybrid(false)
                     .dfa(false)
-                    .onepass(false),
+                    .onepass(false)
+                    .backtrack(false),
             );
             rules
                 .chunks(INDEX_BATCH_RULES)

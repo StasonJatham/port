@@ -75,7 +75,7 @@ These Apple M4 measurements cover discovery and service identification. [Methods
 
 ### Service versions and HTTP headers
 
-RustScan with its Nmap follow-up and `port` discovery followed by the same Nmap run took 6.689 s and 6.671 s respectively, including JSON import. Both returned the same versions, fingerprints, and HTTP details. Native `port -sV` identified OpenSSH passively. HTTP headers and page titles came from the external Nmap follow-up. [Service benchmark](docs/BENCHMARKS.md#tcp-inventory-with-service-versions-and-http-headers)
+Native `port -sV` finished in 2.243 s and found the OpenSSH version and service CPE. RustScan with its Nmap follow-up finished in 7.414 s and also returned the HTTP server header and page title. Both found the exact open set across nine rounds of 65,527 loopback ports. [Service benchmark](docs/BENCHMARKS.md#tcp-inventory-with-service-versions-and-http-headers)
 
 ### Full-range loopback TCP
 
