@@ -39,7 +39,7 @@ port -sC --http-ports 8080 -p 8080 --json 127.0.0.1
 
 `--details` and `-sV` match passive TCP fingerprints and use upstream HTTP, HTTPS, and Redis probes. For web services on nonstandard ports, pass `--http-ports` or `--https-ports` with the selected TCP ports. UDP inventory uses upstream DNS, NTP, SIP, CoAP, rpcbind, XDMCP, and OpenAFS probes on their supported ports. The executable fetches rules on first use and refreshes them after seven days. Run `port -update` to refresh an older cache. [Nmap probe data](https://github.com/nmap/nmap/blob/master/nmap-service-probes)
 
-Version detection defaults to intensity 9 (`--version-all`) for the reviewed TCP queries. It prioritizes probes registered for each open port, then tries other probes by rarity. `--version-light` and `--version-intensity` adjust that rarity limit. Unidentified open TCP and UDP endpoints can receive a service-name hint from the full cached upstream catalog. Product versions come from observed fingerprint matches. [Nmap probe selection](https://nmap.org/book/vscan-fileformat.html)
+Version detection defaults to intensity 9 (`--version-all`) for the reviewed TCP queries. It prioritizes probes registered for each open port, then tries other probes by rarity. `--version-light` and `--version-intensity` adjust that rarity limit. An upstream `softmatch` can identify a service from its response while leaving its exact version unknown. Unidentified open TCP and UDP endpoints can receive a service-name hint from the full cached upstream catalog. [Nmap probe selection](https://nmap.org/book/vscan-fileformat.html)
 
 `-sC` and `--script http-title` run the reviewed upstream NSE script in Port using the HTTP response it already collected. Port caches the exact reviewed script revision and verifies its SHA-256 digest. Redirect locations are reported in the script results. [Nmap http-title](https://nmap.org/nsedoc/scripts/http-title.html)
 
@@ -49,7 +49,7 @@ The live view and default text report show confirmed open and closed ports. Use 
 
 `--scan-delay 50ms` spaces discovery attempts. `--host-timeout 2s` stops a running scan at its deadline and preserves partial results in a `failed` report. `--traceroute` uses native ICMP. Linux reports a notice if the host denies unprivileged ICMP sockets. [Hoptrace permission behavior](https://docs.rs/hoptrace/0.1.0/hoptrace/#permissions)
 
-`-O` reports any OS family identified by the upstream service fingerprint. When that family appears in the cached Nmap OS database, `nmap_os_reference` lists its published vendors and device types. Nmap's active OS fingerprinting uses additional packet tests. [Nmap OS database format](https://nmap.org/book/osdetect-fingerprint-format.html)
+`-O` records TCP socket characteristics and reports any OS family identified by an observed upstream service fingerprint. Without that service metadata the result is `unknown`. When the family appears in the cached Nmap OS database, `nmap_os_reference` lists its published vendors and device types. Nmap's active OS fingerprinting uses additional packet tests. [Nmap OS database format](https://nmap.org/book/osdetect-fingerprint-format.html)
 
 ### Nmap reports
 
@@ -79,7 +79,7 @@ curl -fsS http://127.0.0.1:8080/v1/scans \
 curl -fsS 'http://127.0.0.1:8080/v1/scans/SCAN_ID'
 ```
 
-Poll `GET /v1/scans/{id}` for status, coverage, and current findings. `DELETE /v1/scans/{id}` requests cancellation. Equivalent submissions share a job ID while active or retained. [OpenAPI spec](docs/openapi.yaml) · [Rust web UI example](examples/web-ui/README.md)
+Poll `GET /v1/scans/{id}` for status, coverage, and current findings. `DELETE /v1/scans/{id}` requests cancellation. Equivalent requests share an active job and reuse the newest completed result for up to 30 minutes. Add `"ignore_cache": true` to the POST body to request a fresh scan. [OpenAPI spec](docs/openapi.yaml) · [Rust web UI example](examples/web-ui/README.md)
 
 Each snapshot includes `stats` with elapsed time, phase durations, scan rate, outcome counts, process CPU time, peak resident memory, and probe traffic. `port_timings` gives discovery duration, attempts, and separate TCP service timing when available. Traffic measures socket data from TCP service probes and UDP discovery. [Metrics schema](docs/openapi.yaml)
 

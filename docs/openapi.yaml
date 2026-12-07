@@ -16,10 +16,12 @@ paths:
       summary: Start a scan or return the equivalent job
       description: |
         Normalize the target, resolved addresses, and effective CLI scan options.
-        Equivalent requests share one job ID while the job is active or retained.
+        Equivalent active requests always share one job ID. By default a request
+        reuses the most recent eligible result from the in-memory cache. Successful
+        results are reusable for 30 minutes. Failed and cancelled scans are reusable for 60 seconds.
         Deduplication is automatic and atomic within the server process.
         One job may run at a time, including cleanup after cancellation.
-        The server keeps up to 32 terminal jobs for 60 seconds and evicts the
+        The server keeps up to 32 terminal jobs for 30 minutes from completion and evicts the
         oldest first. Retention has a shared budget of 262,144 findings. A single
         larger report can use the entire cache. After expiry or eviction, a
         submission is a new request.
@@ -40,7 +42,7 @@ paths:
               schema:
                 $ref: '#/components/schemas/ScanSnapshot'
         '200':
-          description: An equivalent active or retained job already exists.
+          description: An equivalent active job or a retained result from the cache.
           content:
             application/json:
               schema:
@@ -155,6 +157,10 @@ components:
           type: string
           minLength: 1
           description: One hostname or IP address. If an IP allowlist is configured, all resolved addresses must be on it.
+        ignore_cache:
+          type: boolean
+          default: false
+          description: Skip retained results and start a fresh scan. An equivalent active job still shares its ID.
         flags:
           type: array
           items:

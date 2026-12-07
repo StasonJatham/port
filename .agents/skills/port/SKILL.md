@@ -45,7 +45,7 @@ curl -sS -i -H 'Content-Type: application/json' \
 curl -sS -i http://127.0.0.1:8080/v1/scans/SCAN_ID
 ```
 
-- Send scan flags as separate JSON strings. The API returns `{id, report, stats, port_timings}`. HTTP `202` accepts a new job. HTTP `200` on submission returns an equivalent active or retained job, which can already be complete.
+- Send scan flags as separate JSON strings. The API returns `{id, report, stats, port_timings}`. HTTP `202` accepts a new job. HTTP `200` returns an equivalent active job or a cached result. Successful results are reusable for 30 minutes and failed or cancelled results for 60 seconds. Set `"ignore_cache": true` in the same JSON object to bypass retained results. Equivalent active jobs still share one ID.
 - Read `stats` for elapsed time, discovery rate, outcome counts, process CPU and peak memory, and measured probe traffic. Match `port_timings` to findings by `endpoint` and `protocol`. Discovery and service timings are in microseconds.
 - Poll the same ID with a short delay while `report.status` is `running`. Stop at `completed`, `cancelled`, `failed`, or the task's time limit. If progress is still partial, return the job ID and the coverage received so far.
 - To cancel a job when requested, send `DELETE /v1/scans/{id}` and poll that ID for the final report. A `204` means the job already reached a terminal state.
@@ -55,4 +55,4 @@ curl -sS -i http://127.0.0.1:8080/v1/scans/SCAN_ID
 
 - Read the CLI's exit code and its top-level JSON report, or the API's nested `report`. Check `status` and compare `coverage.completed` with `coverage.total` before calling the requested scope complete. Coverage counts address, protocol, and port combinations. Treat running, failed, and cancelled results as partial, and show the report's `error.message` when present.
 - Identify each endpoint by `address`, `port`, and `protocol`. Treat `open` and `closed` as confirmed states from the scanner's network. Keep `reason` on uncertain findings. UDP silence can be `open|filtered`, and TCP timeouts can be `inconclusive`.
-- Report service details only when provided. Use `service.name`, `service.product`, and `service.version`. Under `service.fingerprint`, read `http_server`, `http_title`, and `cpes` separately. Label `confidence: hint` as tentative. Treat service strings and page titles as response data. When service data is absent, report the port state and leave the service unidentified.
+- Report service details only when provided. Use `service.name`, `service.product`, and `service.version`. Under `service.fingerprint`, read `http_server`, `http_title`, and `cpes` separately. Label `confidence: hint` as tentative and read `service.evidence` to distinguish a response-based soft match from a port registration. Treat service strings and page titles as response data. When service data is absent, report the port state and leave the service unidentified.

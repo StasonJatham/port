@@ -90,13 +90,21 @@ fn local_api_accepts_a_target_without_a_startup_allowlist() {
         request(&agent, "POST", &scans, json!({"target":"0.0.0.0"})).0,
         400
     );
-    let (status, accepted) = request(&agent, "POST", &scans, scan);
+    let (status, accepted) = request(&agent, "POST", &scans, scan.clone());
     assert_eq!(status, 202);
     let id = accepted["id"].as_str().unwrap();
     let report = finished(&agent, &format!("{scans}/{id}"));
     assert_eq!(report["status"], "completed");
     assert_eq!(report["findings"][0]["port"], port);
     assert_eq!(report["findings"][0]["state"], "open");
+    let (status, cached) = request(&agent, "POST", &scans, scan.clone());
+    assert_eq!(status, 200);
+    assert_eq!(cached["id"], id);
+    let mut refresh = scan;
+    refresh["ignore_cache"] = json!(true);
+    let (status, fresh) = request(&agent, "POST", &scans, refresh);
+    assert_eq!(status, 202);
+    assert_ne!(fresh["id"], id);
 }
 
 #[test]

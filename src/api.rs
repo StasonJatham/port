@@ -29,7 +29,8 @@ use crate::{
     service_rules::RuleSet,
 };
 
-const RETENTION: Duration = Duration::from_secs(60);
+const RETENTION: Duration = Duration::from_secs(30 * 60);
+const PARTIAL_REUSE: Duration = Duration::from_secs(60);
 const MAX_TERMINAL_JOBS: usize = 32;
 const RETAINED_FINDING_BUDGET: usize = 262_144;
 const MAX_BODY_BYTES: usize = 16 * 1024;
@@ -40,6 +41,8 @@ struct Submission {
     target: String,
     #[serde(default)]
     flags: Vec<String>,
+    #[serde(default)]
+    ignore_cache: bool,
 }
 
 #[derive(Serialize)]
@@ -184,18 +187,25 @@ impl Jobs {
     fn reserve(
         &mut self,
         request: ScanRequest,
+        ignore_cache: bool,
         shutdown: &CancellationToken,
     ) -> Result<(Arc<Job>, StatusCode), ApiError> {
         if shutdown.is_cancelled() {
             return Err(shutting_down());
         }
-        self.prune(Instant::now());
-        let existing = self
-            .active
-            .iter()
-            .chain(self.terminal.iter().map(|(_, _, job)| job))
-            .find(|job| job.request == request);
+        let now = Instant::now();
+        self.prune(now);
+        let existing = self.active.as_ref().filter(|job| job.request == request);
         if let Some(job) = existing {
+            return Ok((Arc::clone(job), StatusCode::OK));
+        }
+        if !ignore_cache
+            && let Some((_, _, job)) = self.terminal.iter().rev().find(|(finished, _, job)| {
+                job.request == request
+                    && (now.duration_since(*finished) < PARTIAL_REUSE
+                        || matches!(lock(&job.report).status, Status::Completed))
+            })
+        {
             return Ok((Arc::clone(job), StatusCode::OK));
         }
         if self.active.is_some() {
@@ -442,7 +452,7 @@ async fn submit(
     scan::normalize_options(&mut request.options);
 
     let mut jobs = lock(&api.jobs);
-    let (job, status) = jobs.reserve(request, &api.shutdown)?;
+    let (job, status) = jobs.reserve(request, body.ignore_cache, &api.shutdown)?;
     if status == StatusCode::ACCEPTED {
         let task = Arc::clone(&job);
         let api = Arc::clone(&api);
@@ -527,13 +537,15 @@ mod tests {
         let jobs = Mutex::new(Jobs::default());
         let shutdown = CancellationToken::new();
         let barrier = Barrier::new(2);
-        let submit = || {
+        let submit = |ignore_cache| {
             barrier.wait();
-            lock(&jobs).reserve(request.clone(), &shutdown).unwrap()
+            lock(&jobs)
+                .reserve(request.clone(), ignore_cache, &shutdown)
+                .unwrap()
         };
         let (first, second) = thread::scope(|scope| {
-            let first = scope.spawn(submit);
-            let second = scope.spawn(submit);
+            let first = scope.spawn(|| submit(false));
+            let second = scope.spawn(|| submit(true));
             (first.join().unwrap(), second.join().unwrap())
         });
         assert_eq!(first.0.id, second.0.id);
@@ -547,25 +559,46 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn expired_job_allows_a_fresh_submission() {
+    async fn result_cache_prefers_the_latest_success_until_expiry() {
         let request = scan::resolve("127.0.0.1", Options::parse(&[]).unwrap())
             .await
             .unwrap();
         let mut jobs = Jobs::default();
         let shutdown = CancellationToken::new();
-        let (first, _) = jobs.reserve(request.clone(), &shutdown).unwrap();
+        let (first, _) = jobs.reserve(request.clone(), false, &shutdown).unwrap();
+        lock(&first.report).status = Status::Completed;
         jobs.finish(first.freeze());
-        let (retained, _) = jobs.reserve(request.clone(), &shutdown).unwrap();
+        jobs.prune(Instant::now() + Duration::from_secs(29 * 60));
+        let (retained, _) = jobs.reserve(request.clone(), false, &shutdown).unwrap();
         assert_eq!(first.id, retained.id);
+        let (refreshed, status) = jobs.reserve(request.clone(), true, &shutdown).unwrap();
+        assert_eq!(status, StatusCode::ACCEPTED);
+        assert_ne!(first.id, refreshed.id);
+        lock(&refreshed.report).status = Status::Completed;
+        jobs.finish(refreshed.freeze());
+        let (retained, _) = jobs.reserve(request.clone(), false, &shutdown).unwrap();
+        assert_eq!(refreshed.id, retained.id);
         jobs.prune(Instant::now() + RETENTION);
-        let (fresh, status) = jobs.reserve(request, &shutdown).unwrap();
-        assert_ne!(first.id, fresh.id);
+        let (fresh, status) = jobs.reserve(request, false, &shutdown).unwrap();
+        assert_ne!(refreshed.id, fresh.id);
+        assert_eq!(status, StatusCode::ACCEPTED);
+        lock(&fresh.report).status = Status::Cancelled;
+        jobs.finish(fresh.freeze());
+        let (retained, _) = jobs
+            .reserve(fresh.request.clone(), false, &shutdown)
+            .unwrap();
+        assert_eq!(fresh.id, retained.id);
+        jobs.terminal.front_mut().unwrap().0 -= PARTIAL_REUSE;
+        let (retry, status) = jobs
+            .reserve(fresh.request.clone(), false, &shutdown)
+            .unwrap();
+        assert_ne!(fresh.id, retry.id);
         assert_eq!(status, StatusCode::ACCEPTED);
         shutdown.cancel();
         assert!(matches!(
-            jobs.reserve(fresh.request.clone(), &shutdown),
+            jobs.reserve(retry.request.clone(), false, &shutdown),
             Err(ApiError(StatusCode::SERVICE_UNAVAILABLE, _))
         ));
-        assert!(fresh.cancel.is_cancelled());
+        assert!(retry.cancel.is_cancelled());
     }
 }

@@ -279,6 +279,8 @@ form.addEventListener("submit", async event => {
     if (target.includes(":")) flags.push("-6");
     if (ports) flags.push("-p", ports);
     else flags.push("-p-");
+    const submission = { target, flags };
+    if (input.has("ignore_cache")) submission.ignore_cache = true;
 
     fields.disabled = true;
     showError();
@@ -293,7 +295,7 @@ form.addEventListener("submit", async event => {
         const snapshot = await request("/api/scans", {
             method: "POST",
             headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ target, flags }),
+            body: JSON.stringify(submission),
         });
         active = snapshot.id;
         await watch(snapshot);
