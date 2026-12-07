@@ -10,6 +10,18 @@ Nmap uses `-T4` and skips host discovery, DNS, and retries. Naabu uses connect m
 
 ## Portable Mio TCP discovery
 
+### v0.4.0 verification
+
+Nine rotating rounds on Apple M4 scanned all 65,535 TCP ports with a 512-socket budget and a 500 ms deadline. All runs matched the independent loopback open set, and both `port` builds reported complete coverage. Service identification and route diagnostics were disabled.
+
+| Scanner | Median wall | p95 wall | Median CPU | Median peak RSS |
+| --- | ---: | ---: | ---: | ---: |
+| `port` v0.4.0 | 0.740 s | 0.829 s | 0.720 s | 3.27 MiB |
+| `port` at `24c4ada` | 0.756 s | 0.783 s | 0.717 s | 3.25 MiB |
+| RustScan 2.4.1 | 0.804 s | 0.855 s | 0.781 s | 4.73 MiB |
+
+A baseline discovery-worker profile attributed 326 of 516 samples to `connect` and another 126 to socket creation. The new version leaves the portable Mio discovery engine in place.
+
 ### Service name and pacing build
 
 Nine rotating rounds on Apple M4 scanned all 65,535 TCP ports with a 512-socket budget and a 500 ms deadline. The scans ran with version detection and pacing disabled. All 27 runs matched the independent loopback open set. Both `port` builds reported complete coverage.
@@ -94,6 +106,8 @@ Five paired runs on Apple M4 scanned 65,527 TCP ports after excluding unrelated 
 Five fresh pairs with the v0.3.0 binary reproduced the same findings on 65,527 loopback ports. Native `port` took 2.166 s at the median and 2.243 s at p95, with 0.865 s CPU and 54.73 MiB peak RSS. RustScan with Nmap took 12.357 s at the median and 12.422 s at p95, with 1.013 s CPU and 185.09 MiB peak RSS.
 
 Five pairs with the service name and pacing build matched the same verified findings. The native run used 2.253 s median wall time, 2.322 s p95, 0.850 s CPU, and 54.92 MiB peak RSS. RustScan with Nmap used 12.524 s median wall time, 12.549 s p95, 1.028 s CPU, and 185.19 MiB peak RSS.
+
+Five pairs with v0.4.0 matched the same verified findings. Native `port` used 2.174 s median wall time, 2.230 s p95, 0.865 s CPU, and 60.23 MiB peak RSS. RustScan with Nmap used 12.398 s median wall time, 12.431 s p95, 0.986 s CPU, and 185.03 MiB peak RSS. Native peak RSS was 5.31 MiB higher than in the preceding service-name and pacing measurement. The warmed upstream cache imported 4,058 passive fingerprints, up from 3,963.
 
 Prefiltering web rules by required literals reduced median peak RSS from 65.78 to 54.66 MiB compared with compiling the full web rule index. In nine paired scans of the HTTPS listener alone, the additional web metadata raised median wall time from 64.4 to 109.1 ms, CPU from 61.3 to 105.6 ms, and peak RSS from 33.48 to 51.33 MiB versus the published `v0.2.0` binary. These runs restarted the CLI with the rules already on disk.
 
