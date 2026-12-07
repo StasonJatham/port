@@ -229,13 +229,17 @@ fn draw(
     } = view.coverage;
     let active = accent(Color::Cyan, mono);
     let heading = Style::new().add_modifier(Modifier::BOLD);
+    let target_style = active.add_modifier(Modifier::BOLD);
     let target = display_safe(&view.target);
     let progress = format!("{completed}/{total} checked");
 
     if area.height < 8 || area.width < 26 {
         frame.render_widget(
             Paragraph::new(vec![
-                Line::from(vec![Span::styled("port  ", heading), Span::raw(target)]),
+                Line::from(vec![
+                    Span::styled("port  ", heading),
+                    Span::styled(target, target_style),
+                ]),
                 Line::raw(progress),
                 Line::raw(format!("{} open · {seconds:.1}s", view.open)),
             ]),
@@ -278,7 +282,7 @@ fn draw(
         frame.render_widget(
             Paragraph::new(vec![
                 Line::styled("port", heading),
-                Line::raw(target),
+                Line::styled(target, target_style),
                 Line::raw(scope_label),
                 Line::default(),
                 status,
@@ -296,7 +300,10 @@ fn draw(
         };
         frame.render_widget(
             Paragraph::new(vec![
-                Line::from(vec![Span::styled("port  ", heading), Span::raw(target)]),
+                Line::from(vec![
+                    Span::styled("port  ", heading),
+                    Span::styled(target, target_style),
+                ]),
                 status,
             ]),
             header,
@@ -348,10 +355,17 @@ fn draw_findings(frame: &mut Frame<'_>, area: Rect, view: &View, mono: bool) {
         }
         return;
     }
-    let wide_address = view.addresses > 1 && area.width >= 95;
-    let stacked_address = view.addresses > 1 && !wide_address && area.height >= 5;
+    let address_column = (view.addresses > 1)
+        .then(|| {
+            view.recent
+                .iter()
+                .map(|row| row.address.to_string().len() as u16)
+                .fold(7, u16::max)
+        })
+        .filter(|width| area.width >= width + 37);
+    let stacked_address = view.addresses > 1 && address_column.is_none() && area.height >= 5;
     let compact = area.width < 48;
-    let row_height = if stacked_address { 2 } else { 1 };
+    let row_height = 1 + u16::from(stacked_address);
     let count = usize::from((area.height - 3) / row_height).min(view.recent.len());
     let title = if count < visible {
         format!(" Findings · {count} of {visible} ")
@@ -367,46 +381,56 @@ fn draw_findings(frame: &mut Frame<'_>, area: Rect, view: &View, mono: bool) {
         return;
     }
 
-    let details = if compact {
-        "SERVICE"
+    let (mut columns, mut widths) = if stacked_address {
+        (vec!["PORT       STATE  SERVICE"], vec![Constraint::Min(1)])
     } else {
-        "SERVICE / EVIDENCE"
+        (
+            vec!["PORT", "STATE", "SERVICE"],
+            vec![
+                Constraint::Length(9),
+                Constraint::Length(6),
+                Constraint::Min(1),
+            ],
+        )
     };
-    let mut columns = vec!["PORT", "STATE", details];
-    let mut widths = vec![
-        Constraint::Length(9),
-        Constraint::Length(if compact { 8 } else { 13 }),
-        Constraint::Min(1),
-    ];
-    if wide_address {
+    if let Some(address_width) = address_column {
         columns.insert(2, "ADDRESS");
-        let address_width = if view.recent.iter().any(|row| row.address.is_ipv6()) {
-            39
-        } else {
-            15
-        };
         widths.insert(2, Constraint::Length(address_width));
     }
+    let port_style = Style::new().add_modifier(Modifier::BOLD);
     let rows = view.recent.iter().take(count).map(|finding| {
-        let mut detail = finding_detail(finding, compact);
-        if stacked_address {
-            detail.push('\n');
-            detail.push_str(&finding.address.to_string());
-        }
+        let detail = finding_detail(finding, compact);
+        let port = format!("{}/{}", finding.port, finding.protocol.label());
+        let state = finding.state.label();
         let color = if finding.state == PortState::Open {
             Color::Green
         } else {
             Color::Gray
         };
+        let state_style = accent(color, mono);
+        if stacked_address {
+            return Row::new([Text::from(vec![
+                Line::from(vec![
+                    Span::styled(format!("{port:<9}  "), port_style),
+                    Span::styled(format!("{state:<6} "), state_style),
+                    Span::raw(detail),
+                ]),
+                Line::styled(
+                    finding.address.to_string(),
+                    Style::new().add_modifier(Modifier::DIM),
+                ),
+            ])])
+            .height(row_height);
+        }
         let mut cells = vec![
-            Cell::from(format!("{}/{}", finding.port, finding.protocol.label())),
-            Cell::from(finding.state.label()).style(accent(color, mono)),
-            Cell::from(Text::raw(detail)),
+            Cell::from(port).style(port_style),
+            Cell::from(state).style(state_style),
+            Cell::from(detail),
         ];
-        if wide_address {
+        if address_column.is_some() {
             cells.insert(2, Cell::from(finding.address.to_string()));
         }
-        Row::new(cells).height(row_height)
+        Row::new(cells)
     });
     frame.render_widget(
         Table::new(rows, widths)
@@ -514,7 +538,12 @@ mod tests {
             protocols: "TCP + UDP",
             services: true,
         };
-        for (width, height, mono) in [(104, 24, false), (36, 12, true), (20, 6, true)] {
+        for (width, height, mono) in [
+            (104, 24, false),
+            (68, 18, false),
+            (36, 12, true),
+            (20, 6, true),
+        ] {
             let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
             terminal
                 .draw(|frame| draw(frame, &view, scope, Duration::from_secs(2), '⠋', mono))
@@ -526,12 +555,29 @@ mod tests {
                 .map(|cell| cell.symbol())
                 .collect::<String>();
             assert!(screen.contains("32/68 checked") && screen.contains("1 open"));
+            let target = buffer
+                .content()
+                .windows("test.local".len())
+                .find(|cells| {
+                    cells.iter().map(|cell| cell.symbol()).collect::<String>() == "test.local"
+                })
+                .unwrap();
+            let target_color = if mono { Color::Reset } else { Color::Cyan };
+            assert!(
+                target.iter().all(|cell| {
+                    cell.fg == target_color && cell.modifier.contains(Modifier::BOLD)
+                })
+            );
             if width >= 26 {
                 assert!(screen.contains("22/tcp") && screen.contains("Findings"));
+                assert!(screen.contains("127.0.0.1"));
             }
-            if width >= 64 {
+            if width >= 68 {
+                assert!(screen.contains("ADDRESS"));
+            }
+            if width >= 104 {
                 assert!(screen.contains("▄████") && screen.contains("ssh · 9.6"));
-                assert!(screen.contains("ADDRESS") && screen.contains("18 in flight"));
+                assert!(screen.contains("18 in flight"));
                 assert!(screen.contains("443/tcp") && screen.contains("1 closed"));
                 assert!(!screen.contains("uncertain"));
             }
