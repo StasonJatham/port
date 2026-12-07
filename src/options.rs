@@ -1,6 +1,6 @@
 use crate::service_rules::{
     HttpTransport, catalog,
-    nse::Script,
+    nse::{Kind, Script},
     os::{self, OsCatalog},
     ports::{self, Catalog, Rank, Selection},
 };
@@ -31,8 +31,9 @@ pub struct Options {
     https_ports: Vec<u16>,
     pub os: bool,
     pub(crate) os_catalog: Option<Arc<OsCatalog>>,
-    pub(crate) http_title_script: Option<Arc<Script>>,
+    pub(crate) http_scripts: Vec<Arc<Script>>,
     run_http_title: bool,
+    run_http_headers: bool,
     pub traceroute: bool,
     pub open_only: bool,
     pub tcp_timeout: Duration,
@@ -42,7 +43,7 @@ pub struct Options {
     pub max_retries: u8,
     pub max_rate: Option<NonZeroU32>,
     pub(crate) service_rules: Option<std::sync::Arc<crate::service_rules::RuleSet>>,
-    pub(crate) catalog_directory: Option<PathBuf>,
+    pub(crate) catalog_directory: Option<catalog::Snapshot>,
     ranked_ports: Option<Selection>,
     named_ports: Option<NamedSelection>,
 }
@@ -67,6 +68,7 @@ impl Options {
         let mut https_ports = None;
         let mut os = false;
         let mut run_http_title = false;
+        let mut run_http_headers = false;
         let mut details_and_diagnostics = false;
         let mut traceroute = false;
         let mut open_only = false;
@@ -163,8 +165,15 @@ impl Options {
                 "--max-retries" => set_once(&mut max_retries, number(required()?, name)?, name)?,
                 "--max-rate" => set_once(&mut max_rate, number(required()?, name)?, name)?,
                 "-sC" => run_http_title = true,
-                "--script" if required()? == "http-title" => run_http_title = true,
-                "--script" => return Err("the supported NSE script is http-title".into()),
+                "--script" => match required()? {
+                    "http-title" => run_http_title = true,
+                    "http-headers" => run_http_headers = true,
+                    _ => {
+                        return Err(
+                            "the supported NSE scripts are http-title and http-headers".into()
+                        );
+                    }
+                },
                 _ => return Err(format!("unknown scan option {flag:?}")),
             }
         }
@@ -172,9 +181,14 @@ impl Options {
             tcp = true;
         }
         run_http_title |= tcp && details_and_diagnostics;
-        if run_http_title {
+        if run_http_title || run_http_headers {
             if !tcp {
-                return Err("http-title requires a TCP scan".into());
+                let kind = if run_http_title {
+                    Kind::Title
+                } else {
+                    Kind::Headers
+                };
+                return Err(format!("{} requires a TCP scan", kind.name()));
             }
             version = true;
         }
@@ -255,8 +269,9 @@ impl Options {
             https_ports,
             os,
             os_catalog: None,
-            http_title_script: None,
+            http_scripts: Vec::new(),
             run_http_title,
+            run_http_headers,
             traceroute,
             open_only,
             tcp_timeout: tcp_timeout.unwrap_or(Duration::from_millis(500)),
@@ -322,23 +337,28 @@ impl Options {
 
     pub(crate) async fn prepare_inventory(&mut self) -> io::Result<()> {
         let os = self.os;
-        let run_http_title = self.run_http_title && !self.tcp.is_empty();
-        if !os && !run_http_title {
+        let scripts = [
+            (Kind::Title, self.run_http_title),
+            (Kind::Headers, self.run_http_headers),
+        ];
+        let has_tcp = !self.tcp.is_empty();
+        if !os && (!has_tcp || !scripts.iter().any(|&(_, enabled)| enabled)) {
             return Ok(());
         }
         let directory = self.catalog_directory.clone();
-        (self.os_catalog, self.http_title_script) = tokio::task::spawn_blocking(move || {
+        (self.os_catalog, self.http_scripts) = tokio::task::spawn_blocking(move || {
             let catalog = os
                 .then(|| os::load(directory.as_deref()))
                 .transpose()
                 .ok()
                 .flatten()
                 .map(Arc::new);
-            let script = run_http_title
-                .then(|| Script::load(directory.as_deref()))
-                .transpose()?
-                .map(Arc::new);
-            Ok::<_, io::Error>((catalog, script))
+            let scripts = scripts
+                .into_iter()
+                .filter(|&(_, enabled)| has_tcp && enabled)
+                .map(|(kind, _)| Script::load(kind, directory.as_deref()).map(Arc::new))
+                .collect::<io::Result<_>>()?;
+            Ok::<_, io::Error>((catalog, scripts))
         })
         .await
         .map_err(io::Error::other)??;
@@ -859,11 +879,22 @@ mod tests {
     }
 
     #[test]
-    fn nse_flags_select_only_the_reviewed_inventory_script() {
+    fn nse_flags_select_only_reviewed_inventory_scripts() {
         let defaults = Options::parse(&["-sC".into()]).unwrap();
         assert!(defaults.run_http_title && defaults.version);
+        assert!(!defaults.run_http_headers);
         let explicit = Options::parse(&["--script=http-title".into()]).unwrap();
         assert_eq!(defaults, explicit);
+        let flags = ["--script", "http-headers"].map(String::from);
+        let headers = Options::parse(&flags).unwrap();
+        assert!(headers.run_http_headers && headers.version);
+        assert!(!headers.run_http_title);
+        let both = Options::parse(&["-sC", "--script=http-headers"].map(String::from)).unwrap();
+        assert!(both.run_http_title && both.run_http_headers);
+        assert_eq!(
+            Options::parse(&["-sU", "--script=http-headers"].map(String::from)).unwrap_err(),
+            "http-headers requires a TCP scan"
+        );
         for flag in [
             "--script=banner",
             "--script=*.nse",
@@ -872,7 +903,7 @@ mod tests {
             assert!(
                 Options::parse(&[flag.into()])
                     .unwrap_err()
-                    .contains("the supported NSE script is http-title")
+                    .contains("the supported NSE scripts are http-title and http-headers")
             );
         }
         assert!(Options::parse(&["--script-args=key=value".into()]).is_err());

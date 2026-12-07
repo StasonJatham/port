@@ -3,11 +3,10 @@ use crate::metrics::{Outcomes, PortTiming, ScanMetrics, Traffic, UdpTiming, micr
 use crate::options::{DEFAULT_VERSION_INTENSITY, Options};
 use crate::report::{Confidence, Finding, PortState, Protocol, ScanReport, Service};
 use crate::service;
-use crate::service_rules::{RuleSet, ports, udp::Inventory as UdpInventory};
+use crate::service_rules::{RuleSet, catalog::Snapshot, ports, udp::Inventory as UdpInventory};
 use futures_util::{StreamExt, stream};
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
-use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -46,7 +45,7 @@ pub async fn resolve(input: &str, options: Options) -> Result<ScanRequest, Strin
         let directory = request.options.catalog_directory.clone();
         request.options.service_rules = Some(
             tokio::task::spawn_blocking(move || {
-                RuleSet::refresh(&path, directory.as_deref(), None, prepare_tcp)
+                RuleSet::refresh(&path, directory.as_ref(), None, prepare_tcp)
             })
             .await
             .map_err(|error| error.to_string())?
@@ -135,7 +134,7 @@ pub async fn run_with_closed(
     cancel: CancellationToken,
     keep_closed: bool,
 ) {
-    run_job(request, state, cancel, keep_closed, None).await;
+    run_job(request, state, cancel, keep_closed, None, 1).await;
 }
 
 pub(crate) async fn run_job(
@@ -144,6 +143,7 @@ pub(crate) async fn run_job(
     cancel: CancellationToken,
     keep_closed: bool,
     metrics: Option<Arc<ScanMetrics>>,
+    socket_budget_divisor: usize,
 ) {
     let start = Instant::now();
     if let Some(metrics) = &metrics {
@@ -159,6 +159,7 @@ pub(crate) async fn run_job(
             start,
             keep_closed,
             metrics.as_ref(),
+            socket_budget_divisor,
         );
         tokio::pin!(scan);
         tokio::select! {
@@ -180,6 +181,7 @@ pub(crate) async fn run_job(
             start,
             keep_closed,
             metrics.as_ref(),
+            socket_budget_divisor,
         )
         .await
     };
@@ -198,6 +200,7 @@ async fn run_scan(
     start: Instant,
     keep_closed: bool,
     metrics: Option<&Arc<ScanMetrics>>,
+    socket_budget_divisor: usize,
 ) -> Result<(), String> {
     let rules = if request.options.needs_service_rules() {
         Some(
@@ -210,8 +213,9 @@ async fn run_scan(
     } else {
         None
     };
-    let budget =
-        crate::request::socket_budget().map_err(|e| format!("cannot read socket budget: {e}"))?;
+    let budget = crate::request::socket_budget()
+        .map_err(|e| format!("cannot read socket budget: {e}"))?
+        / socket_budget_divisor;
     if budget == 0 {
         return Err("descriptor limit is too low to open scan sockets".into());
     }
@@ -265,7 +269,7 @@ async fn run_scan(
 async fn apply_service_names(
     state: &Mutex<ScanReport>,
     cancel: &CancellationToken,
-    catalog_directory: Option<PathBuf>,
+    catalog_directory: Option<Snapshot>,
 ) -> Result<(), String> {
     let has_unknown = state
         .lock()
@@ -689,7 +693,7 @@ async fn enrich(
                     target,
                     rules,
                     request.options.explicit_http(address.port()),
-                    request.options.http_title_script.as_deref(),
+                    &request.options.http_scripts,
                     metrics.map(|metrics| &metrics.traffic),
                     request.options.version_intensity,
                 )

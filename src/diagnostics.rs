@@ -76,7 +76,10 @@ fn loopback_os(address: IpAddr) -> Option<OsHint> {
 }
 
 fn infer_os(findings: &[Finding], address: IpAddr, catalog: Option<&OsCatalog>) -> OsHint {
-    let mut hint: Option<OsHint> = None;
+    const MAX_OBSERVATIONS: usize = 8;
+    let mut observations = Vec::new();
+    let mut family: Option<&str> = None;
+    let mut conflicting = false;
     for finding in findings
         .iter()
         .filter(|row| row.address == address && row.state == PortState::Open)
@@ -89,53 +92,67 @@ fn infer_os(findings: &[Finding], address: IpAddr, catalog: Option<&OsCatalog>) 
         else {
             continue;
         };
-        let mut cpe_families = fingerprint
+        let os_cpes = fingerprint
             .cpes
             .iter()
-            .filter_map(|cpe| {
-                let reference = catalog?.reference_for_cpe(cpe)?;
-                Some((reference.family.as_str(), Some(cpe.as_str())))
-            })
+            .map(String::as_str)
+            .filter(|cpe| cpe.starts_with("cpe:/o:"));
+        let mut cpe_families = os_cpes
+            .clone()
+            .filter_map(|cpe| catalog?.reference_for_cpe(cpe))
+            .map(|reference| reference.family.as_str())
             .peekable();
-        let named_family = fingerprint.os.as_deref().and_then(|family| {
-            if let Some(reference) = catalog.and_then(|catalog| catalog.reference(family)) {
-                Some((reference.family.as_str(), None))
+        let label = fingerprint.os.as_deref().filter(|label| !label.is_empty());
+        let named_family = label.and_then(|name| {
+            if let Some(reference) = catalog.and_then(|catalog| catalog.reference(name)) {
+                Some(reference.family.as_str())
             } else if cpe_families.peek().is_none() {
-                Some((family, None))
+                Some(name)
             } else {
                 None
             }
         });
-        for (family, cpe) in named_family.into_iter().chain(cpe_families) {
-            if let Some(previous) = &hint {
-                if !previous.family.eq_ignore_ascii_case(family) {
-                    return unknown_os("Conflicting OS metadata from service fingerprints");
-                }
-                continue;
+        for observed_family in named_family.into_iter().chain(cpe_families) {
+            let first = family.get_or_insert(observed_family);
+            conflicting |= !first.eq_ignore_ascii_case(observed_family);
+        }
+        for value in os_cpes.chain(label) {
+            if observations.len() == MAX_OBSERVATIONS {
+                break;
             }
-            let port = finding.port;
-            let protocol = finding.protocol.label();
-            let evidence = match cpe {
-                Some(cpe) => format!(
-                    "Service fingerprint on {port}/{protocol} reported {cpe}, classified as {family} in the Nmap OS catalog"
-                ),
-                None => format!("Service fingerprint on {port}/{protocol} reported {family}"),
-            };
-            hint = Some(OsHint {
-                family: family.into(),
-                evidence,
-            });
+            if !observations.iter().any(|&(existing, _)| existing == value) {
+                observations.push((value, finding));
+            }
         }
     }
-    hint.unwrap_or_else(|| {
-        unknown_os("Live service fingerprints supplied insufficient OS evidence")
-    })
-}
-
-fn unknown_os(evidence: &str) -> OsHint {
+    let (family, summary) = match (family, conflicting, observations.is_empty()) {
+        (_, true, _) => (
+            "unknown",
+            "Conflicting OS metadata from Nmap service fingerprints",
+        ),
+        (Some(family), false, _) => (family, "OS metadata from Nmap service fingerprints"),
+        (None, false, false) => (
+            "unknown",
+            "Unclassified OS metadata from Nmap service fingerprints",
+        ),
+        (None, false, true) => (
+            "unknown",
+            "Live service fingerprints supplied insufficient OS evidence",
+        ),
+    };
+    let mut evidence = summary.to_owned();
+    for (value, finding) in observations {
+        use std::fmt::Write as _;
+        let _ = write!(
+            evidence,
+            ". {}/{} reported {value}",
+            finding.port,
+            finding.protocol.label()
+        );
+    }
     OsHint {
-        family: "unknown".into(),
-        evidence: evidence.into(),
+        family: family.into(),
+        evidence,
     }
 }
 
@@ -232,10 +249,24 @@ mod tests {
         let evidence = infer_os(&[xp, windows], address, Some(&catalog));
         assert_eq!(evidence.family, "Windows");
         assert!(evidence.evidence.contains("cpe:/o:microsoft:windows_xp"));
+        assert!(evidence.evidence.contains("3389/tcp reported Windows XP"));
         let conflict = finding(22, "Windows", "cpe:/o:linux:linux_kernel");
-        assert_eq!(
-            infer_os(&[conflict], address, Some(&catalog)).family,
-            "unknown"
+        let conflict = infer_os(&[conflict], address, Some(&catalog));
+        assert_eq!(conflict.family, "unknown");
+        assert!(conflict.evidence.contains("22/tcp reported Windows"));
+        assert!(
+            conflict
+                .evidence
+                .contains("22/tcp reported cpe:/o:linux:linux_kernel")
+        );
+        let mut unmapped = finding(8080, "", "cpe:/o:fixture:fixture_os:1.2");
+        unmapped.protocol = Protocol::Udp;
+        let unmapped = infer_os(&[unmapped], address, Some(&catalog));
+        assert_eq!(unmapped.family, "unknown");
+        assert!(
+            unmapped
+                .evidence
+                .contains("8080/udp reported cpe:/o:fixture:fixture_os:1.2")
         );
     }
 }

@@ -1,5 +1,13 @@
 # Benchmark methods and results
 
+## Inventory and cache lifecycle verification
+
+CLI and REST runs returned the same two upstream NSE results on a local HTTP fixture, including duplicate headers in response order. Two distinct loopback jobs ran concurrently within the shared socket budget. Cancelling one job left the other running, and equivalent requests reused the same job ID.
+
+A separate process held a shared lease while a catalog refresh published a new generation. The old generation remained readable and was reclaimed on the next successful refresh after the lease was released. A simulated download failure preserved the current generation. The published scripts matched their pinned digests, and the update imported all 4,071 passive TCP fingerprints.
+
+The macOS release suite passed 74 tests. Release-profile compile checks covered Windows x86-64 GNU, Linux x86-64 GNU, and Linux ARM64 GNU.
+
 ## v0.6.0 verification
 
 At upstream revision `049fc8a3ff9c36a6830f2edcc17f87bee7e9ae35`, Port imported all 4,071 passive TCP fingerprint records. The 13 additional records use upstream TLS-qualified or dotted service names and vendor-only hardware CPEs. The four cached source files matched the pinned upstream files byte for byte. Simulated download failure preserved the active snapshot. Loopback verification loaded the reviewed script from new and legacy cache layouts and rejected a missing or modified script in a new generation.

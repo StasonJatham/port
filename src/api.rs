@@ -30,11 +30,12 @@ use crate::{
     options::Options,
     report::{ScanReport, Status},
     scan::{self, ScanRequest},
-    service_rules::RuleSet,
+    service_rules::{RuleSet, catalog::Snapshot as CatalogSnapshot},
 };
 
 const RETENTION: Duration = Duration::from_secs(30 * 60);
 const PARTIAL_REUSE: Duration = Duration::from_secs(60);
+const MAX_ACTIVE_JOBS: usize = 2;
 const MAX_TERMINAL_JOBS: usize = 32;
 const RETAINED_FINDING_BUDGET: usize = 262_144;
 const MAX_BODY_BYTES: usize = 16 * 1024;
@@ -95,6 +96,7 @@ struct Job {
     cancel: CancellationToken,
     metrics: Arc<ScanMetrics>,
     cpu_start: Option<u64>,
+    socket_budget_divisor: usize,
 }
 
 impl Job {
@@ -169,10 +171,14 @@ impl Job {
     }
 }
 
+struct ActiveJob {
+    job: Arc<Job>,
+    worker: Option<JoinHandle<()>>,
+}
+
 #[derive(Default)]
 struct Jobs {
-    active: Option<Arc<Job>>,
-    worker: Option<JoinHandle<()>>,
+    active: Vec<ActiveJob>,
     terminal: VecDeque<(Instant, usize, Arc<Job>)>,
     retained_findings: usize,
 }
@@ -205,7 +211,11 @@ impl Jobs {
         }
         let now = Instant::now();
         self.prune(now);
-        let existing = self.active.as_ref().filter(|job| job.request == request);
+        let existing = self
+            .active
+            .iter()
+            .map(|active| &active.job)
+            .find(|job| job.request == request);
         if let Some(job) = existing {
             return Ok((Arc::clone(job), StatusCode::OK));
         }
@@ -218,7 +228,15 @@ impl Jobs {
         {
             return Ok((Arc::clone(job), StatusCode::OK));
         }
-        if self.active.is_some() {
+        let can_share_budget = request.addresses.iter().all(IpAddr::is_loopback)
+            && crate::request::socket_budget().is_ok_and(|budget| budget >= MAX_ACTIVE_JOBS);
+        let socket_budget_divisor = if can_share_budget { MAX_ACTIVE_JOBS } else { 1 };
+        if self.active.len() >= socket_budget_divisor
+            || self
+                .active
+                .iter()
+                .any(|active| active.job.socket_budget_divisor == 1)
+        {
             return Err(ApiError(
                 StatusCode::CONFLICT,
                 "A different scan is active".into(),
@@ -232,8 +250,12 @@ impl Jobs {
             cancel: shutdown.child_token(),
             metrics: Arc::new(ScanMetrics::default()),
             cpu_start: process_usage().cpu_us,
+            socket_budget_divisor,
         });
-        self.active = Some(Arc::clone(&job));
+        self.active.push(ActiveJob {
+            job: Arc::clone(&job),
+            worker: None,
+        });
         Ok((job, StatusCode::ACCEPTED))
     }
 
@@ -241,13 +263,15 @@ impl Jobs {
         self.prune(Instant::now());
         self.active
             .iter()
+            .map(|active| &active.job)
             .chain(self.terminal.iter().map(|(_, _, job)| job))
             .find(|job| job.id == id)
             .cloned()
     }
 
-    fn finish(&mut self, findings: usize) {
-        if let Some(job) = self.active.take() {
+    fn finish(&mut self, id: Uuid, findings: usize) {
+        if let Some(index) = self.active.iter().position(|active| active.job.id == id) {
+            let ActiveJob { job, .. } = self.active.swap_remove(index);
             let now = Instant::now();
             self.prune(now);
             while !self.terminal.is_empty()
@@ -280,14 +304,14 @@ impl FingerprintCache {
     async fn rules(
         &self,
         prepare_tcp: bool,
-        catalog_directory: Option<PathBuf>,
+        catalog_directory: Option<CatalogSnapshot>,
     ) -> Result<Arc<RuleSet>, ApiError> {
         let path = self.path.clone().ok_or_else(fingerprints_required)?;
         let mut previous = Arc::clone(&self.previous).lock_owned().await;
         tokio::task::spawn_blocking(move || {
             let rules = RuleSet::refresh(
                 &path,
-                catalog_directory.as_deref(),
+                catalog_directory.as_ref(),
                 previous.as_ref(),
                 prepare_tcp,
             )?;
@@ -346,16 +370,22 @@ pub async fn serve(bind: SocketAddr, allowed: Vec<IpAddr>) -> io::Result<()> {
         .with_state(Arc::clone(&api));
 
     eprintln!("port API listening on http://{address}");
-    let result = axum::serve(listener, app)
+    let mut result = axum::serve(listener, app)
         .with_graceful_shutdown(async move {
             shutdown_signal().await;
             shutdown.cancel();
         })
         .await;
     api.shutdown.cancel();
-    let worker = lock(&api.jobs).worker.take();
-    if let Some(worker) = worker {
-        worker.await.map_err(io::Error::other)?;
+    let workers = lock(&api.jobs)
+        .active
+        .iter_mut()
+        .filter_map(|active| active.worker.take())
+        .collect::<Vec<_>>();
+    for worker in workers {
+        if let Err(error) = worker.await {
+            result = result.and(Err(io::Error::other(error)));
+        }
     }
     result
 }
@@ -479,18 +509,20 @@ async fn submit(
     if status == StatusCode::ACCEPTED {
         let task = Arc::clone(&job);
         let api = Arc::clone(&api);
-        jobs.worker = Some(tokio::spawn(async move {
+        let worker = tokio::spawn(async move {
             scan::run_job(
                 task.request.clone(),
                 Arc::clone(&task.report),
                 task.cancel.clone(),
                 true,
                 Some(Arc::clone(&task.metrics)),
+                task.socket_budget_divisor,
             )
             .await;
             let findings = task.freeze();
-            lock(&api.jobs).finish(findings);
-        }));
+            lock(&api.jobs).finish(task.id, findings);
+        });
+        jobs.active.last_mut().unwrap().worker = Some(worker);
     }
     drop(jobs);
     Ok(job.response(status))
@@ -630,6 +662,36 @@ mod tests {
                 .count(),
             1
         );
+        first.0.cancel.cancel();
+        let (cancelling, status) = lock(&jobs).reserve(request, true, &shutdown).unwrap();
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(cancelling.id, first.0.id);
+    }
+
+    #[tokio::test]
+    async fn concurrent_jobs_require_loopback_targets() {
+        let options = Options::parse(&["-p".into(), "80".into()]).unwrap();
+        let local = scan::resolve_target("127.0.0.1", options.clone())
+            .await
+            .unwrap();
+        let remote = scan::resolve_target("192.0.2.1", options).await.unwrap();
+        let shutdown = CancellationToken::new();
+
+        let mut jobs = Jobs::default();
+        let (first, _) = jobs.reserve(local.clone(), false, &shutdown).unwrap();
+        assert_eq!(first.socket_budget_divisor, MAX_ACTIVE_JOBS);
+        assert!(matches!(
+            jobs.reserve(remote.clone(), false, &shutdown),
+            Err(ApiError(StatusCode::CONFLICT, _))
+        ));
+
+        let mut jobs = Jobs::default();
+        let (first, _) = jobs.reserve(remote, false, &shutdown).unwrap();
+        assert_eq!(first.socket_budget_divisor, 1);
+        assert!(matches!(
+            jobs.reserve(local, false, &shutdown),
+            Err(ApiError(StatusCode::CONFLICT, _))
+        ));
     }
 
     #[tokio::test]
@@ -641,7 +703,7 @@ mod tests {
         let shutdown = CancellationToken::new();
         let (first, _) = jobs.reserve(request.clone(), false, &shutdown).unwrap();
         lock(&first.report).status = Status::Completed;
-        jobs.finish(first.freeze());
+        jobs.finish(first.id, first.freeze());
         jobs.prune(Instant::now() + Duration::from_secs(29 * 60));
         let (retained, _) = jobs.reserve(request.clone(), false, &shutdown).unwrap();
         assert_eq!(first.id, retained.id);
@@ -649,7 +711,7 @@ mod tests {
         assert_eq!(status, StatusCode::ACCEPTED);
         assert_ne!(first.id, refreshed.id);
         lock(&refreshed.report).status = Status::Completed;
-        jobs.finish(refreshed.freeze());
+        jobs.finish(refreshed.id, refreshed.freeze());
         let (retained, _) = jobs.reserve(request.clone(), false, &shutdown).unwrap();
         assert_eq!(refreshed.id, retained.id);
         jobs.prune(Instant::now() + RETENTION);
@@ -657,7 +719,7 @@ mod tests {
         assert_ne!(refreshed.id, fresh.id);
         assert_eq!(status, StatusCode::ACCEPTED);
         lock(&fresh.report).status = Status::Cancelled;
-        jobs.finish(fresh.freeze());
+        jobs.finish(fresh.id, fresh.freeze());
         let (retained, _) = jobs
             .reserve(fresh.request.clone(), false, &shutdown)
             .unwrap();

@@ -13,6 +13,7 @@ const BODY_WAIT: Duration = Duration::from_millis(150);
 
 struct Head {
     length: usize,
+    status: Option<u16>,
     server: Option<String>,
     body_limit: usize,
     chunked: bool,
@@ -21,7 +22,6 @@ struct Head {
 }
 
 struct NseHead {
-    status: Option<u16>,
     content_type: Option<Vec<u8>>,
     location: Option<Vec<u8>>,
     identity: bool,
@@ -32,12 +32,15 @@ pub(super) async fn probe(
     service_name: &str,
     rules: &Arc<RuleSet>,
     deadline: Instant,
-    script: Option<&nse::Script>,
+    scripts: &[Arc<nse::Script>],
 ) -> io::Result<Option<Service>> {
     stream.write_all(HTTP_REQUEST).await?;
     stream.flush().await?;
     let mut buffer = Vec::with_capacity(1024);
-    let Some(head) = read_head(stream, &mut buffer, script.is_some()).await? else {
+    let run_title = scripts
+        .iter()
+        .any(|script| script.kind() == nse::Kind::Title);
+    let Some(head) = read_head(stream, &mut buffer, run_title).await? else {
         return Ok(None);
     };
 
@@ -68,21 +71,14 @@ pub(super) async fn probe(
     } else {
         None
     };
-    let script_output = script.zip(head.nse).and_then(|(script, data)| {
-        script
-            .run(
-                data.identity.then_some(body),
-                data.status,
-                data.content_type.as_deref(),
-                data.location.as_deref(),
-            )
-            .unwrap_or_else(|error| {
-                Some(nse::Output {
-                    error: Some(error.to_string()),
-                    ..Default::default()
-                })
-            })
-    });
+    let data = head.nse.as_ref();
+    let response = nse::Response {
+        status: head.status,
+        body: data.is_some_and(|data| data.identity).then_some(body),
+        content_type: data.and_then(|data| data.content_type.as_deref()),
+        location: data.and_then(|data| data.location.as_deref()),
+        head: &buffer[..head.length],
+    };
     let mut service = matched.unwrap_or_else(|| Service {
         name: service_name.into(),
         confidence: Confidence::Observed,
@@ -96,12 +92,24 @@ pub(super) async fn probe(
     if service.product.is_none() {
         service.product.clone_from(&head.server);
     }
-    if head.server.is_some() || title.is_some() || script_output.is_some() {
+    if head.server.is_some() || title.is_some() {
         let fingerprint = service.fingerprint.get_or_insert_with(Default::default);
         fingerprint.http_server = head.server;
         fingerprint.http_title = title;
-        if let Some(output) = script_output {
-            fingerprint.scripts.insert("http-title".into(), output);
+    }
+    for script in scripts {
+        let output = script.run(&response).unwrap_or_else(|error| {
+            Some(nse::Output {
+                error: Some(error.to_string()),
+                ..Default::default()
+            })
+        });
+        if let Some(output) = output {
+            service
+                .fingerprint
+                .get_or_insert_with(Default::default)
+                .scripts
+                .insert(script.kind().name().into(), output);
         }
     }
     Ok(Some(service))
@@ -110,7 +118,7 @@ pub(super) async fn probe(
 async fn read_head(
     stream: &mut (impl AsyncRead + Unpin),
     buffer: &mut Vec<u8>,
-    run_script: bool,
+    run_title: bool,
 ) -> io::Result<Option<Head>> {
     let mut stream = stream.take(HEADER_LIMIT as u64);
     loop {
@@ -119,12 +127,12 @@ async fn read_head(
             return Ok(None);
         }
         if buffer[start..].windows(4).any(|bytes| bytes == b"\r\n\r\n") {
-            return Ok(parse_head(buffer, run_script));
+            return Ok(parse_head(buffer, run_title));
         }
     }
 }
 
-fn parse_head(buffer: &[u8], run_script: bool) -> Option<Head> {
+fn parse_head(buffer: &[u8], run_title: bool) -> Option<Head> {
     let mut headers = [httparse::EMPTY_HEADER; 64];
     let mut response = httparse::Response::new(&mut headers);
     let httparse::Status::Complete(length) = response.parse(buffer).ok()? else {
@@ -167,6 +175,7 @@ fn parse_head(buffer: &[u8], run_script: bool) -> Option<Head> {
         });
     Some(Head {
         length,
+        status: response.code,
         server: header("Server").map(|value| {
             String::from_utf8_lossy(&value[..value.len().min(512)])
                 .trim()
@@ -175,8 +184,7 @@ fn parse_head(buffer: &[u8], run_script: bool) -> Option<Head> {
         body_limit,
         chunked,
         html,
-        nse: run_script.then(|| NseHead {
-            status: response.code,
+        nse: run_title.then(|| NseHead {
             content_type: content_type.map(<[u8]>::to_vec),
             location: header("Location").map(<[u8]>::to_vec),
             identity,

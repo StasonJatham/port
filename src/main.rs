@@ -33,6 +33,7 @@ Scan options:
   --https-ports <ports>        Probe HTTPS on these selected TCP ports
   -O                          Report OS evidence with Nmap family references
   -sC / --script http-title   Run the reviewed upstream HTTP title inventory script
+  --script http-headers      Show the headers from the captured HTTP or HTTPS response
   --traceroute                Trace the route to the resolved target using native ICMP
   -A                          Combine version detection, reviewed scripts, and diagnostics
   --details                   Enable service detection
@@ -182,7 +183,7 @@ fn update_cache(args: &[OsString]) -> io::Result<()> {
     }
     let (imported, unsupported, report) = options::Options::update_catalogs_with_report()?;
     println!(
-        "Updated service probes, port frequencies, OS reference data, and the reviewed NSE script. Imported {imported} passive fingerprints ({unsupported} unsupported)."
+        "Updated service probes, port frequencies, OS reference data, and the reviewed NSE scripts. Imported {imported} passive fingerprints ({unsupported} unsupported)."
     );
     println!("Catalog coverage report saved to {}", report.display());
     Ok(())

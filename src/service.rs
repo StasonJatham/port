@@ -26,7 +26,7 @@ pub(crate) async fn identify(
     target: &str,
     rules: &Arc<RuleSet>,
     explicit_http: Option<HttpTransport>,
-    script: Option<&Script>,
+    scripts: &[Arc<Script>],
     traffic: Option<&Traffic>,
     intensity: u8,
 ) -> io::Result<Option<Service>> {
@@ -39,7 +39,7 @@ pub(crate) async fn identify(
             target,
             rules,
             explicit_http,
-            script,
+            scripts,
             deadline,
             traffic,
         ),
@@ -139,7 +139,7 @@ async fn identify_service(
     target: &str,
     rules: &Arc<RuleSet>,
     explicit_http: Option<HttpTransport>,
-    script: Option<&Script>,
+    scripts: &[Arc<Script>],
     deadline: Instant,
     traffic: Option<&Traffic>,
 ) -> io::Result<Option<Service>> {
@@ -153,20 +153,20 @@ async fn identify_service(
         Some(HttpTransport::Tls) => {
             match timeout(TLS_HANDSHAKE_WAIT, tls::connect(stream, target)).await {
                 Ok(Ok(mut stream)) => {
-                    http::probe(&mut stream, "https", rules, deadline, script).await
+                    http::probe(&mut stream, "https", rules, deadline, scripts).await
                 }
                 Ok(Err(error)) if socket_exhausted(&error) => Err(error),
                 _ => match open(address, traffic).await? {
-                    Some(stream) => match_greeting(stream, rules, false, deadline, script).await,
+                    Some(stream) => match_greeting(stream, rules, false, deadline, scripts).await,
                     None => Ok(None),
                 },
             }
         }
         Some(HttpTransport::Plain) if explicit_http.is_some() => {
-            http::probe(&mut stream, "http", rules, deadline, script).await
+            http::probe(&mut stream, "http", rules, deadline, scripts).await
         }
-        Some(HttpTransport::Plain) => match_greeting(stream, rules, true, deadline, script).await,
-        None => match_greeting(stream, rules, false, deadline, script).await,
+        Some(HttpTransport::Plain) => match_greeting(stream, rules, true, deadline, scripts).await,
+        None => match_greeting(stream, rules, false, deadline, scripts).await,
     }
 }
 
@@ -198,7 +198,7 @@ async fn match_greeting(
     rules: &Arc<RuleSet>,
     plain_http: bool,
     deadline: Instant,
-    script: Option<&Script>,
+    scripts: &[Arc<Script>],
 ) -> io::Result<Option<Service>> {
     let mut banner = Vec::new();
     let wait = rules.passive_wait().unwrap_or(GREETING_WAIT);
@@ -222,7 +222,7 @@ async fn match_greeting(
     }
     if banner.is_empty() {
         if result.is_err() && plain_http {
-            return http::probe(&mut stream, "http", rules, deadline, script).await;
+            return http::probe(&mut stream, "http", rules, deadline, scripts).await;
         }
         return Ok(None);
     }
@@ -363,7 +363,7 @@ match fixture m|^Fixture ([0-9.]+)| p/Fixture service/ v/$1/
             assert_eq!(query, *b"\r\n\r\n");
             probe.write_all(b"Fixture 42.7\r\n").await.unwrap();
         });
-        let service = identify(address, "127.0.0.1", &rules, None, None, None, 2)
+        let service = identify(address, "127.0.0.1", &rules, None, &[], None, 2)
             .await
             .unwrap()
             .unwrap();
@@ -437,7 +437,7 @@ match redis m|^\$\d+\r\n(?:#[^\r\n]+\r\n)*redis_version:([.\d]+)\r\n| p/Fixture 
                 stream.write_all(b"Fixture greeting\r\n").await.unwrap();
             }
         });
-        let service = identify(address, "127.0.0.1", &rules, None, None, None, 7)
+        let service = identify(address, "127.0.0.1", &rules, None, &[], None, 7)
             .await
             .unwrap()
             .unwrap();
@@ -471,7 +471,7 @@ match redis m|^\$\d+\r\n(?:#[^\r\n]+\r\n)*redis_version:([.\d]+)\r\n| p/Fixture 
                 .unwrap();
             stream.write_all(b"\n\r\n").await.unwrap();
         });
-        let service = identify(address, "127.0.0.1", &rules, None, None, None, 7)
+        let service = identify(address, "127.0.0.1", &rules, None, &[], None, 7)
             .await
             .unwrap()
             .unwrap();
@@ -520,7 +520,7 @@ match redis m|^\$\d+\r\n(?:#[^\r\n]+\r\n)*redis_version:([.\d]+)\r\n| p/Fixture 
             }
             stream.write_all(b"0\r\n\r\n").await.unwrap();
         });
-        let service = identify(address, "127.0.0.1", &rules, None, None, None, 7)
+        let service = identify(address, "127.0.0.1", &rules, None, &[], None, 7)
             .await
             .unwrap()
             .unwrap();
@@ -558,7 +558,7 @@ match example m|^\x00\xffhello\r\nVersion ([0-9.]+)$| v/$1/",
             stream.write_all(b"Version 1.23").await.unwrap();
             assert_eq!(stream.read(&mut [0]).await.unwrap(), 0);
         });
-        let service = identify(address, "127.0.0.1", &rules, None, None, None, 7)
+        let service = identify(address, "127.0.0.1", &rules, None, &[], None, 7)
             .await
             .unwrap()
             .unwrap();
@@ -602,7 +602,7 @@ match example m|^\x00\xffhello\r\nVersion ([0-9.]+)$| v/$1/",
                 }
                 assert_eq!(stream.read(&mut [0]).await.unwrap(), 0);
             });
-            let service = identify(address, "127.0.0.1", &rules, None, None, None, 7)
+            let service = identify(address, "127.0.0.1", &rules, None, &[], None, 7)
                 .await
                 .unwrap();
             assert_eq!(

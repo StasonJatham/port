@@ -108,6 +108,79 @@ fn local_api_accepts_a_target_without_a_startup_allowlist() {
 }
 
 #[test]
+fn local_api_runs_distinct_jobs_and_cancels_only_the_requested_job() {
+    let first_socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let second_socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let (_server, scans) = Server::start(Command::new(env!("CARGO_BIN_EXE_port")).args([
+        "serve",
+        "--bind",
+        "127.0.0.1:0",
+    ]));
+    let agent = ureq::Agent::config_builder()
+        .proxy(None)
+        .http_status_as_error(false)
+        .timeout_global(Some(Duration::from_secs(3)))
+        .build()
+        .new_agent();
+    let silent_scan = |socket: &UdpSocket| {
+        let port = socket.local_addr().unwrap().port().to_string();
+        json!({"target":"127.0.0.1","flags":["-sU","-p",port,"--udp-timeout","30s"]})
+    };
+    let first_scan = silent_scan(&first_socket);
+    let (status, first) = request(&agent, "POST", &scans, first_scan.clone());
+    assert_eq!(status, 202);
+    let (status, second) = request(&agent, "POST", &scans, silent_scan(&second_socket));
+    assert_eq!(status, 202);
+    assert_ne!(first["id"], second["id"]);
+    let first_job = format!("{scans}/{}", first["id"].as_str().unwrap());
+    let second_job = format!("{scans}/{}", second["id"].as_str().unwrap());
+
+    let deadline = Instant::now() + Duration::from_secs(3);
+    for job in [&first_job, &second_job] {
+        loop {
+            let (status, snapshot) = request(&agent, "GET", job, Value::Null);
+            assert_eq!(status, 200);
+            assert_eq!(snapshot["report"]["status"], "running");
+            if snapshot["report"]["coverage"]["attempted"] == 1 {
+                break;
+            }
+            assert!(Instant::now() < deadline, "{snapshot}");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    let mut duplicate_scan = first_scan.clone();
+    duplicate_scan["ignore_cache"] = json!(true);
+    let (status, duplicate) = request(&agent, "POST", &scans, duplicate_scan);
+    assert_eq!(status, 200);
+    assert_eq!(duplicate["id"], first["id"]);
+    let port = listener.local_addr().unwrap().port();
+    let tcp_scan = json!({"target":"127.0.0.1","flags":["-p",port.to_string()]});
+    assert_eq!(request(&agent, "POST", &scans, tcp_scan.clone()).0, 409);
+
+    assert_eq!(request(&agent, "DELETE", &first_job, Value::Null).0, 202);
+    assert_eq!(finished(&agent, &first_job)["status"], "cancelled");
+    let (status, cached) = request(&agent, "POST", &scans, first_scan);
+    assert_eq!(status, 200);
+    assert_eq!(cached["id"], first["id"]);
+    assert_eq!(cached["report"]["status"], "cancelled");
+    let (_, remaining) = request(&agent, "GET", &second_job, Value::Null);
+    assert_eq!(remaining["report"]["status"], "running");
+
+    let (status, third) = request(&agent, "POST", &scans, tcp_scan);
+    assert_eq!(status, 202);
+    let third_job = format!("{scans}/{}", third["id"].as_str().unwrap());
+    let report = finished(&agent, &third_job);
+    assert_eq!(report["status"], "completed");
+    assert_eq!(report["coverage"]["completed"], 1);
+    assert_eq!(report["findings"][0]["port"], port);
+    assert_eq!(report["findings"][0]["state"], "open");
+    assert_eq!(request(&agent, "DELETE", &second_job, Value::Null).0, 202);
+    assert_eq!(finished(&agent, &second_job)["status"], "cancelled");
+}
+
+#[test]
 fn saved_os_api_uses_the_cli_matcher() {
     let binary = env!("CARGO_BIN_EXE_port");
     let cache = tempfile::tempdir().unwrap();
@@ -294,8 +367,6 @@ fn cli_and_api_inventory_use_the_same_results_and_support_cancellation() {
     let (status, duplicate) = request(&agent, "POST", &scans, udp_scan);
     assert_eq!(status, 200);
     assert_eq!(duplicate["id"], active["id"]);
-    assert_eq!(request(&agent, "POST", &scans, tcp_scan.clone()).0, 409);
-
     let job = format!("{scans}/{}", active["id"].as_str().unwrap());
     assert_eq!(request(&agent, "DELETE", &job, Value::Null).0, 202);
     assert_eq!(finished(&agent, &job)["status"], "cancelled");

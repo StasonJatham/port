@@ -20,7 +20,7 @@ paths:
         reuses the most recent eligible result from the in-memory cache. Successful
         results are reusable for 30 minutes. Failed and cancelled scans are reusable for 60 seconds.
         Deduplication is automatic and atomic within the server process.
-        One job may run at a time, including cleanup after cancellation.
+        Two distinct loopback jobs may run concurrently and share the existing socket budget. A remote job is exclusive. A cancelled job occupies its slot until cleanup finishes.
         The server keeps up to 32 terminal jobs for 30 minutes from completion and evicts the
         oldest first. Retention has a shared budget of 262,144 findings. A single
         larger report can use the entire cache. After expiry or eviction, a
@@ -60,7 +60,7 @@ paths:
               schema:
                 $ref: '#/components/schemas/Error'
         '409':
-          description: A different scan is active.
+          description: Active jobs prevent admission within the target scope or socket budget.
           content:
             application/json:
               schema:
@@ -245,7 +245,8 @@ components:
             Both timing flags accept seconds or an `ms`, `s`, `m`, or `h` suffix.
             `-O` adds TCP fingerprints, local OS identification on loopback, and service-derived OS evidence on other hosts.
             `-sC` and `--script http-title` run the reviewed upstream title script on the captured HTTP response.
-            `--traceroute` adds native ICMP route diagnostics. `-A` combines these inventory capabilities.
+            `--script http-headers` runs the reviewed headers script on the captured GET response.
+            `--traceroute` adds native ICMP route diagnostics. `-A` combines service detection, the title script, OS evidence, and route diagnostics.
             `-n` and `-Pn` are accepted because reverse DNS and host discovery are already disabled.
             Use a separate array item for values. Omit flags to use scan defaults.
     ScanSnapshot:
@@ -282,7 +283,7 @@ components:
             open: {type: integer, minimum: 0}
             closed: {type: integer, minimum: 0}
             uncertain: {type: integer, minimum: 0}
-        process_cpu_us: {type: [integer, 'null'], minimum: 0, description: User and system CPU time used by the API process during the job interval.}
+        process_cpu_us: {type: [integer, 'null'], minimum: 0, description: User and system CPU time used by the API process during the job interval. Includes work from overlapping jobs.}
         process_peak_rss_bytes: {type: [integer, 'null'], minimum: 0, description: Lifetime peak resident memory of the API process in bytes.}
         probe_bytes_sent: {type: integer, minimum: 0, description: Socket bytes written by TCP service and UDP discovery probes.}
         probe_bytes_received: {type: integer, minimum: 0, description: Socket bytes read by TCP service and UDP discovery probes.}
@@ -337,7 +338,7 @@ components:
         address: {type: string}
         os:
           type: object
-          description: The local OS on loopback or an inference from observed service data for remote targets. Insufficient or conflicting evidence yields unknown.
+          description: The local OS on loopback or OS metadata from upstream Nmap service matches for remote targets. Evidence includes source ports, observed OS labels, and operating-system CPEs. The family is unknown when evidence is insufficient, unclassified, or conflicting.
           required: [family, evidence]
           properties:
             family: {type: string}
@@ -417,6 +418,13 @@ components:
                         status: {type: integer}
                         redirect_url: {type: string}
                         text: {type: string}
+                        error: {type: string}
+                    http-headers:
+                      type: object
+                      required: [text]
+                      properties:
+                        status: {type: integer}
+                        text: {type: string, description: Captured GET response headers in wire order.}
                         error: {type: string}
                 cpes:
                   type: array

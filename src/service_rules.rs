@@ -56,6 +56,7 @@ const UPDATE_TIMEOUT: Duration = Duration::from_secs(30);
 pub(crate) struct RuleSet {
     source: String,
     catalog_source_path: Option<PathBuf>,
+    catalog_snapshot: Option<catalog::Snapshot>,
     passive: Option<Matcher>,
     http_rules: Option<HttpRules>,
     redis_rules: Option<Matcher>,
@@ -390,17 +391,16 @@ impl RuleSet {
 
     pub(crate) fn refresh(
         path: &Path,
-        catalog_directory: Option<&Path>,
+        catalog_snapshot: Option<&catalog::Snapshot>,
         previous: Option<&Arc<Self>>,
         prepare_tcp: bool,
     ) -> io::Result<Arc<Self>> {
-        if let Some(directory) = catalog_directory {
-            let snapshot = directory.join("service-matches");
+        if let Some(snapshot) = catalog_snapshot {
             return Self::cached(
-                &snapshot,
+                &snapshot.join("service-matches"),
                 previous,
                 prepare_tcp,
-                catalog::probe_source(&snapshot),
+                Some(snapshot),
             );
         }
         Self::refresh_with(path, previous, prepare_tcp, |path| {
@@ -425,8 +425,9 @@ impl RuleSet {
         path: &Path,
         previous: Option<&Arc<Self>>,
         prepare_tcp: bool,
-        catalog_source_path: Option<PathBuf>,
+        catalog_snapshot: Option<&catalog::Snapshot>,
     ) -> io::Result<Arc<Self>> {
+        let catalog_source_path = catalog_snapshot.and_then(|_| catalog::probe_source(path));
         let source = read_source(path, MAX_FILE_BYTES, "service match rules exceed 2 MiB")?;
         if let Some(previous) = previous.filter(|previous| {
             previous.source == source
@@ -437,6 +438,7 @@ impl RuleSet {
         }
         let mut rules = Self::parse_for(source, prepare_tcp)?;
         rules.catalog_source_path = catalog_source_path;
+        rules.catalog_snapshot = catalog_snapshot.cloned();
         Ok(Arc::new(rules))
     }
 
@@ -562,6 +564,7 @@ impl RuleSet {
         Ok(Self {
             source,
             catalog_source_path: None,
+            catalog_snapshot: None,
             passive: prepare_tcp.then(|| Matcher::build(rules)).transpose()?,
             http_rules,
             redis_rules,
@@ -726,10 +729,14 @@ impl RuleSet {
             .get_or_init(|| async {
                 let path = path.clone();
                 let name = fallback.name.clone();
-                tokio::task::spawn_blocking(move || archived_matcher(&path, &name, protocol))
-                    .await
-                    .ok()
-                    .flatten()
+                let snapshot = self.catalog_snapshot.clone();
+                tokio::task::spawn_blocking(move || {
+                    let _snapshot = snapshot;
+                    archived_matcher(&path, &name, protocol)
+                })
+                .await
+                .ok()
+                .flatten()
             })
             .await;
         matcher.as_ref()?.identify(response)

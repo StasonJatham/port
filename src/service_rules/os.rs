@@ -82,8 +82,11 @@ fn match_os_inputs(inputs: &[impl AsRef<str>]) -> io::Result<Vec<fingerprint::Os
     };
     let path = cache().map_err(database_error)?;
     let directory = super::catalog::cached_directory(&path).map_err(database_error)?;
+    let database_path = directory
+        .as_deref()
+        .map_or_else(|| path, |snapshot| snapshot.join("nmap-os-db"));
     let database = read_source(
-        &directory.map_or(path, |snapshot| snapshot.join("nmap-os-db")),
+        &database_path,
         MAX_DATABASE_BYTES,
         "Nmap OS database exceeds 8 MiB",
     )

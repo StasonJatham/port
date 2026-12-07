@@ -324,12 +324,16 @@ impl ScanReport {
                     writeln!(out, "  CPE  {}", display_safe(cpe))?;
                 }
                 for (id, script) in &fingerprint.scripts {
+                    let mut lines = script.error.as_deref().unwrap_or(&script.text).split('\n');
                     writeln!(
                         out,
                         "  {}  {}",
                         display_safe(id),
-                        display_safe(script.error.as_deref().unwrap_or(&script.text))
+                        display_safe(lines.next().unwrap_or_default())
                     )?;
+                    for line in lines {
+                        writeln!(out, "    {}", display_safe(line))?;
+                    }
                 }
             }
         }
