@@ -5,7 +5,9 @@ use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::OnceLock;
 use std::time::Duration;
-use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
+use tokio::io::{
+    AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader,
+};
 use tokio::net::TcpStream;
 use tokio::time::timeout;
 use tokio_native_tls::{TlsConnector, TlsStream, native_tls};
@@ -15,12 +17,12 @@ const GREETING_WAIT: Duration = Duration::from_millis(150);
 const GREETING_BYTES: u64 = 512;
 const HEADER_BYTES: u64 = 8192;
 
-pub async fn identify(
+pub(crate) async fn identify(
     address: SocketAddr,
     host: &str,
     version: bool,
     checks: &[Check],
-) -> Option<Service> {
+) -> io::Result<Option<Service>> {
     let headers = version || checks.contains(&Check::HttpHeaders);
     let greetings = version || checks.contains(&Check::SshGreeting);
     timeout(SERVICE_DEADLINE, async {
@@ -39,9 +41,12 @@ pub async fn identify(
                 80 | 3000 | 5000 | 8000 | 8008 | 8080 | 8081 | 8888
             );
         if !http && !greetings {
-            return None;
+            return Ok(None);
         }
-        let mut stream = BufReader::new(TcpStream::connect(address).await.ok()?);
+        let Some(stream) = open(address).await? else {
+            return Ok(None);
+        };
+        let mut stream = BufReader::new(stream);
         if greetings {
             let mut line = Vec::new();
             let mut limited = (&mut stream).take(GREETING_BYTES);
@@ -49,20 +54,48 @@ pub async fn identify(
             if line.ends_with(b"\n")
                 && let Some(service) = parse_greeting(&line, version)
             {
-                return Some(service);
+                return Ok(Some(service));
             }
         }
         if http {
-            return read_http(stream, address, &host, "http")
+            return Ok(read_http(stream, address, &host, "http")
                 .await
                 .ok()
-                .flatten();
+                .flatten());
         }
-        None
+        Ok(None)
     })
     .await
-    .ok()
-    .flatten()
+    .unwrap_or(Ok(None))
+}
+
+async fn open(address: SocketAddr) -> io::Result<Option<TcpStream>> {
+    match TcpStream::connect(address).await {
+        Ok(stream) => Ok(Some(stream)),
+        Err(err) if socket_exhausted(&err) => Err(err),
+        Err(_) => Ok(None),
+    }
+}
+
+fn socket_exhausted(err: &io::Error) -> bool {
+    if matches!(
+        err.kind(),
+        io::ErrorKind::OutOfMemory | io::ErrorKind::AddrNotAvailable
+    ) {
+        return true;
+    }
+    #[cfg(unix)]
+    return matches!(
+        err.raw_os_error(),
+        Some(libc::EMFILE | libc::ENFILE | libc::ENOBUFS)
+    );
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Networking::WinSock::{WSAEMFILE, WSAENOBUFS};
+        return matches!(err.raw_os_error(), Some(WSAEMFILE | WSAENOBUFS));
+    }
+    #[cfg(not(any(unix, windows)))]
+    false
 }
 
 fn safe_host(host: &str, address: IpAddr) -> String {
@@ -138,7 +171,7 @@ fn set_product<const N: usize>(service: &mut Service, token: &str, delimiters: [
 }
 
 async fn read_http(
-    mut stream: impl AsyncRead + AsyncWrite + Unpin,
+    mut stream: impl AsyncBufRead + AsyncWrite + Unpin,
     address: SocketAddr,
     host: &str,
     name: &str,
@@ -150,7 +183,7 @@ async fn read_http(
     let request = format!("HEAD / HTTP/1.1\r\nHost: {authority}\r\nConnection: close\r\n\r\n");
     stream.write_all(request.as_bytes()).await?;
     stream.flush().await?;
-    let mut buffer = BufReader::new(stream).take(HEADER_BYTES);
+    let mut buffer = stream.take(HEADER_BYTES);
     let mut response = Vec::new();
     loop {
         let n = buffer.read_until(b'\n', &mut response).await?;
@@ -158,33 +191,51 @@ async fn read_http(
             return Ok(None);
         }
         if response.ends_with(b"\r\n\r\n") || response.ends_with(b"\n\n") {
-            return Ok(parse_http(&response, name));
+            let Some((code, service)) = parse_http(&response, name) else {
+                return Ok(None);
+            };
+            if code == 101 || code >= 200 {
+                return Ok(Some(service));
+            }
+            response.clear();
         }
     }
 }
 
-fn parse_http(header: &[u8], name: &str) -> Option<Service> {
+fn parse_http(header: &[u8], name: &str) -> Option<(u16, Service)> {
     let mut lines = header.split(|&byte| byte == b'\n');
-    let status = clean(lines.next()?);
-    let mut fields = status.split_whitespace();
-    if !matches!(fields.next(), Some("HTTP/1.0" | "HTTP/1.1"))
-        || !(100..600).contains(&fields.next()?.parse::<u16>().ok()?)
-    {
+    let status = lines.next()?;
+    let mut fields = status
+        .strip_suffix(b"\r")
+        .unwrap_or(status)
+        .split(|&byte| byte == b' ');
+    if !matches!(fields.next(), Some(b"HTTP/1.0" | b"HTTP/1.1")) {
         return None;
     }
-    let mut service = observed(name, status);
+    let code = fields.find(|field| !field.is_empty())?;
+    if code.len() != 3 || !code.iter().all(u8::is_ascii_digit) {
+        return None;
+    }
+    let code = str::from_utf8(code).ok()?.parse::<u16>().ok()?;
+    if !(100..600).contains(&code) {
+        return None;
+    }
+    let mut service = observed(name, clean(status));
     for line in lines {
-        let cleaned = clean(line);
-        if let Some((key, value)) = cleaned.split_once(':')
-            && key.eq_ignore_ascii_case("server")
-            && let Some(token) = value.split_whitespace().next()
-        {
+        let Some(value) = line
+            .get(7..)
+            .filter(|_| line[..7].eq_ignore_ascii_case(b"server:"))
+        else {
+            continue;
+        };
+        let value = clean(value);
+        if let Some(token) = value.split_whitespace().next() {
             service.evidence = Some(format!("Server: {}", value.trim()));
             set_product(&mut service, token, ['/']);
             break;
         }
     }
-    Some(service)
+    Some((code, service))
 }
 
 fn tls_connector(verified: bool) -> Option<&'static TlsConnector> {
@@ -207,39 +258,47 @@ async fn connect_tls(
     address: SocketAddr,
     host: &str,
     verified: bool,
-) -> Option<TlsStream<TcpStream>> {
-    let connector = tls_connector(verified)?;
-    let stream = TcpStream::connect(address).await.ok()?;
-    connector.connect(host, stream).await.ok()
+) -> io::Result<Option<TlsStream<TcpStream>>> {
+    let Some(connector) = tls_connector(verified) else {
+        return Ok(None);
+    };
+    let Some(stream) = open(address).await? else {
+        return Ok(None);
+    };
+    Ok(connector.connect(host, stream).await.ok())
 }
 
-async fn identify_tls(address: SocketAddr, host: &str, http: bool) -> Option<Service> {
+async fn identify_tls(address: SocketAddr, host: &str, http: bool) -> io::Result<Option<Service>> {
     if http
-        && let Ok(Some(stream)) =
-            timeout(Duration::from_secs(1), connect_tls(address, host, true)).await
+        && let Some(stream) = timeout(Duration::from_secs(1), connect_tls(address, host, true))
+            .await
+            .unwrap_or(Ok(None))?
     {
         let metadata = tls_metadata(&stream, true);
-        return match timeout(
-            Duration::from_millis(750),
-            read_http(stream, address, host, "https"),
-        )
-        .await
-        {
-            Ok(Ok(Some(mut service))) => {
-                if let Some(certificate) = metadata.and_then(|tls| tls.evidence)
-                    && let Some(headers) = &mut service.evidence
-                {
-                    headers.push_str(" | ");
-                    headers.push_str(&certificate);
+        return Ok(
+            match timeout(
+                Duration::from_millis(750),
+                read_http(BufReader::new(stream), address, host, "https"),
+            )
+            .await
+            {
+                Ok(Ok(Some(mut service))) => {
+                    if let Some(certificate) = metadata.and_then(|tls| tls.evidence)
+                        && let Some(headers) = &mut service.evidence
+                    {
+                        headers.push_str(" | ");
+                        headers.push_str(&certificate);
+                    }
+                    Some(service)
                 }
-                Some(service)
-            }
-            _ => metadata,
-        };
+                _ => metadata,
+            },
+        );
     }
 
-    let stream = connect_tls(address, host, false).await?;
-    tls_metadata(&stream, false)
+    Ok(connect_tls(address, host, false)
+        .await?
+        .and_then(|stream| tls_metadata(&stream, false)))
 }
 
 fn tls_metadata(stream: &TlsStream<TcpStream>, verified: bool) -> Option<Service> {
@@ -282,12 +341,12 @@ mod tests {
             stream.read_line(&mut line).await.unwrap();
             assert_eq!(line, "HEAD / HTTP/1.1\r\n");
             stream
-                .write_all(b"HTTP/1.1 200 OK\r\nServer: example/1.5\r\n\r\n")
+                .write_all(b"HTTP/1.1 103 Early Hints\r\n\r\nHTTP/1.1 200 OK\r\nServer: example/1.5\r\n\r\n")
                 .await
                 .unwrap();
         });
         let client = TcpStream::connect(address).await.unwrap();
-        let service = read_http(client, address, "localhost", "http")
+        let service = read_http(BufReader::new(client), address, "localhost", "http")
             .await
             .unwrap()
             .unwrap();

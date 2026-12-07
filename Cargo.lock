@@ -826,6 +826,7 @@ dependencies = [
  "axum",
  "crossterm",
  "futures-util",
+ "libc",
  "ratatui",
  "rlimit",
  "serde",
@@ -836,6 +837,7 @@ dependencies = [
  "tokio-native-tls",
  "tokio-util",
  "uuid",
+ "windows-sys",
 ]
 
 [[package]]

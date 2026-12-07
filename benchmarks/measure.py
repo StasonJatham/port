@@ -17,7 +17,7 @@ import threading
 import time
 
 HOST = "127.0.0.1"
-CASES = ("small", "medium", "full", "api")
+CASES = ("small", "medium", "full", "full-text", "api")
 
 
 @contextmanager
@@ -92,11 +92,12 @@ def resources(usage):
     }
 
 
-def scan(binary, selection):
+def scan(binary, selection, text):
     with tempfile.TemporaryFile() as output, tempfile.TemporaryFile() as errors:
         start = time.perf_counter()
+        output_flags = ["--plain"] if text else ["--json", "--open"]
         with subprocess.Popen(
-            [binary, "--json", "--open", "-sT", "-p", selection, HOST],
+            [binary, *output_flags, "-sT", "-p", selection, HOST],
             stdin=subprocess.DEVNULL, stdout=output, stderr=errors,
         ) as process:
             usage = wait(process)
@@ -106,7 +107,7 @@ def scan(binary, selection):
         if process.returncode:
             errors.seek(0)
             raise RuntimeError(data[-1800:] + errors.read()[-1800:])
-    return json.loads(data), {"wall_s": elapsed, "response_bytes": len(data), **resources(usage)}
+    return data, {"wall_s": elapsed, "response_bytes": len(data), **resources(usage)}
 
 
 def verify(report, size, expected):
@@ -117,7 +118,8 @@ def verify(report, size, expected):
 
 
 def cli_trials(binary, workload, owned, count, pause):
-    if workload == "full":
+    text = workload == "full-text"
+    if workload in ("full", "full-text"):
         ports = range(1, 65536)
         selection = "-"
     else:
@@ -128,8 +130,14 @@ def cli_trials(binary, workload, owned, count, pause):
     assert owned <= expected
     rows = []
     for _ in range(count):
-        result, measurements = scan(binary, selection)
-        verify(result, len(ports), expected)
+        result, measurements = scan(binary, selection, text)
+        if text:
+            summary = re.search(rb"^Completed in \d+ ms\. (\d+)/(\d+) ports completed, (\d+) open\.$", result, re.M)
+            assert summary and tuple(map(int, summary.groups())) == (len(ports), len(ports), len(expected))
+            found = re.findall(rb"^127\.0\.0\.1 +([0-9]+)/tcp +open +", result, re.M)
+            assert set(map(int, found)) == expected
+        else:
+            verify(json.loads(result), len(ports), expected)
         rows.append(measurements)
         if pause:
             time.sleep(pause)
@@ -143,18 +151,35 @@ def request(connection, verb, path, body=None):
     return response.status, response.read()
 
 
-def api_trials(binary, owned, count):
+def allocation_totals(pid):
+    allocated = re.compile(rb"^ALLOC .*?\[size=(\d+)\]")
+    count = size = 0
+    with subprocess.Popen(["malloc_history", str(pid), "-allEvents"], stdout=subprocess.PIPE) as history:
+        for line in history.stdout:
+            match = allocated.match(line)
+            if match:
+                count += 1
+                size += int(match[1])
+        if history.wait() != 0 or count == 0:
+            raise RuntimeError("malloc_history did not capture allocation events")
+    return count, size
+
+
+def api_trials(binary, owned, count, allocations):
     last = 16384
     ports = sorted(set(range(1, last + 1)) | owned)
     expected = reference(ports)
     assert owned <= expected
     command = [binary, "serve", "--bind", HOST + ":0", "--allow", HOST]
-    with subprocess.Popen(command, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True) as server:
+    env = dict(os.environ, MallocStackLogging="malloc") if allocations else None
+    with subprocess.Popen(command, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True, env=env) as server:
         try:
-            ready = server.stderr.readline()
-            match = re.search(r"http://127\.0\.0\.1:(\d+)", ready)
-            if not match:
-                raise RuntimeError(ready)
+            for line in server.stderr:
+                match = re.search(r"http://127\.0\.0\.1:(\d+)", line)
+                if match:
+                    break
+            else:
+                raise RuntimeError("API did not start")
             connection = http.client.HTTPConnection(HOST, int(match[1]), timeout=10)
             try:
                 selection = f"1-{last}," + ",".join(map(str, sorted(owned)))
@@ -173,6 +198,8 @@ def api_trials(binary, owned, count):
                     time.sleep(0.03)
                 else:
                     raise TimeoutError("API scan did not finish")
+                if allocations:
+                    before_count, before_size = allocation_totals(server.pid)
                 rows = []
                 for _ in range(count):
                     start = time.perf_counter()
@@ -180,13 +207,18 @@ def api_trials(binary, owned, count):
                     elapsed = time.perf_counter() - start
                     assert status == 200 and data == settled
                     rows.append({"wall_s": elapsed, "response_bytes": len(data)})
+                if allocations:
+                    after_count, after_size = allocation_totals(server.pid)
             finally:
                 connection.close()
         finally:
             server.send_signal(signal.SIGINT)
             usage = wait(server)
     assert reference(ports) == expected, "reference listeners changed"
-    return {**summarize(rows), "ports": len(ports), "requests": count, "server_total": resources(usage), "samples": rows}
+    result = {**summarize(rows), "ports": len(ports), "requests": count, "server_total": resources(usage), "samples": rows}
+    if allocations:
+        result["poll_allocations"] = {"count": after_count - before_count, "bytes": after_size - before_size}
+    return result
 
 
 def summarize(rows):
@@ -205,19 +237,22 @@ def main():
     parser.add_argument("--output", type=Path)
     parser.add_argument("--workload", choices=CASES, action="append")
     parser.add_argument("--samples", type=int)
+    parser.add_argument("--allocations", action="store_true", help="Profile API poll allocations separately on macOS.")
     args = parser.parse_args()
     binary = str(args.binary.resolve(strict=True))
     result = {}
-    counts = {"small": 25, "medium": 12, "full": 7, "api": 30}
+    if args.allocations and (sys.platform != "darwin" or args.workload != ["api"]):
+        parser.error("--allocations requires macOS and --workload api")
+    counts = {"small": 25, "medium": 12, "full": 7, "full-text": 7, "api": 30}
     with listeners() as owned:
         for workload in args.workload or CASES:
             count = args.samples or counts[workload]
             if not 1 <= count <= 100:
                 parser.error("--samples must be between 1 and 100")
             if workload == "api":
-                row = api_trials(binary, owned, count)
+                row = api_trials(binary, owned, count, args.allocations)
             else:
-                row = cli_trials(binary, workload, owned, count, 2 if workload == "full" else 0)
+                row = cli_trials(binary, workload, owned, count, 2 if workload in ("full", "full-text") else 0)
                 row["ports_per_second"] = row["ports"] / row["p50_s"]
             result[workload] = row
             print(workload, json.dumps({key: value for key, value in row.items() if key != "samples"}), flush=True)

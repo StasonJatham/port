@@ -11,21 +11,39 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::Widget;
 use std::io::{self, Write};
 use std::sync::{Arc, Mutex};
-use std::thread;
 use std::time::{Duration, Instant};
+use tokio::runtime::Handle;
+use tokio_util::sync::CancellationToken;
 
 pub async fn watch(state: Arc<Mutex<ScanReport>>, monochrome: bool) -> io::Result<()> {
-    tokio::task::spawn_blocking(move || render(state, monochrome))
+    watch_until(state, monochrome, CancellationToken::new()).await
+}
+
+pub async fn watch_until(
+    state: Arc<Mutex<ScanReport>>,
+    monochrome: bool,
+    done: CancellationToken,
+) -> io::Result<()> {
+    let _guard = done.clone().drop_guard();
+    tokio::task::spawn_blocking(move || render(state, monochrome, done))
         .await
         .map_err(io::Error::other)?
 }
 
-fn render(state: Arc<Mutex<ScanReport>>, monochrome: bool) -> io::Result<()> {
+fn render(
+    state: Arc<Mutex<ScanReport>>,
+    monochrome: bool,
+    done: CancellationToken,
+) -> io::Result<()> {
+    let runtime = Handle::current();
     let frames = ['|', '/', '-', '\\'];
     let mut spinner = frames.iter().cycle();
     let started = Instant::now();
     let mut painted = false;
     let rendered = loop {
+        if done.is_cancelled() {
+            break Ok(());
+        }
         let frame_start = Instant::now();
         let (completed, total, open, newest) = {
             let report = state
@@ -64,7 +82,12 @@ fn render(state: Arc<Mutex<ScanReport>>, monochrome: bool) -> io::Result<()> {
         if let Err(err) = write_frame(Line::from(spans)) {
             break Err(err);
         }
-        thread::sleep(Duration::from_millis(125).saturating_sub(frame_start.elapsed()));
+        runtime.block_on(async {
+            tokio::select! {
+                _ = done.cancelled() => {},
+                _ = tokio::time::sleep(Duration::from_millis(125).saturating_sub(frame_start.elapsed())) => {},
+            }
+        });
     };
     if painted {
         let cleared =

@@ -1,4 +1,5 @@
 use port::{api, options, report::ScanReport, report::Status, scan, tui};
+use std::ffi::{OsStr, OsString};
 use std::io::{self, IsTerminal};
 use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
@@ -32,7 +33,7 @@ const LOGO: &str = include_str!("../assets/port-banner.txt");
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> ExitCode {
-    let args = std::env::args().skip(1).collect::<Vec<_>>();
+    let args = std::env::args_os().skip(1).collect::<Vec<_>>();
     match command(&args).await {
         Ok(code) => code,
         Err(err) if err.kind() == io::ErrorKind::BrokenPipe => ExitCode::SUCCESS,
@@ -43,12 +44,15 @@ async fn main() -> ExitCode {
     }
 }
 
-async fn command(args: &[String]) -> io::Result<ExitCode> {
-    match args.first().map(String::as_str) {
+async fn command(args: &[OsString]) -> io::Result<ExitCode> {
+    match args.first().map(|arg| arg_text(arg)).transpose()? {
         None | Some("-h" | "--help") => println!("{HELP}"),
         Some("-V" | "--version") => println!("port {}", env!("CARGO_PKG_VERSION")),
         Some("serve") => {
-            if matches!(args.get(1).map(String::as_str), Some("-h" | "--help")) {
+            if matches!(
+                args.get(1).and_then(|arg| arg.to_str()),
+                Some("-h" | "--help")
+            ) {
                 println!(
                     "Usage: port serve --allow <ip> [--allow <ip> ...] [--bind <loopback:port>]"
                 );
@@ -60,7 +64,7 @@ async fn command(args: &[String]) -> io::Result<ExitCode> {
         Some(_)
             if args
                 .iter()
-                .any(|arg| matches!(arg.as_str(), "-h" | "--help")) =>
+                .any(|arg| matches!(arg.to_str(), Some("-h" | "--help"))) =>
         {
             println!("{HELP}")
         }
@@ -69,15 +73,16 @@ async fn command(args: &[String]) -> io::Result<ExitCode> {
     Ok(ExitCode::SUCCESS)
 }
 
-fn server_options(args: &[String]) -> io::Result<(SocketAddr, Vec<IpAddr>)> {
+fn server_options(args: &[OsString]) -> io::Result<(SocketAddr, Vec<IpAddr>)> {
     let mut args = args.iter();
     let mut bind = SocketAddr::from(([127, 0, 0, 1], 8080));
     let mut allow = Vec::new();
     while let Some(flag) = args.next() {
-        let value = args
-            .next()
-            .ok_or_else(|| invalid(format!("{flag:?} needs an address")))?;
-        match flag.as_str() {
+        let value = arg_text(
+            args.next()
+                .ok_or_else(|| invalid(format!("{flag:?} needs an address")))?,
+        )?;
+        match arg_text(flag)? {
             "--bind" => {
                 bind = value
                     .parse()
@@ -100,7 +105,7 @@ fn server_options(args: &[String]) -> io::Result<(SocketAddr, Vec<IpAddr>)> {
     Ok((bind, allow))
 }
 
-async fn scan_command(args: &[String]) -> io::Result<ExitCode> {
+async fn scan_command(args: &[OsString]) -> io::Result<ExitCode> {
     let command = ScanCommand::parse(args)?;
     let stdout_is_json = command.json
         || command
@@ -136,12 +141,14 @@ async fn scan_command(args: &[String]) -> io::Result<ExitCode> {
     let display = live.then(|| {
         let state = state.clone();
         let monochrome = std::env::var_os("NO_COLOR").is_some();
-        tokio::spawn(async move {
-            let _ = tui::watch(state, monochrome).await;
-        })
+        let done = CancellationToken::new();
+        let task = tokio::spawn(tui::watch_until(state, monochrome, done.clone()));
+        (done.drop_guard(), task)
     });
-    scan::run(request, state.clone(), cancel.clone()).await;
-    if let Some(task) = display {
+    let keep_closed = stdout_is_json || command.json_file.is_some();
+    scan::run_with_closed(request, state.clone(), cancel.clone(), keep_closed).await;
+    if let Some((done, task)) = display {
+        drop(done);
         let _ = task.await;
     }
     sigint.abort();
@@ -172,7 +179,7 @@ struct ScanCommand {
 }
 
 impl ScanCommand {
-    fn parse(args: &[String]) -> io::Result<Self> {
+    fn parse(args: &[OsString]) -> io::Result<Self> {
         let mut command = Self {
             target: String::new(),
             flags: Vec::new(),
@@ -183,7 +190,8 @@ impl ScanCommand {
         };
         let mut args = args.iter();
         while let Some(arg) = args.next() {
-            match arg.as_str() {
+            let arg = arg_text(arg)?;
+            match arg {
                 "--json" => command.json = true,
                 "--plain" => command.plain = true,
                 "-oN" | "-oJ" => {
@@ -201,16 +209,18 @@ impl ScanCommand {
                     *slot = Some(PathBuf::from(path));
                 }
                 flag if flag.starts_with('-') => {
-                    command.flags.push(arg.clone());
+                    command.flags.push(flag.to_owned());
                     if options::takes_value(flag) {
                         command.flags.push(
-                            args.next()
-                                .ok_or_else(|| invalid(format!("{flag} needs a value")))?
-                                .clone(),
+                            arg_text(
+                                args.next()
+                                    .ok_or_else(|| invalid(format!("{flag} needs a value")))?,
+                            )?
+                            .to_owned(),
                         );
                     }
                 }
-                _ if command.target.is_empty() => command.target.clone_from(arg),
+                target if command.target.is_empty() => command.target = target.to_owned(),
                 _ => return Err(invalid("provide exactly one scan target")),
             }
         }
@@ -230,6 +240,11 @@ impl ScanCommand {
         }
         Ok(command)
     }
+}
+
+fn arg_text(arg: &OsStr) -> io::Result<&str> {
+    arg.to_str()
+        .ok_or_else(|| invalid("flags and targets must be valid UTF-8"))
 }
 
 fn invalid(message: impl Into<String>) -> io::Error {

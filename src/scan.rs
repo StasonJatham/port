@@ -3,7 +3,7 @@ use crate::report::{Finding, PortState, Protocol, ScanReport, hint};
 use crate::service;
 use futures_util::{StreamExt, stream};
 use std::io;
-use std::net::{IpAddr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -77,14 +77,30 @@ fn hostname(value: &str) -> Result<String, String> {
 }
 
 pub async fn run(request: ScanRequest, state: Arc<Mutex<ScanReport>>, cancel: CancellationToken) {
+    run_with_closed(request, state, cancel, true).await;
+}
+
+pub async fn run_with_closed(
+    request: ScanRequest,
+    state: Arc<Mutex<ScanReport>>,
+    cancel: CancellationToken,
+    keep_closed: bool,
+) {
     let start = Instant::now();
-    let result = discover(&request, &state, &cancel, start).await;
-    if result.is_ok()
-        && !cancel.is_cancelled()
-        && (request.options.version || !request.options.checks.is_empty())
-    {
-        enrich(&request, &state, &cancel, start).await;
+    let result = async {
+        let budget = crate::request::socket_budget()
+            .map_err(|e| format!("cannot read socket budget: {e}"))?;
+        if budget == 0 {
+            return Err("descriptor limit is too low to open scan sockets".into());
+        }
+        discover(&request, &state, &cancel, start, budget, keep_closed).await?;
+        if !cancel.is_cancelled() && (request.options.version || !request.options.checks.is_empty())
+        {
+            enrich(&request, &state, &cancel, start, budget).await?;
+        }
+        Ok(())
     }
+    .await;
     let mut report = state.lock().unwrap_or_else(|e| e.into_inner());
     report.finish(result, cancel.is_cancelled(), start.elapsed());
 }
@@ -94,12 +110,9 @@ async fn discover(
     state: &Mutex<ScanReport>,
     cancel: &CancellationToken,
     start: Instant,
+    budget: usize,
+    keep_closed: bool,
 ) -> Result<(), String> {
-    let budget =
-        crate::request::socket_budget().map_err(|e| format!("cannot read socket budget: {e}"))?;
-    if budget == 0 {
-        return Err("descriptor limit is too low to open scan sockets".into());
-    }
     let attempted = AtomicUsize::new(0);
     let mut completed = 0;
     let mut pending = Vec::with_capacity(64);
@@ -159,7 +172,9 @@ async fn discover(
             };
             completed += 1;
             let open = port_state == PortState::Open;
-            if open || !request.options.open_only {
+            if open
+                || (!request.options.open_only && (keep_closed || port_state != PortState::Closed))
+            {
                 pending.push(Finding {
                     address: address.ip(),
                     protocol,
@@ -261,16 +276,31 @@ async fn retry_tcp_connect(
 
 async fn udp_response(address: SocketAddr) -> io::Result<()> {
     let source = if address.is_ipv6() {
-        "[::]:0"
+        IpAddr::V6(Ipv6Addr::UNSPECIFIED)
     } else {
-        "0.0.0.0:0"
+        IpAddr::V4(Ipv4Addr::UNSPECIFIED)
     };
-    let socket = UdpSocket::bind(source).await?;
+    let socket = UdpSocket::bind(SocketAddr::new(source, 0)).await?;
     socket.connect(address).await?;
     socket.send(&[]).await?;
     let mut response = [0; 1];
-    while socket.recv(&mut response).await? == 0 {}
-    Ok(())
+    loop {
+        match socket.recv(&mut response).await {
+            Ok(0) => {}
+            Ok(_) => return Ok(()),
+            #[cfg(windows)]
+            Err(err) => {
+                use windows_sys::Win32::Networking::WinSock::{WSAECONNRESET, WSAEMSGSIZE};
+                return match err.raw_os_error() {
+                    Some(WSAEMSGSIZE) => Ok(()),
+                    Some(WSAECONNRESET) => Err(io::ErrorKind::ConnectionRefused.into()),
+                    _ => Err(err),
+                };
+            }
+            #[cfg(not(windows))]
+            Err(err) => return Err(err),
+        }
+    }
 }
 
 async fn enrich(
@@ -278,7 +308,8 @@ async fn enrich(
     state: &Mutex<ScanReport>,
     cancel: &CancellationToken,
     start: Instant,
-) {
+    budget: usize,
+) -> Result<(), String> {
     let open = {
         let report = state.lock().unwrap_or_else(|e| e.into_inner());
         report
@@ -294,6 +325,7 @@ async fn enrich(
             .map(|(index, address)| async move {
                 (
                     index,
+                    address,
                     service::identify(
                         address,
                         &request.target,
@@ -303,19 +335,22 @@ async fn enrich(
                     .await,
                 )
             })
-            .buffer_unordered(16),
+            .buffer_unordered(budget.min(16)),
     );
-    while let Some((index, identification)) = tokio::select! {
+    while let Some((index, address, identification)) = tokio::select! {
         biased;
         _ = cancel.cancelled() => None,
         result = probes.next() => result,
     } {
+        let identification =
+            identification.map_err(|err| format!("service probe for {address} failed: {err}"))?;
         let mut report = state.lock().unwrap_or_else(|e| e.into_inner());
         if identification.is_some() {
             report.findings[index].service = identification;
         }
         report.elapsed_ms = elapsed_ms(start);
     }
+    Ok(())
 }
 
 fn elapsed_ms(start: Instant) -> u64 {
