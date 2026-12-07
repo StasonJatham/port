@@ -25,7 +25,7 @@ Scan options:
   --script <names>            Select built-in read-only inventory checks
   -O                          Collect TCP fingerprints and service-derived OS hints
   --traceroute                Trace the route to the resolved target
-  -A                          Combine service checks, OS hints, and traceroute
+  -A                          Combine service checks, OS diagnostics, and traceroute
   --details                   Identify services and run default checks
   --tcp-timeout <duration>    TCP deadline per attempt
   --udp-timeout <duration>    UDP deadline per attempt

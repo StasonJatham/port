@@ -108,14 +108,29 @@ The 4,096-port findings matched in all three pairs. Full-range findings matched 
 
 ## UDP loopback comparison
 
-Seven alternating pairs compared `port` and RustScan 2.4.1 on the same macOS ARM host. A fixture bound 128 UDP ports on loopback. Four returned a datagram and 124 stayed silent. Both scanners used 64 in-flight probes, a 300 ms deadline, and one attempt per port. All 14 runs reported exactly the four responding ports, and `port` recorded complete coverage.
+Seven rounds compared `port` at `091ecbd`, RustScan 2.4.1, and Naabu 2.8.0 on the same macOS ARM host. Each round rotated the scanner order. A fixture bound 128 UDP ports on loopback. Four returned a datagram regardless of the probe payload and 124 stayed silent. The fixture recorded exactly one datagram per endpoint in every run. All 21 runs reported the exact four-port open set, and `port` recorded 128/128 completed probes each time.
 
 | Scanner | Median wall | p95 wall | Median CPU | Median peak RSS |
 | --- | ---: | ---: | ---: | ---: |
-| `port` | 0.618 s | 0.852 s | 0.0137 s | 2.97 MiB |
-| RustScan | 0.620 s | 0.622 s | 0.0143 s | 6.84 MiB |
+| `port` | 0.620 s | 0.791 s | 0.0163 s | 3.05 MiB |
+| RustScan | 0.619 s | 0.626 s | 0.0164 s | 6.84 MiB |
+| Naabu | 1.678 s | 1.682 s | 0.0931 s | 60.77 MiB |
 
-Two waves of silent probes account for about 600 ms of each run. With seven samples, p95 is the slowest observed run. Nmap's UDP scan required elevated privileges on this host.
+All three used a 300 ms deadline and one attempt per port. `port` and RustScan used a 64-probe socket budget, so two waves of silent probes account for about 600 ms. Naabu used UDP connect ports (`u:<port>`), a rate limit of 25,000, and `-warm-up-time 1`. Its median wall time includes that one-second wait. The pinned Naabu version normalizes a zero warm-up to two seconds. [Naabu warm-up validation](https://github.com/projectdiscovery/naabu/blob/0c92bf095e9a6cd886966b9d646f790d9834f52f/pkg/runner/validate.go#L199-L202)
+
+With seven samples, p95 is the slowest run. An earlier seven-pair comparison measured medians of 0.618 s wall, 0.0137 s CPU, and 2.97 MiB peak RSS for `port`, and 0.620 s, 0.0143 s, and 6.84 MiB for RustScan. Nmap's UDP scan required elevated privileges on this host.
+
+## TCP fingerprint discovery control
+
+Seven rounds compared `port` at `091ecbd`, the preceding build at `e4899b8`, and RustScan 2.4.1 over all 65,535 loopback TCP ports with service identification and OS diagnostics disabled. All 21 runs matched the reference open set.
+
+| Scanner | Median wall | p95 wall | Median CPU | Median peak RSS |
+| --- | ---: | ---: | ---: | ---: |
+| `port` with optional fingerprint support | 0.721 s | 0.912 s | 0.716 s | 3.05 MiB |
+| `port` baseline | 0.760 s | 1.222 s | 0.746 s | 2.97 MiB |
+| RustScan | 0.811 s | 0.865 s | 0.794 s | 4.73 MiB |
+
+An initial three-round run favored the `port` baseline by 28 ms at the median. The elapsed-time ordering varied across the two runs. The seven-round median peak RSS was 0.08 MiB higher for `port` with optional fingerprint support.
 
 ## Reproduce locally
 

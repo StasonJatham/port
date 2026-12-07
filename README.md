@@ -77,7 +77,7 @@ Both scanners spent most of the full-range run waiting for probe deadlines. [Cov
 
 ![Routed TCP benchmark comparing port and RustScan across 4,096 and 65,535 ports.](assets/benchmark-routed.png)
 
-In seven paired UDP loopback scans, both tools found the same four responders. Median wall time was 0.618 s for `port` and 0.620 s for RustScan. [UDP comparison](docs/BENCHMARKS.md#udp-loopback-comparison)
+Across 21 UDP loopback scans, `port`, RustScan, and Naabu all found the same four responders. `port` and RustScan finished near 0.62 s at the median. [UDP results and Naabu warm-up notes](docs/BENCHMARKS.md#udp-loopback-comparison)
 
 ## Sources and License
 

@@ -299,6 +299,7 @@ fn named_port(name: &str) -> (Option<u16>, Option<u16>) {
         "mysql" => tcp(3306),
         "rdp" | "ms-wbt-server" => both(3389),
         "ipsec-nat-t" => udp(4500),
+        "sip" => both(5060),
         "mdns" => udp(5353),
         "postgresql" => tcp(5432),
         "amqp" => tcp(5672),
@@ -358,14 +359,14 @@ mod tests {
         let flags = [
             "-sT",
             "-sU",
-            "-pHTTP,domain,http-alt,U:ntp",
+            "-pHTTP,domain,http-alt,sip,U:ntp",
             "--exclude-ports=T:domain",
             "-A",
             "--script=safe",
         ];
         let options = Options::parse(&flags.map(str::to_owned)).unwrap();
-        assert_eq!(options.tcp, [80, 8080]);
-        assert_eq!(options.udp, [53, 123]);
+        assert_eq!(options.tcp, [80, 5060, 8080]);
+        assert_eq!(options.udp, [53, 123, 5060]);
         assert!(options.version && options.os && options.traceroute);
         assert_eq!(options.checks, DEFAULT_CHECKS);
     }

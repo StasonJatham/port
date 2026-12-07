@@ -336,6 +336,7 @@ pub(crate) fn hint(protocol: Protocol, port: u16) -> Option<Service> {
         (Protocol::Tcp, 443 | 8443) => "https",
         (Protocol::Tcp, 445) => "smb",
         (Protocol::Tcp, 3306) => "mysql",
+        (_, 5060) => "sip",
         (Protocol::Tcp, 5432) => "postgresql",
         (Protocol::Tcp, 6379) => "redis",
         (Protocol::Udp, 123) => "ntp",
