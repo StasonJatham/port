@@ -6,14 +6,29 @@
 
 Scan only systems you own or have explicit permission to test.
 
+## Install
+
+On macOS or Linux, paste this into sh, Bash, or Zsh.
+
+```sh
+port_installer=$(curl -fsSL https://raw.githubusercontent.com/StasonJatham/port/main/install.sh) && sh -c "$port_installer" && export PATH="$HOME/.local/bin${PATH:+:$PATH}"
+```
+
+On Windows, paste this into PowerShell.
+
+```powershell
+& ([scriptblock]::Create((irm https://raw.githubusercontent.com/StasonJatham/port/main/install.ps1)))
+```
+
+The installer verifies the latest release binary and installs it for your user account. Run `port --version` in the same terminal. Run the same installer again to upgrade. [GitHub releases](https://github.com/StasonJatham/port/releases)
+
 ## Run
 
 ```sh
-cargo build --release --locked
-target/release/port -sT -p- --open 127.0.0.1
-target/release/port -sT -sU -p T:8080,U:53 --json 127.0.0.1
-target/release/port -sV -sC -p 8080,8443 -oJ inventory.json 127.0.0.1
-target/release/port -A -p http,https --tcp-timeout 750ms --max-rate 100 127.0.0.1
+port -sT -p- --open 127.0.0.1
+port -sT -sU -p T:8080,U:53 --json 127.0.0.1
+port -sV -sC -p 8080,8443 -oJ inventory.json 127.0.0.1
+port -A -p http,https --tcp-timeout 750ms --max-rate 100 127.0.0.1
 ```
 
 With no port list, TCP checks 34 common ports and UDP checks 12 common ports. `-p-` selects 1 through 65,535 for each chosen protocol. `-oN` writes native text and `-oJ` writes JSON. Native text omits closed ports from the table. Use `--open` to limit either format to confirmed open ports.
@@ -32,7 +47,7 @@ UDP reports a nonempty reply as open and a connection refusal as closed when the
 
 ## Portability
 
-Each supported platform uses one build with the full CLI, service checks, Ratatui view, and HTTP API. The same TCP and UDP scanner runs on Apple silicon, Windows x86 and x86-64, and Linux x86, x86-64, ARMv7, and ARM64. The startup logo is embedded, and the executable can run from any directory.
+Each supported platform uses one build with the full CLI, service checks, Ratatui view, and HTTP API. Releases cover Apple silicon and Intel Macs, Windows x86 and x86-64, and Linux x86, x86-64, ARMv7 hard-float, and ARM64. The startup logo is embedded, and the executable can run from any directory.
 
 Build with `cargo build --release --locked`. On Linux, install your distribution's OpenSSL development package and `pkg-config` before building. Windows uses the MSVC Rust toolchain. [Native TLS backends](https://docs.rs/native-tls/latest/native_tls/)
 
@@ -41,7 +56,7 @@ Windows x86 and x86-64, plus Linux x86, x86-64, ARMv7, and ARM64, pass `cargo ch
 ## HTTP API
 
 ```sh
-target/release/port serve --allow 127.0.0.1
+port serve --allow 127.0.0.1
 curl -sS http://127.0.0.1:8080/v1/scans \
   -H 'Content-Type: application/json' \
   -d '{"target":"127.0.0.1","flags":["-sT","-p","8080,8443"]}'
