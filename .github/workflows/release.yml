@@ -101,11 +101,13 @@ jobs:
         runner: [ubuntu-24.04, macos-15, windows-2025]
     runs-on: ${{ matrix.runner }}
     steps:
-      - name: Install with sh
+      - name: Install and invoke port in the same shell
         if: runner.os != 'Windows'
         shell: bash
         run: |
-          port_installer=$(curl -fsSL https://raw.githubusercontent.com/StasonJatham/port/main/install.sh) && sh -c "$port_installer" && export PATH="$HOME/.local/bin${PATH:+:$PATH}"
+          HOME=$(mktemp -d "$RUNNER_TEMP/port-install.XXXXXXXX")
+          export HOME
+          port_installer=$(curl -fsSL https://raw.githubusercontent.com/StasonJatham/port/main/install.sh) && eval "$port_installer"
           test "$(command -v port)" = "$HOME/.local/bin/port"
           test "$(port --version)" = "port ${GITHUB_REF_NAME#v}"
       - name: Install with PowerShell

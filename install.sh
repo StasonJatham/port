@@ -1,4 +1,5 @@
 #!/bin/sh
+ZDOTDIR="${ZDOTDIR:-$HOME}" sh <<'PORT_INSTALL' &&
 set -eu
 
 system=$(uname -s)
@@ -68,3 +69,8 @@ case "${login_shell##*/}" in
 esac
 add_path "$profile"
 printf 'Installed %s\n' "$bin/port"
+PORT_INSTALL
+case "${PATH-}" in
+    "$HOME/.local/bin"|"$HOME/.local/bin":*) ;;
+    *) export PATH="$HOME/.local/bin${PATH:+:$PATH}" ;;
+esac
