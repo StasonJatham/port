@@ -272,7 +272,7 @@ impl Discovery {
                 service: None,
             });
         }
-        if open || self.pending.len() >= 64 {
+        if self.pending.len() >= 64 {
             self.publish();
         }
     }

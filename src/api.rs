@@ -262,7 +262,7 @@ pub async fn serve(bind: SocketAddr, allowed: Vec<IpAddr>) -> io::Result<()> {
     eprintln!("port API listening on http://{address}");
     let result = axum::serve(listener, app)
         .with_graceful_shutdown(async move {
-            let _ = tokio::signal::ctrl_c().await;
+            shutdown_signal().await;
             shutdown.cancel();
         })
         .await;
@@ -272,6 +272,20 @@ pub async fn serve(bind: SocketAddr, allowed: Vec<IpAddr>) -> io::Result<()> {
         worker.await.map_err(io::Error::other)?;
     }
     result
+}
+
+async fn shutdown_signal() {
+    #[cfg(unix)]
+    if let Ok(mut terminate) =
+        tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+    {
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {}
+            _ = terminate.recv() => {}
+        }
+        return;
+    }
+    let _ = tokio::signal::ctrl_c().await;
 }
 
 fn shutting_down() -> ApiError {

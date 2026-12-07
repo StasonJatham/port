@@ -10,6 +10,22 @@ Nmap uses `-T4` and skips host discovery, DNS, and retries. Naabu uses connect m
 
 ## Portable Mio TCP discovery
 
+### v0.2.0 verification
+
+Five rotating full-range rounds on Apple M4 compared the release build, the preceding `be6c81f` build and RustScan 2.4.1. All 15 scans matched the independent loopback open set. Both `port` builds completed every one of the 65,535 probes per run.
+
+| Scanner | Median wall | p95 wall | Median CPU | Median peak RSS |
+| --- | ---: | ---: | ---: | ---: |
+| `port` v0.2.0 | 0.749 s | 0.793 s | 0.706 s | 3.11 MiB |
+| `port` at `be6c81f` | 0.818 s | 0.842 s | 0.758 s | 3.11 MiB |
+| RustScan | 0.821 s | 0.853 s | 0.785 s | 4.73 MiB |
+
+Fifteen additional pairs on 256 owned open listeners measured batched result publication. Median wall time was about 28 ms in both builds. Median CPU time was 17.2 ms with batching and 17.5 ms before. The slowest run fell from 32.3 ms to 29.3 ms. No open ports were missed.
+
+The REST check scanned 16,388 loopback ports and then polled the completed result 50 times. Each poll returned the same 1.64 MB JSON response. Median poll time was 0.196 ms and server peak RSS was 8.27 MiB, including the scan. Separate release-binary checks covered API cancellation and deduplication, HTTPS headers, cache refresh, and restoration of wide and narrow terminals.
+
+### Extended discovery comparison
+
 The comparison uses the full release at `1c9fc7c` and RustScan 2.4.1 at `b46f982`. An Apple M4 with macOS 27.2.1 ran the tools in rotating order with TCP connect, a 500 ms deadline, and a 512-socket budget. Each full-range run was followed by a two-second pause. Both tools matched the independent loopback reference in every trial. `port` also verified the requested, attempted, and completed counts.
 
 The full 65,535-port workload ran in 21 paired rounds. Percentiles use nearest rank, so p95 is the second-slowest sample and p99 is the slowest.

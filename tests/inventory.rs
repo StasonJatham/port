@@ -1,0 +1,142 @@
+use serde_json::{Value, json};
+use std::io::{BufRead, BufReader};
+use std::net::{TcpListener, UdpSocket};
+use std::process::{Child, Command, Stdio};
+use std::time::{Duration, Instant};
+
+struct Server(Child);
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+fn request(agent: &ureq::Agent, method: &str, url: &str, body: Value) -> (u16, Value) {
+    let mut response = match method {
+        "POST" => agent
+            .post(url)
+            .header("Content-Type", "application/json")
+            .send(body.to_string()),
+        "GET" => agent.get(url).call(),
+        "DELETE" => agent.delete(url).call(),
+        _ => unreachable!(),
+    }
+    .unwrap();
+    let status = response.status().as_u16();
+    let body = response.body_mut().read_to_string().unwrap();
+    let payload = if body.is_empty() {
+        Value::Null
+    } else {
+        serde_json::from_str(&body).unwrap()
+    };
+    (status, payload)
+}
+
+fn finished(agent: &ureq::Agent, url: &str) -> Value {
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        let (status, snapshot) = request(agent, "GET", url, Value::Null);
+        assert_eq!(status, 200);
+        if snapshot["report"]["status"] != "running" {
+            return snapshot["report"].clone();
+        }
+        assert!(Instant::now() < deadline, "{snapshot}");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[test]
+fn cli_and_api_inventory_use_the_same_results_and_support_cancellation() {
+    let binary = env!("CARGO_BIN_EXE_port");
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let tcp = listener.local_addr().unwrap().port();
+    let silent = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let udp = silent.local_addr().unwrap().port();
+    let cli = Command::new(binary)
+        .args([
+            "--json",
+            "--open",
+            "-sT",
+            "-p",
+            &tcp.to_string(),
+            "127.0.0.1",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        cli.status.success(),
+        "{}",
+        String::from_utf8_lossy(&cli.stderr)
+    );
+    let cli: Value = serde_json::from_slice(&cli.stdout).unwrap();
+    assert_eq!(cli["status"], "completed");
+    assert_eq!(cli["coverage"]["completed"], 1);
+    assert_eq!(cli["findings"][0]["port"], tcp);
+    assert_eq!(cli["findings"][0]["state"], "open");
+
+    let mut server = Server(
+        Command::new(binary)
+            .args(["serve", "--bind", "127.0.0.1:0", "--allow", "127.0.0.1"])
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    let mut line = String::new();
+    BufReader::new(server.0.stderr.take().unwrap())
+        .read_line(&mut line)
+        .unwrap();
+    let address = line.trim().strip_prefix("port API listening on ").unwrap();
+    let scans = format!("{address}/v1/scans");
+    let agent = ureq::Agent::config_builder()
+        .proxy(None)
+        .http_status_as_error(false)
+        .timeout_global(Some(Duration::from_secs(3)))
+        .build()
+        .new_agent();
+
+    let tcp_scan = json!({"target":"127.0.0.1","flags":["--open","-p",tcp.to_string()]});
+    let udp_scan =
+        json!({"target":"127.0.0.1","flags":["-sU","-p",udp.to_string(),"--udp-timeout","5s"]});
+    assert_eq!(
+        request(&agent, "POST", &scans, json!({"target":"127.0.0.2"})).0,
+        403
+    );
+    let (status, active) = request(&agent, "POST", &scans, udp_scan.clone());
+    assert_eq!(status, 202);
+    let (status, duplicate) = request(&agent, "POST", &scans, udp_scan);
+    assert_eq!(status, 200);
+    assert_eq!(duplicate["id"], active["id"]);
+    assert_eq!(request(&agent, "POST", &scans, tcp_scan.clone()).0, 409);
+
+    let job = format!("{scans}/{}", active["id"].as_str().unwrap());
+    assert_eq!(request(&agent, "DELETE", &job, Value::Null).0, 202);
+    assert_eq!(finished(&agent, &job)["status"], "cancelled");
+    assert_eq!(request(&agent, "DELETE", &job, Value::Null).0, 204);
+
+    let (status, completed) = request(&agent, "POST", &scans, tcp_scan);
+    assert_eq!(status, 202);
+    let job = format!("{scans}/{}", completed["id"].as_str().unwrap());
+    let api = finished(&agent, &job);
+    assert_eq!(api["status"], "completed");
+    assert_eq!(api["coverage"], cli["coverage"]);
+    assert_eq!(api["findings"], cli["findings"]);
+
+    #[cfg(unix)]
+    {
+        assert_eq!(
+            unsafe { libc::kill(server.0.id() as libc::pid_t, libc::SIGTERM) },
+            0
+        );
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            if let Some(status) = server.0.try_wait().unwrap() {
+                assert!(status.success(), "{status}");
+                break;
+            }
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+}

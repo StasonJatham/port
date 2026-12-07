@@ -52,18 +52,6 @@ impl From<&Options> for Scope {
     }
 }
 
-pub async fn watch(state: Arc<Mutex<ScanReport>>, monochrome: bool) -> io::Result<()> {
-    watch_until(state, monochrome, CancellationToken::new()).await
-}
-
-pub async fn watch_until(
-    state: Arc<Mutex<ScanReport>>,
-    monochrome: bool,
-    done: CancellationToken,
-) -> io::Result<()> {
-    watch_scan(state, monochrome, done, Scope::default()).await
-}
-
 pub async fn watch_scan(
     state: Arc<Mutex<ScanReport>>,
     monochrome: bool,
