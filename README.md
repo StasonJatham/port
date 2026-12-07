@@ -43,5 +43,6 @@ Poll `GET /v1/scans/{id}` for status, coverage, and current findings. Use `DELET
 `port` implements its scanner and inventory checks independently. The competitor tools are separate benchmark executables. Upstream code, service databases, and NSE scripts are excluded from the build. [Nmap Public Source License](https://nmap.org/npsl/npsl-annotated.html)
 
 - [Full-range TCP benchmark](docs/BENCHMARKS.md)
+- [Performance audit and reproduction commands](PERFORMANCE.md)
 - [Project plan, compatibility, and source review](docs/PLAN.md)
 - [Agent instructions](AGENTS.md)

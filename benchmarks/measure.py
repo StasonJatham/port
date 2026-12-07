@@ -1,23 +1,29 @@
 import argparse
 from contextlib import ExitStack, contextmanager
+import errno
+import fcntl
 import http.client
 import json
 import math
 import os
 from pathlib import Path
+import pty
 import re
+import select
 import selectors
 import signal
 import socket
 from statistics import median
+import struct
 import subprocess
 import sys
 import tempfile
+import termios
 import threading
 import time
 
 HOST = "127.0.0.1"
-CASES = ("small", "medium", "full", "full-text", "api")
+CASES = ("small", "medium", "full", "full-text", "tty", "api")
 
 
 @contextmanager
@@ -132,8 +138,12 @@ def cli_trials(binary, workload, owned, count, pause):
     for _ in range(count):
         result, measurements = scan(binary, selection, text)
         if text:
-            summary = re.search(rb"^Completed in \d+ ms\. (\d+)/(\d+) ports completed, (\d+) open\.$", result, re.M)
-            assert summary and tuple(map(int, summary.groups())) == (len(ports), len(ports), len(expected))
+            summary = re.search(
+                rb"^Completed in \d+ ms\. (\d+)/(\d+) ports completed, (\d+) open\.$",
+                result, re.M,
+            )
+            assert summary, result
+            assert tuple(map(int, summary.groups())) == (len(ports), len(ports), len(expected))
             found = re.findall(rb"^127\.0\.0\.1 +([0-9]+)/tcp +open +", result, re.M)
             assert set(map(int, found)) == expected
         else:
@@ -149,6 +159,45 @@ def request(connection, verb, path, body=None):
     connection.request(verb, path, body, {"Content-Type": "application/json"} if body else {})
     response = connection.getresponse()
     return response.status, response.read()
+
+
+def tty_trials(binary, count):
+    rows = []
+    for _ in range(count):
+        master, slave = pty.openpty()
+        try:
+            fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 100, 0, 0))
+            start = time.perf_counter()
+            scan = subprocess.Popen(
+                [binary, "-sT", "-p", "1-128", HOST],
+                stdout=slave, stderr=slave, env=dict(os.environ, TERM="xterm-256color"),
+            )
+        finally:
+            os.close(slave)
+        with scan:
+            try:
+                data = bytearray()
+                while True:
+                    if not select.select([master], [], [], 3)[0]:
+                        raise TimeoutError("terminal output stalled")
+                    try:
+                        chunk = os.read(master, 8192)
+                    except OSError as err:
+                        if err.errno != errno.EIO:
+                            raise
+                        break
+                    if not chunk:
+                        break
+                    data.extend(chunk)
+                usage = wait(scan)
+                elapsed = time.perf_counter() - start
+            finally:
+                os.close(master)
+                if scan.poll() is None:
+                    scan.kill()
+            assert scan.returncode == 0 and b"128/128 ports completed" in data and b"port\r\n" in data, data
+        rows.append({"wall_s": elapsed, "response_bytes": len(data), **resources(usage)})
+    return {**summarize(rows), "ports": 128, "samples": rows}
 
 
 def allocation_totals(pid):
@@ -172,7 +221,9 @@ def api_trials(binary, owned, count, allocations):
     assert owned <= expected
     command = [binary, "serve", "--bind", HOST + ":0", "--allow", HOST]
     env = dict(os.environ, MallocStackLogging="malloc") if allocations else None
-    with subprocess.Popen(command, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True, env=env) as server:
+    with subprocess.Popen(
+        command, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True, env=env,
+    ) as server:
         try:
             for line in server.stderr:
                 match = re.search(r"http://127\.0\.0\.1:(\d+)", line)
@@ -215,7 +266,13 @@ def api_trials(binary, owned, count, allocations):
             server.send_signal(signal.SIGINT)
             usage = wait(server)
     assert reference(ports) == expected, "reference listeners changed"
-    result = {**summarize(rows), "ports": len(ports), "requests": count, "server_total": resources(usage), "samples": rows}
+    result = {
+        **summarize(rows),
+        "ports": len(ports),
+        "requests": count,
+        "server_total": resources(usage),
+        "samples": rows,
+    }
     if allocations:
         result["poll_allocations"] = {"count": after_count - before_count, "bytes": after_size - before_size}
     return result
@@ -223,8 +280,12 @@ def api_trials(binary, owned, count, allocations):
 
 def summarize(rows):
     elapsed = sorted(row["wall_s"] for row in rows)
-    result = {"p50_s": median(elapsed), "p95_s": elapsed[math.ceil(0.95 * len(rows)) - 1],
-              "p99_s": elapsed[math.ceil(0.99 * len(rows)) - 1], "response_bytes": median(row["response_bytes"] for row in rows)}
+    result = {
+        "p50_s": median(elapsed),
+        "p95_s": elapsed[math.ceil(0.95 * len(rows)) - 1],
+        "p99_s": elapsed[math.ceil(0.99 * len(rows)) - 1],
+        "response_bytes": median(row["response_bytes"] for row in rows),
+    }
     for key in ("cpu_s", "peak_rss_mib", "context_switches", "input_blocks", "output_blocks"):
         if key in rows[0]:
             result[key] = median(row[key] for row in rows)
@@ -243,7 +304,7 @@ def main():
     result = {}
     if args.allocations and (sys.platform != "darwin" or args.workload != ["api"]):
         parser.error("--allocations requires macOS and --workload api")
-    counts = {"small": 25, "medium": 12, "full": 7, "full-text": 7, "api": 30}
+    counts = {"small": 25, "medium": 12, "full": 7, "full-text": 7, "tty": 15, "api": 30}
     with listeners() as owned:
         for workload in args.workload or CASES:
             count = args.samples or counts[workload]
@@ -251,6 +312,8 @@ def main():
                 parser.error("--samples must be between 1 and 100")
             if workload == "api":
                 row = api_trials(binary, owned, count, args.allocations)
+            elif workload == "tty":
+                row = tty_trials(binary, count)
             else:
                 row = cli_trials(binary, workload, owned, count, 2 if workload in ("full", "full-text") else 0)
                 row["ports_per_second"] = row["ports"] / row["p50_s"]
