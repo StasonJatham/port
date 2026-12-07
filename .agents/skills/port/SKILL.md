@@ -73,6 +73,12 @@ An initial `Exclude` uses `-p` syntax with optional TCP and UDP qualifiers. The 
 
 Use `$1`, `$P(1)`, `$SUBST(1,"from","to")`, or `$I(1,">")` in metadata templates. The `p` and `v` fields set product and version. The `i`, `h`, `o`, and `d` fields set additional info, hostname, service OS, and device type in `service.fingerprint`. Repeat `cpe:` fields to report multiple CPE URIs. The service OS belongs to that service result. Host diagnostics report their own OS hint. [Nmap Public Source License](https://nmap.org/npsl/npsl-annotated.html)
 
+## Import a saved Nmap report
+
+When exact Nmap fingerprint, version, or NSE results are needed, run the installed Nmap and have it save an XML report. Use `port import-nmap scan.xml` for text or `port import-nmap --json scan.xml` for JSON. Pass `-` to read the saved report from stdin. The importer performs no scan.
+
+The JSON envelope has `source: "nmap"` and a `report` tree. Elements use `name`, `attributes`, and ordered `content` containing child elements and text. This preserves Nmap service metadata, structured NSE output, and host diagnostics. The input is limited to 16 MiB. [Nmap XML format](https://nmap.org/book/output-formats-xml-output.html)
+
 ## REST API
 
 ```sh

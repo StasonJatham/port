@@ -83,6 +83,8 @@ Masscan 1.3.9-integration passed its self-test. A one-port run on `lo0` failed w
 
 ## Performance history
 
+Five full-range TCP pairs compared the Nmap report import build with `bdc9f2a`. Median wall times were 0.760 s and 0.724 s respectively. The new build's median paired difference was 3 ms slower. Both used 3.19 MiB median peak RSS. All ten discovery runs completed 65,535 probes and matched the reference open set.
+
 The indexed passive-rule build was compared with `52f206b` on macOS ARM. A one-port greeting scan with the same 64 synthetic rules had a median wall time of 5.25 ms versus 5.09 ms across seven pairs. Three scans with 4,096 generated rules completed in 117.3 ms median and used 46.33 MiB median peak RSS, including rule loading and validation. All reported the expected product and version.
 
 In five full-range TCP pairs with service identification disabled, median wall times were 0.743 s for the indexed build and 0.744 s for the baseline. The median paired difference was 13 ms slower for the indexed build. Both used 3.19 MiB median peak RSS. All ten runs matched the reference open set and completed 65,535 probes.

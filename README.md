@@ -38,6 +38,18 @@ port -sT -sU -p T:8080,U:53 --json 127.0.0.1
 
 `--details` combines service identification with the default inventory checks. Use `-p-` for the full port range or `--script` to select built-in checks. [CLI reference and agent skill](.agents/skills/port/SKILL.md)
 
+### Nmap reports
+
+Run your installed Nmap to use its fingerprint databases and scripts. Import a saved report to view Nmap’s service versions, script output, OS matches, and routes in `port`.
+
+```sh
+nmap -sT -sV -p 8080 -oX scan.xml 127.0.0.1
+port import-nmap scan.xml
+port import-nmap --json scan.xml
+```
+
+The installed Nmap release supplies the rule and script versions. `port` reads the saved file and outputs text or JSON. [Nmap XML format](https://nmap.org/book/output-formats-xml-output.html)
+
 ### API
 
 Start the API with an explicit target allowlist.
