@@ -1,5 +1,36 @@
 # Benchmark methods and results
 
+## v0.6.0 verification
+
+At upstream revision `049fc8a3ff9c36a6830f2edcc17f87bee7e9ae35`, Port imported all 4,071 passive TCP fingerprint records. The 13 additional records use upstream TLS-qualified or dotted service names and vendor-only hardware CPEs. The four cached source files matched the pinned upstream files byte for byte. Simulated download failure preserved the active snapshot. Loopback verification loaded the reviewed script from new and legacy cache layouts and rejected a missing or modified script in a new generation.
+
+The saved OS matcher identified the published Linux and Windows subjects. All six Proxmox subjects from the earlier reference run still returned `unknown` and now show competing ranked families. New CLI and loopback API fixtures agreed on the scored result. The combined TCP and UDP service replay, job cache reuse, and cancellation passed. The new UDP `service_us` field measures completed response matching within discovery. [Published Linux subject](https://www.os3.nl/_media/2013-2014/courses/rp1/p46_report.pdf#page=15) · [Published Windows subject](https://github.com/nmap/nmap/issues/2370)
+
+The macOS release suite passed 71 tests. Release-profile compile checks covered Windows x86-64 GNU, Linux x86-64 GNU, and Linux ARM64 GNU.
+
+### v0.6.0 full-range discovery
+
+Three rotating rounds on Apple M4 scanned all 65,535 TCP ports against 14 loopback listeners. Only exact open sets qualify for a speed comparison. The p95 is the slowest of the three runs.
+
+| Scanner | Median wall | p95 wall | Median CPU | Median peak RSS | Exact open set |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `port` v0.6.0 | 0.936 s | 0.948 s | 0.881 s | 3.4 MiB | 3/3 |
+| `port` `245779b` baseline | 1.016 s | 1.126 s | 0.900 s | 3.4 MiB | 3/3 |
+| Nmap 7.993 | 1.062 s | 1.358 s | 0.956 s | 13.3 MiB | 3/3 |
+| RustScan 2.4.1 | 0.950 s | 1.039 s | 0.897 s | 4.7 MiB | 3/3 |
+| Naabu 2.8.0 | 4.300 s | 4.427 s | 5.071 s | 348.1 MiB | 2/3 |
+
+### v0.6.0 detailed inventory
+
+Two rotating rounds on Apple M4 scanned a fixed set of 128 TCP ports. All builds found the same three open endpoints, the OpenSSH version and CPE, and HTTP and HTTPS Server headers and titles. RustScan invoked Nmap with the same version and script settings as the direct Nmap run. A separate full-range detailed trial did not produce a complete RustScan/Nmap comparison, so the detailed timings use the fixed fixture. The p95 is the slower of the two runs.
+
+| Scanner | Median wall | p95 wall | Median CPU | Median peak RSS |
+| --- | ---: | ---: | ---: | ---: |
+| `port` v0.6.0 | 1.801 s | 1.809 s | 0.177 s | 64.78 MiB |
+| `port` `245779b` baseline | 1.779 s | 1.790 s | 0.160 s | 63.86 MiB |
+| Nmap 7.993 | 14.037 s | 14.275 s | 0.173 s | 176.74 MiB |
+| RustScan 2.4.1 with Nmap follow-up | 11.725 s | 11.781 s | 0.171 s | 179.20 MiB |
+
 ## Revision-pinned Nmap catalog rollout
 
 `port update` fetched all three catalog files at [Nmap revision `049fc8a`](https://github.com/nmap/nmap/tree/049fc8a3ff9c36a6830f2edcc17f87bee7e9ae35). Independent counts and SHA-256 checks verified 27,461 services, 188 probe definitions, 12,172 match and soft-match records, and 6,108 OS references. The live projection contained 19 TCP sections, including the passive section, and seven UDP sections. The update printed the path to the saved report with source-line reasons for omissions. A forced refresh through an unavailable proxy preserved the previous revision and report.

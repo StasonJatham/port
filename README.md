@@ -91,7 +91,7 @@ Each snapshot includes `stats` with elapsed time, phase durations, scan rate, ou
 
 ## Benchmarks
 
-See the latest matched TCP discovery and service inventory results for wall time, CPU time, peak memory, and coverage. [Benchmark results](docs/BENCHMARKS.md)
+On Apple M4, Port v0.6.0 took 0.936 s to scan all 65,535 TCP ports and 1.801 s for matched service inventory on a separate 128-port fixture. [Wall time, CPU, peak memory, and coverage](docs/BENCHMARKS.md#v060-verification)
 
 These Apple M4 measurements cover discovery and service identification. [Methods, versions, and results](docs/BENCHMARKS.md)
 

@@ -78,8 +78,9 @@ jobs:
           python=python3
           if [[ "$RUNNER_OS" == Windows ]]; then binary="$binary.exe"; python=python; fi
           "$python" - "$binary" <<'PY'
-          import json, os, socketserver, subprocess, sys, tempfile, threading
+          import json, os, socketserver, subprocess, sys, tempfile, threading, time
           from pathlib import Path
+          from urllib.request import ProxyHandler, Request, build_opener
 
           class Banner(socketserver.BaseRequestHandler):
               def handle(self):
@@ -100,12 +101,31 @@ jobs:
               for server in (tcp, udp):
                   threading.Thread(target=server.serve_forever, daemon=True).start()
               selection = f"T:{tcp.server_address[1]},U:{udp.server_address[1]}"
-              result = subprocess.check_output([sys.argv[1], "--json", "--open", "-sT", "-sU", "-sV", "-p", selection, host], env={**os.environ, "PATH": "", "PORT_CACHE_DIR": cache}, timeout=15)
+              flags = ["--open", "-sT", "-sU", "-sV", "-p", selection]
+              env = {**os.environ, "PATH": "", "PORT_CACHE_DIR": cache}
+              result = subprocess.check_output([sys.argv[1], "--json", *flags, host], env=env, timeout=15)
               report = json.loads(result)
               assert report["status"] == "completed" and report["coverage"]["completed"] == 2, report
               opened = {(finding["protocol"], finding["port"]): finding for finding in report["findings"] if finding["state"] == "open"}
               assert set(opened) == {("tcp", tcp.server_address[1]), ("udp", udp.server_address[1])}, report
               assert opened["tcp", tcp.server_address[1]]["service"]["version"] == "1.2.3", report
+              api = subprocess.Popen([sys.argv[1], "serve", "--bind", host + ":0"], env=env, stderr=subprocess.PIPE, text=True)
+              try:
+                  base = api.stderr.readline().strip().removeprefix("port API listening on ") + "/v1/scans"
+                  opener = build_opener(ProxyHandler({}))
+                  payload = json.dumps({"target": host, "flags": flags}).encode()
+                  with opener.open(Request(base, data=payload, headers={"Content-Type": "application/json"}), timeout=5) as reply:
+                      scan_id = json.load(reply)["id"]
+                  for _ in range(100):
+                      with opener.open(base + "/" + scan_id, timeout=5) as reply:
+                          current = json.load(reply)["report"]
+                      if current["status"] != "running":
+                          break
+                      time.sleep(0.025)
+                  assert current["status"] == "completed" and current["findings"] == report["findings"], current
+              finally:
+                  api.terminate()
+                  api.wait(timeout=5)
           PY
       - uses: actions/upload-artifact@v7.0.2
         with:
@@ -113,8 +133,24 @@ jobs:
           path: target/dist/
           if-no-files-found: error
 
-  publish:
+  verify-arm-linux:
     needs: build
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - uses: actions/download-artifact@v8.0.2
+        with:
+          name: port-aarch64-unknown-linux-musl
+      - name: Run the Linux ARM64 executable on loopback
+        shell: bash
+        run: |
+          binary=./port-aarch64-unknown-linux-musl
+          printf '%s  %s\n' "$(cat "$binary.sha256")" "$binary" | sha256sum -c -
+          chmod +x "$binary"
+          test "$("$binary" --version)" = "port ${GITHUB_REF_NAME#v}"
+          "$binary" --json -sT -sU -p 1 127.0.0.1 | python3 -c 'import json, sys; report = json.load(sys.stdin); assert report["status"] == "completed" and report["coverage"]["completed"] == 2, report'
+
+  publish:
+    needs: [build, verify-arm-linux]
     runs-on: ubuntu-24.04
     permissions:
       contents: write
