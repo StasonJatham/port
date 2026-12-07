@@ -88,6 +88,52 @@ pub(super) fn mail_banner(line: String) -> Option<Service> {
     Some(service)
 }
 
+pub(super) fn mail_access_banner(line: &[u8], port: u16, tls: bool) -> Option<Service> {
+    let line = line.strip_suffix(b"\r\n")?;
+    let mut fields = line.splitn(3, |&byte| byte == b' ');
+    let (name, standard_port, explicit) = match fields.next()? {
+        b"+OK" => {
+            let (name, standard_port) = if tls { ("pop3s", 995) } else { ("pop3", 110) };
+            let explicit = mail_marker(&line[b"+OK".len()..], &[b"POP3"]);
+            (name, standard_port, explicit)
+        }
+        b"*" => {
+            let status = fields.next()?;
+            let text = fields.next()?.trim_ascii_start();
+            let preauth = status.eq_ignore_ascii_case(b"PREAUTH");
+            if text.is_empty()
+                || !(preauth
+                    || status.eq_ignore_ascii_case(b"OK")
+                    || status.eq_ignore_ascii_case(b"BYE"))
+            {
+                return None;
+            }
+            let (name, standard_port) = if tls { ("imaps", 993) } else { ("imap", 143) };
+            let explicit =
+                preauth || mail_marker(text, &[b"IMAP", b"IMAP4", b"IMAP4REV1", b"IMAP4REV2"]);
+            (name, standard_port, explicit)
+        }
+        _ => return None,
+    };
+    if !explicit && port != standard_port {
+        return None;
+    }
+    let mut service = observed(name, clean(line));
+    if !explicit {
+        service.confidence = Confidence::Hint;
+    }
+    Some(service)
+}
+
+fn mail_marker(text: &[u8], markers: &[&[u8]]) -> bool {
+    text.split(|&byte| matches!(byte, b' ' | b'\t' | b'[' | b']' | b'(' | b')' | b','))
+        .any(|field| {
+            markers
+                .iter()
+                .any(|marker| field.eq_ignore_ascii_case(marker))
+        })
+}
+
 fn mail_protocol(line: &str) -> Option<&'static str> {
     line.split_whitespace()
         .map(|word| word.trim_matches(['(', ')', '[', ']', ',', ':', '.']))

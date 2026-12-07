@@ -5,7 +5,7 @@ info:
   description: |
     Local API for authorized inventory of a single allowlisted target.
     Bind to loopback and pin the validated addresses for the duration of a scan.
-    The server can load passive TCP service match rules through its startup CLI.
+    The server can load passive TCP service match rules and TCP or UDP probe exclusions at startup.
 servers:
   - url: http://127.0.0.1:8080
     description: Example loopback listener
@@ -160,6 +160,7 @@ components:
             Individual CLI tokens. Supported scan options include `-p`, `-p-`,
             `--exclude-ports`, `-sT`, `-sU`, `-6`, `-sV`, `-sC`,
             `--script` for built-in inventory checks, `--details`, and `--open`.
+            `--allports` overrides exclusions from startup service match rules.
             Explicit check names include `banner`, `http-title`, `http-server-header`, and `ssl-cert`.
             `--tcp-timeout`, `--udp-timeout`, `--max-retries`, and `--max-rate`
             control discovery. `-O` adds TCP fingerprints and service-derived OS hints, `--traceroute`

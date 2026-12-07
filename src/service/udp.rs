@@ -1,5 +1,6 @@
 use super::{clean, observed, set_product};
 use crate::report::Service;
+use std::fmt::Write as _;
 use std::io;
 use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::net::UdpSocket;
@@ -7,9 +8,15 @@ use uuid::Uuid;
 
 const DNS_QUESTION: &[u8] = b"\x09localhost\x00\x00\x01\x00\x01";
 const NTP_PACKET_SIZE: usize = 48;
+const QUIC_INITIAL_SIZE: usize = 1200;
+const QUIC_CID_LENGTH: u8 = 8;
+const QUIC_DESTINATION_END: usize = 6 + QUIC_CID_LENGTH as usize;
+const QUIC_HEADER_SIZE: usize = 7 + 2 * QUIC_CID_LENGTH as usize;
+const QUIC_PROBE_VERSION: u32 = 0x1a2a3a4a;
+const QUIC_MAX_VERSIONS: usize = 16;
 
 pub(crate) fn supports_udp_probe(port: u16) -> bool {
-    matches!(port, 53 | 123 | 5060)
+    matches!(port, 53 | 123 | 443 | 5060)
 }
 
 pub(crate) async fn probe_udp(socket: &UdpSocket, port: u16) -> io::Result<Service> {
@@ -33,6 +40,7 @@ pub(crate) async fn probe_udp(socket: &UdpSocket, port: u16) -> io::Result<Servi
             request[44..48].copy_from_slice(&fraction.to_be_bytes());
             NTP_PACKET_SIZE
         }
+        443 => return quic_versions(socket).await,
         5060 => return sip_options(socket).await,
         _ => return Err(io::Error::from(io::ErrorKind::InvalidInput)),
     };
@@ -97,6 +105,60 @@ fn ntp_reply(request: &[u8; NTP_PACKET_SIZE], reply: &[u8]) -> Option<Service> {
     );
     service.version = Some(version.to_string());
     Some(service)
+}
+
+async fn quic_versions(socket: &UdpSocket) -> io::Result<Service> {
+    let ids = Uuid::new_v4();
+    let (destination, source) = ids.as_bytes().split_at(QUIC_CID_LENGTH.into());
+    let mut request = vec![0; QUIC_INITIAL_SIZE];
+    request[0] = 0xc0;
+    request[1..5].copy_from_slice(&QUIC_PROBE_VERSION.to_be_bytes());
+    request[5] = QUIC_CID_LENGTH;
+    request[6..QUIC_DESTINATION_END].copy_from_slice(destination);
+    request[QUIC_DESTINATION_END] = QUIC_CID_LENGTH;
+    request[QUIC_DESTINATION_END + 1..QUIC_HEADER_SIZE].copy_from_slice(source);
+    exchange(socket, &request, |reply| {
+        quic_reply(reply, destination, source)
+    })
+    .await
+}
+
+fn quic_reply(reply: &[u8], destination: &[u8], source: &[u8]) -> Option<Service> {
+    let [header, 0, 0, 0, 0, QUIC_CID_LENGTH, rest @ ..] = reply else {
+        return None;
+    };
+    if header & 0x80 == 0 {
+        return None;
+    }
+    let versions = rest
+        .strip_prefix(source)?
+        .strip_prefix(&[QUIC_CID_LENGTH])?
+        .strip_prefix(destination)?;
+    let (versions, remainder) = versions.as_chunks::<4>();
+    if !remainder.is_empty() || versions.is_empty() || versions.len() > QUIC_MAX_VERSIONS {
+        return None;
+    }
+
+    let mut evidence = String::from("QUIC Version Negotiation, advertised versions: ");
+    let mut advertised = 0;
+    for version in versions.iter().copied().map(u32::from_be_bytes) {
+        if matches!(version, 0 | QUIC_PROBE_VERSION) {
+            return None;
+        }
+        if version & 0x0f0f0f0f == 0x0a0a0a0a {
+            continue;
+        }
+        if advertised > 0 {
+            evidence.push_str(", ");
+        }
+        match version {
+            1 => evidence.push_str("v1 (0x00000001)"),
+            0x6b3343cf => evidence.push_str("v2 (0x6b3343cf)"),
+            _ => write!(evidence, "{version:#010x}").ok()?,
+        }
+        advertised += 1;
+    }
+    (advertised > 0).then(|| observed("quic", evidence))
 }
 
 async fn sip_options(socket: &UdpSocket) -> io::Result<Service> {
@@ -180,6 +242,7 @@ fn sip_reply(reply: &[u8], branch: &str, call_id: &str) -> Option<Service> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::report::Confidence;
     use std::time::Duration;
 
     #[tokio::test]
@@ -236,6 +299,66 @@ mod tests {
                 })
             );
         }
+    }
+
+    #[tokio::test]
+    async fn quic_negotiation_reports_only_correlated_advertised_versions() {
+        let server = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        client.connect(server.local_addr().unwrap()).await.unwrap();
+        let respond = async {
+            let mut request = [0; QUIC_INITIAL_SIZE + 1];
+            let (size, peer) = server.recv_from(&mut request).await.unwrap();
+            assert_eq!(size, QUIC_INITIAL_SIZE);
+            assert_eq!(&request[..6], &[0xc0, 0x1a, 0x2a, 0x3a, 0x4a, 8]);
+            assert_eq!(request[QUIC_DESTINATION_END], 8);
+
+            let mut header = vec![0x81, 0, 0, 0, 0, 8];
+            header.extend_from_slice(&request[QUIC_DESTINATION_END + 1..QUIC_HEADER_SIZE]);
+            header.push(8);
+            header.extend_from_slice(&request[6..QUIC_DESTINATION_END]);
+            let mut uncorrelated = header.clone();
+            uncorrelated.extend_from_slice(&1u32.to_be_bytes());
+            for index in [0, 4, 5, 6, QUIC_DESTINATION_END, QUIC_HEADER_SIZE - 1] {
+                uncorrelated[index] ^= 0x80;
+                server.send_to(&uncorrelated, peer).await.unwrap();
+                uncorrelated[index] ^= 0x80;
+            }
+            server.send_to(&header, peer).await.unwrap();
+            let mut invalid_length = header.clone();
+            invalid_length.push(1);
+            server.send_to(&invalid_length, peer).await.unwrap();
+            invalid_length.truncate(header.len());
+            for version in 1..=QUIC_MAX_VERSIONS as u32 + 1 {
+                invalid_length.extend_from_slice(&version.to_be_bytes());
+            }
+            server.send_to(&invalid_length, peer).await.unwrap();
+            for version in [0, QUIC_PROBE_VERSION, 0x2a2a2a2a] {
+                let mut invalid = header.clone();
+                invalid.extend_from_slice(&version.to_be_bytes());
+                server.send_to(&invalid, peer).await.unwrap();
+            }
+            let mut matched = header;
+            for version in [0x2a2a2a2a_u32, 1, 0x6b3343cf, 0x12345678] {
+                matched.extend_from_slice(&version.to_be_bytes());
+            }
+            server.send_to(&matched, peer).await.unwrap();
+        };
+        let (service, ()) = tokio::time::timeout(Duration::from_secs(1), async {
+            tokio::join!(probe_udp(&client, 443), respond)
+        })
+        .await
+        .unwrap();
+        let service = service.unwrap();
+        assert_eq!(service.name, "quic");
+        assert_eq!(service.confidence, Confidence::Observed);
+        assert!(service.product.is_none() && service.version.is_none());
+        assert_eq!(
+            service.evidence.as_deref(),
+            Some(
+                "QUIC Version Negotiation, advertised versions: v1 (0x00000001), v2 (0x6b3343cf), 0x12345678"
+            )
+        );
     }
 
     #[tokio::test]

@@ -1,5 +1,5 @@
-use crate::options::Options;
-use crate::report::{Confidence, Service, ServiceFingerprint};
+use crate::options::{Options, select};
+use crate::report::{Confidence, Protocol, Service, ServiceFingerprint};
 use regex::bytes::{Regex, RegexBuilder};
 use std::borrow::Cow;
 use std::fmt::Write as _;
@@ -7,6 +7,7 @@ use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::path::Path;
 use std::sync::Arc;
+use std::time::Duration;
 
 mod template;
 
@@ -17,11 +18,15 @@ const MAX_RULES: usize = 64;
 const MAX_LINE_BYTES: usize = 1024;
 const MAX_TEMPLATE_BYTES: usize = 128;
 const MAX_GREETING_BYTES: usize = 512;
+const MAX_PASSIVE_WAIT_MS: u32 = 1_000;
 
 #[derive(Debug)]
 pub(crate) struct RuleSet {
     source: String,
     rules: Vec<Rule>,
+    excluded_tcp: Vec<u16>,
+    excluded_udp: Vec<u16>,
+    passive_wait: Option<Duration>,
 }
 
 impl PartialEq for RuleSet {
@@ -52,6 +57,26 @@ struct Metadata {
 }
 
 impl Options {
+    pub(crate) fn service_allowed(&self, protocol: Protocol, port: u16) -> bool {
+        self.all_service_ports
+            || self
+                .service_rules
+                .as_ref()
+                .is_none_or(|rules| !rules.excludes(protocol, port))
+    }
+
+    pub(crate) fn has_service_exclusions(&self) -> bool {
+        self.service_rules.as_ref().is_some_and(|rules| {
+            self.tcp
+                .iter()
+                .any(|&port| rules.excludes(Protocol::Tcp, port))
+                || self
+                    .udp
+                    .iter()
+                    .any(|&port| rules.excludes(Protocol::Udp, port))
+        })
+    }
+
     pub fn load_service_matches(&mut self, path: &Path) -> io::Result<()> {
         self.service_rules = Some(Arc::new(RuleSet::read(path)?));
         self.version = true;
@@ -91,34 +116,86 @@ impl RuleSet {
     fn parse(source: String) -> io::Result<Self> {
         let mut rules = Vec::new();
         let mut header_seen = false;
+        let mut excluded = None;
+        let mut passive_wait = None;
         for (index, line) in source.lines().enumerate() {
             let line = line.trim();
             if line.is_empty() || line.starts_with('#') {
                 continue;
             }
-            if rules.len() == MAX_RULES || line.len() > MAX_LINE_BYTES {
+            if line.len() > MAX_LINE_BYTES {
                 return Err(invalid(
                     "service match rules exceed the count or line length limit",
                 ));
             }
             let line_error = |error| invalid(format!("service match line {}: {error}", index + 1));
-            if line.split_whitespace().next() == Some("Probe") {
-                if header_seen || !rules.is_empty() || !passive_header(line) {
-                    return Err(line_error(invalid(
-                        "only an optional initial Probe TCP NULL q|| header is supported",
-                    )));
+            let (directive, value) = line.split_once(char::is_whitespace).unwrap_or((line, ""));
+            match directive {
+                "Exclude" => {
+                    if excluded.is_some() || header_seen || !rules.is_empty() {
+                        return Err(line_error(invalid(
+                            "Exclude can only appear once before the probe header and rules",
+                        )));
+                    }
+                    excluded = Some(
+                        select(value.trim(), true, true)
+                            .map_err(invalid)
+                            .map_err(line_error)?,
+                    );
                 }
-                header_seen = true;
-                continue;
+                "Probe" => {
+                    if header_seen || !rules.is_empty() || !passive_header(line) {
+                        return Err(line_error(invalid(
+                            "only an optional initial Probe TCP NULL q|| header is supported",
+                        )));
+                    }
+                    header_seen = true;
+                }
+                "totalwaitms" => {
+                    let millis = value.trim().parse::<u32>().ok().filter(|&value| value != 0);
+                    if !header_seen || passive_wait.is_some() || millis.is_none() {
+                        return Err(line_error(invalid(
+                            "totalwaitms needs a positive duration and can appear once after the TCP NULL header",
+                        )));
+                    }
+                    passive_wait = millis
+                        .map(|value| Duration::from_millis(value.min(MAX_PASSIVE_WAIT_MS).into()));
+                }
+                _ => {
+                    if rules.len() == MAX_RULES {
+                        return Err(line_error(invalid(
+                            "service match rules exceed the 64-rule limit",
+                        )));
+                    }
+                    rules.push(Rule::parse(line).map_err(line_error)?);
+                }
             }
-            let rule = Rule::parse(line).map_err(line_error)?;
-            rules.push(rule);
         }
         if rules.is_empty() {
             return Err(invalid("service match file has no rules"));
         }
         rules.sort_by_key(|rule| rule.soft);
-        Ok(Self { source, rules })
+        let (excluded_tcp, excluded_udp) = excluded.unwrap_or_default();
+        Ok(Self {
+            source,
+            rules,
+            excluded_tcp,
+            excluded_udp,
+            passive_wait,
+        })
+    }
+
+    fn excludes(&self, protocol: Protocol, port: u16) -> bool {
+        match protocol {
+            Protocol::Tcp => &self.excluded_tcp,
+            Protocol::Udp => &self.excluded_udp,
+        }
+        .binary_search(&port)
+        .is_ok()
+    }
+
+    pub(crate) fn passive_wait(&self) -> Option<Duration> {
+        self.passive_wait
     }
 
     pub(crate) fn identify_tcp(&self, greeting: &[u8]) -> Option<Service> {
@@ -409,6 +486,31 @@ mod tests {
     }
 
     #[test]
+    fn passive_directives_scope_port_exclusions_and_cap_wait() {
+        let source = "Exclude T:9100-9102,U:5060\nProbe TCP NULL q||\ntotalwaitms 5000\nmatch sample m|^Sample|\n";
+        let rules = Arc::new(RuleSet::parse(source.into()).unwrap());
+        let mut options = Options::parse(&["-sV".into(), "-p".into(), "9101".into()]).unwrap();
+        options.service_rules = Some(Arc::clone(&rules));
+        assert_eq!(rules.passive_wait(), Some(Duration::from_secs(1)));
+        assert!(options.has_service_exclusions());
+        assert!(!options.service_allowed(Protocol::Tcp, 9101));
+        assert!(options.service_allowed(Protocol::Udp, 9101));
+        assert!(!options.service_allowed(Protocol::Udp, 5060));
+        options.all_service_ports = true;
+        assert!(options.service_allowed(Protocol::Tcp, 9101));
+        assert!(options.service_allowed(Protocol::Udp, 5060));
+
+        for invalid in [
+            "Exclude T:80\nExclude U:53\nmatch sample m|^Sample|",
+            "totalwaitms 200\nmatch sample m|^Sample|",
+            "Probe TCP NULL q||\ntotalwaitms 0\nmatch sample m|^Sample|",
+            "Probe TCP NULL q||\ntotalwaitms 200\ntotalwaitms 300\nmatch sample m|^Sample|",
+        ] {
+            assert!(RuleSet::parse(invalid.into()).is_err(), "{invalid}");
+        }
+    }
+
+    #[test]
     fn passive_header_reports_version_metadata_and_cpe_uris() {
         let rules = RuleSet::parse(
             "Probe TCP NULL q||\n\
@@ -451,7 +553,6 @@ mod tests {
             "Probe TCP NULL q| |",
             "Probe TCP NULL q|\\0|",
             "Probe TCP NULL q|| no-payload",
-            "Probe TCP NULL q||\ntotalwaitms 5000",
             "Probe TCP NULL q||\nProbe TCP NULL q||",
         ] {
             assert!(

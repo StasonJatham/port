@@ -23,6 +23,7 @@ pub struct Options {
     pub udp: Vec<u16>,
     pub ipv6: bool,
     pub version: bool,
+    pub(crate) all_service_ports: bool,
     pub os: bool,
     pub traceroute: bool,
     pub checks: Vec<Check>,
@@ -40,6 +41,7 @@ impl Options {
         let mut udp = false;
         let mut ipv6 = false;
         let mut version = false;
+        let mut all_service_ports = false;
         let mut os = false;
         let mut traceroute = false;
         let mut default_checks = false;
@@ -71,6 +73,7 @@ impl Options {
                 "-sU" => udp = true,
                 "-6" => ipv6 = true,
                 "-sV" => version = true,
+                "--allports" => all_service_ports = true,
                 "-sC" => default_checks = true,
                 "-n" | "-Pn" => {}
                 "--open" => open_only = true,
@@ -141,6 +144,7 @@ impl Options {
             udp: udp_ports,
             ipv6,
             version,
+            all_service_ports,
             os,
             traceroute,
             checks: checks.into_iter().collect(),
@@ -209,7 +213,7 @@ fn duration(input: &str, flag: &str) -> Result<Duration, String> {
     Ok(Duration::from_millis(millis.into()))
 }
 
-fn select(value: &str, tcp: bool, udp: bool) -> Result<(Vec<u16>, Vec<u16>), String> {
+pub(crate) fn select(value: &str, tcp: bool, udp: bool) -> Result<(Vec<u16>, Vec<u16>), String> {
     let mut tcp_ports = Vec::new();
     let mut udp_ports = Vec::new();
     let (mut use_tcp, mut use_udp) = (tcp, udp);

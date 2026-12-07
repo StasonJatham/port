@@ -20,6 +20,7 @@ Scan options:
   -sT / -sU                   TCP connect / UDP discovery (TCP by default)
   -6                          Use IPv6
   -sV                         Identify services and versions
+  --allports                  Override service match port exclusions
   --service-matches <file>    Use this passive TCP rule file instead of the cache
   -sC                         Run default read-only inventory checks
   --script <names>            Select built-in read-only inventory checks
@@ -187,7 +188,6 @@ async fn scan_command(args: &[OsString]) -> io::Result<ExitCode> {
     if let Some(path) = command.service_matches.as_deref() {
         options.load_service_matches(path)?;
     } else if options.version
-        && !options.tcp.is_empty()
         && let Some(cache) = service_match_cache()
     {
         match options.load_service_matches(&cache) {

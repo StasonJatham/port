@@ -18,7 +18,7 @@ const REPORT_INTERVAL: Duration = Duration::from_millis(75);
 
 pub use crate::request::ScanRequest;
 
-pub async fn resolve(input: &str, options: Options) -> Result<ScanRequest, String> {
+pub async fn resolve(input: &str, mut options: Options) -> Result<ScanRequest, String> {
     let literal = input.parse::<IpAddr>().ok();
     let target = match literal {
         Some(ip) => ip.to_string(),
@@ -51,6 +51,9 @@ pub async fn resolve(input: &str, options: Options) -> Result<ScanRequest, Strin
             || matches!(ip, IpAddr::V6(v6) if v6.to_ipv4_mapped().is_some())
     }) {
         return Err("target must be a unicast address in its native IP family".into());
+    }
+    if options.all_service_ports && !options.has_service_exclusions() {
+        options.all_service_ports = false;
     }
     Ok(ScanRequest {
         target,
@@ -276,6 +279,7 @@ async fn udp_probe(
     pacing: Option<&tokio::sync::Mutex<Pacer>>,
 ) -> io::Result<(Outcome, Option<Service>)> {
     let mut retries = options.max_retries;
+    let version = options.version && options.service_allowed(Protocol::Udp, address.port());
     loop {
         if let Some(pacing) = pacing {
             let mut pacing = pacing.lock().await;
@@ -287,7 +291,7 @@ async fn udp_probe(
         if retries == options.max_retries {
             attempted.fetch_add(1, Ordering::Relaxed);
         }
-        match timeout(options.udp_timeout, udp_response(address, options.version)).await {
+        match timeout(options.udp_timeout, udp_response(address, version)).await {
             Ok(Ok(service)) => {
                 let reason = if service.is_some() {
                     "protocol reply received"
@@ -357,7 +361,11 @@ async fn enrich(
             .findings
             .iter()
             .enumerate()
-            .filter(|(_, row)| row.state == PortState::Open && row.protocol == Protocol::Tcp)
+            .filter(|(_, row)| {
+                row.state == PortState::Open
+                    && row.protocol == Protocol::Tcp
+                    && request.options.service_allowed(Protocol::Tcp, row.port)
+            })
             .map(|(index, row)| (index, SocketAddr::new(row.address, row.port)))
             .collect::<Vec<_>>()
     };

@@ -309,7 +309,7 @@ async fn submit(
     })?;
     let mut options = Options::parse(&body.flags)
         .map_err(|message| ApiError(StatusCode::BAD_REQUEST, message))?;
-    if options.version && !options.tcp.is_empty() {
+    if options.version {
         options.service_rules = api.service_rules.clone();
     }
     let request = scan::resolve(&body.target, options)

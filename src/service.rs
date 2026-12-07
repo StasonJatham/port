@@ -7,7 +7,7 @@ use std::net::{IpAddr, SocketAddr};
 use std::sync::OnceLock;
 use std::time::Duration;
 use tokio::io::{
-    AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader,
+    AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader,
 };
 use tokio::net::TcpStream;
 use tokio::time::timeout;
@@ -55,10 +55,10 @@ pub(crate) async fn identify(
         let host = safe_host(host, address.ip());
         match address.port() {
             443 | 8443 | 9443 if http.is_some() || certificate => {
-                return identify_tls(address, &host, http, certificate).await;
+                return identify_tls(address, &host, http, certificate, version).await;
             }
             465 | 636 | 853 | 993 | 995 if version || certificate => {
-                return identify_tls(address, &host, None, certificate).await;
+                return identify_tls(address, &host, None, certificate, version).await;
             }
             _ => {}
         }
@@ -87,7 +87,10 @@ pub(crate) async fn identify(
         if greetings {
             let mut limited = (&mut stream).take(GREETING_BYTES);
             let line = if rules.is_some() || grab_banner {
-                let _ = timeout(GREETING_WAIT, limited.read_to_end(&mut banner)).await;
+                let wait = rules
+                    .and_then(RuleSet::passive_wait)
+                    .unwrap_or(GREETING_WAIT);
+                let _ = timeout(wait, limited.read_to_end(&mut banner)).await;
                 if !banner.is_empty() {
                     hint = rules.and_then(|rules| rules.identify_tcp(&banner));
                     if grab_banner {
@@ -112,9 +115,14 @@ pub(crate) async fn identify(
                 &banner
             };
             if line.ends_with(b"\n")
-                && let Some(service) = parse_greeting(line, version)
+                && let Some(service) = parse_greeting(line, version, address.port())
             {
-                return Ok(Some(service));
+                if service.confidence == Confidence::Observed {
+                    return Ok(Some(service));
+                }
+                if hint.is_none() {
+                    hint = Some(service);
+                }
             }
         }
         if let Some(probe) = http {
@@ -216,10 +224,13 @@ fn clean(bytes: &[u8]) -> String {
         .collect()
 }
 
-fn parse_greeting(line: &[u8], version_scan: bool) -> Option<Service> {
+fn parse_greeting(line: &[u8], version_scan: bool, port: u16) -> Option<Service> {
     let ssh_banner = line.starts_with(b"SSH-");
     let mail_or_file = line.starts_with(b"220 ") || line.starts_with(b"220-");
-    if version_scan && let Some(service) = tcp::parse_banner(line) {
+    if version_scan
+        && let Some(service) =
+            tcp::parse_banner(line).or_else(|| tcp::mail_access_banner(line, port, false))
+    {
         return Some(service);
     }
     let line = clean(line);
@@ -375,13 +386,19 @@ async fn identify_tls(
     host: &str,
     http: Option<HttpProbe>,
     certificate: bool,
+    version: bool,
 ) -> io::Result<Option<Service>> {
-    if (http.is_some() || certificate)
+    let port = address.port();
+    let mail_greeting = version && matches!(port, 993 | 995);
+    if (http.is_some() || certificate || mail_greeting)
         && let Some(stream) = timeout(Duration::from_secs(1), connect_tls(address, host, true))
             .await
             .unwrap_or(Ok(None))?
     {
         let metadata = tls_metadata(&stream, true, certificate);
+        if mail_greeting {
+            return Ok(read_tls_mail_greeting(stream, port, metadata).await);
+        }
         let Some(probe) = http else {
             return Ok(metadata);
         };
@@ -392,23 +409,7 @@ async fn identify_tls(
             )
             .await
             {
-                Ok(Ok(Some(mut service))) => {
-                    if let Some(tls) = metadata {
-                        if let Some(evidence) = tls.evidence
-                            && let Some(headers) = &mut service.evidence
-                        {
-                            headers.push_str(" | ");
-                            headers.push_str(&evidence);
-                        }
-                        if let Some(certificate) = tls
-                            .fingerprint
-                            .and_then(|fingerprint| fingerprint.tls_certificate)
-                        {
-                            service.fingerprint_mut().tls_certificate = Some(certificate);
-                        }
-                    }
-                    Some(service)
-                }
+                Ok(Ok(Some(service))) => Some(with_tls_metadata(service, metadata)),
                 _ => metadata,
             },
         );
@@ -417,6 +418,38 @@ async fn identify_tls(
     Ok(connect_tls(address, host, false)
         .await?
         .and_then(|stream| tls_metadata(&stream, false, certificate)))
+}
+
+async fn read_tls_mail_greeting(
+    stream: impl AsyncRead + Unpin,
+    port: u16,
+    metadata: Option<Service>,
+) -> Option<Service> {
+    let mut stream = BufReader::new(stream).take(GREETING_BYTES);
+    let mut line = Vec::new();
+    let _ = timeout(GREETING_WAIT, stream.read_until(b'\n', &mut line)).await;
+    match tcp::mail_access_banner(&line, port, true) {
+        Some(service) => Some(with_tls_metadata(service, metadata)),
+        None => metadata,
+    }
+}
+
+fn with_tls_metadata(mut service: Service, metadata: Option<Service>) -> Service {
+    if let Some(tls) = metadata {
+        if let Some(evidence) = tls.evidence
+            && let Some(protocol) = &mut service.evidence
+        {
+            protocol.push_str(" | ");
+            protocol.push_str(&evidence);
+        }
+        if let Some(certificate) = tls
+            .fingerprint
+            .and_then(|fingerprint| fingerprint.tls_certificate)
+        {
+            service.fingerprint_mut().tls_certificate = Some(certificate);
+        }
+    }
+    service
 }
 
 fn tls_metadata(stream: &TlsStream<TcpStream>, verified: bool, describe: bool) -> Option<Service> {
@@ -442,7 +475,7 @@ mod tests {
 
     #[test]
     fn ssh_version_is_taken_from_the_observed_greeting() {
-        let ssh = parse_greeting(b"SSH-2.0-OpenSSH_9.6p1 Ubuntu\x1b\r\n", true).unwrap();
+        let ssh = parse_greeting(b"SSH-2.0-OpenSSH_9.6p1 Ubuntu\x1b\r\n", true, 22).unwrap();
         assert_eq!(
             (
                 ssh.name.as_str(),
@@ -452,6 +485,62 @@ mod tests {
             ("ssh", Some("OpenSSH"), Some("9.6p1"))
         );
         assert!(!ssh.evidence.unwrap().contains('\x1b'));
+    }
+
+    #[test]
+    fn mail_greetings_distinguish_observed_protocols_from_port_hints() {
+        let cases: [(&[u8], u16, &str, Confidence); 4] = [
+            (b"+OK POP3 ready\r\n", 1110, "pop3", Confidence::Observed),
+            (b"+OK ready\r\n", 110, "pop3", Confidence::Hint),
+            (
+                b"* PREAUTH server ready\r\n",
+                1143,
+                "imap",
+                Confidence::Observed,
+            ),
+            (
+                b"* BYE server unavailable\r\n",
+                143,
+                "imap",
+                Confidence::Hint,
+            ),
+        ];
+        for (banner, port, name, confidence) in cases {
+            let service = parse_greeting(banner, true, port).unwrap();
+            assert_eq!(service.name, name);
+            assert_eq!(service.confidence, confidence);
+            assert!(service.version.is_none());
+        }
+        assert!(parse_greeting(b"+OK ready\r\n", true, 1110).is_none());
+        assert!(parse_greeting(b"* OK imap.example.test ready\r\n", true, 1143).is_none());
+        assert!(parse_greeting(b"+OK POP3 ready\r\n", false, 110).is_none());
+    }
+
+    #[tokio::test]
+    async fn tls_mail_greeting_keeps_certificate_metadata_without_writing() {
+        let (client, mut server) = tokio::io::duplex(16);
+        let server = tokio::spawn(async move {
+            server
+                .write_all(b"* OK [CAPABILITY IMAP4rev2] ready\r\n")
+                .await
+                .unwrap();
+            assert_eq!(server.read(&mut [0]).await.unwrap(), 0);
+        });
+        let mut metadata = observed("tls", "Peer certificate SHA-256 digest (verified)".into());
+        metadata.fingerprint_mut().tls_certificate =
+            Some(certificate::describe(&[], "digest".into(), true));
+
+        let service = read_tls_mail_greeting(client, 993, Some(metadata))
+            .await
+            .unwrap();
+        assert_eq!(service.name, "imaps");
+        assert_eq!(service.confidence, Confidence::Observed);
+        assert!(service.version.is_none());
+        assert!(service.evidence.unwrap().ends_with("digest (verified)"));
+        let tls = service.fingerprint.unwrap().tls_certificate.unwrap();
+        assert_eq!(tls.sha256, "digest");
+        assert!(tls.verified);
+        server.await.unwrap();
     }
 
     #[tokio::test]
