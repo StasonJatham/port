@@ -65,12 +65,6 @@ pub struct Service {
     pub fingerprint: Option<Box<ServiceFingerprint>>,
 }
 
-impl Service {
-    pub(crate) fn fingerprint_mut(&mut self) -> &mut ServiceFingerprint {
-        self.fingerprint.get_or_insert_with(Default::default)
-    }
-}
-
 #[derive(Clone, Debug, Default, Serialize)]
 pub struct ServiceFingerprint {
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -83,28 +77,6 @@ pub struct ServiceFingerprint {
     pub device: Option<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub cpes: Vec<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub banner: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub http_title: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub tls_certificate: Option<TlsCertificate>,
-}
-
-#[derive(Clone, Debug, Serialize)]
-pub struct TlsCertificate {
-    pub sha256: String,
-    pub verified: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub subject: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub issuer: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub not_before: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub not_after: Option<String>,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub sans: Vec<String>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -295,8 +267,6 @@ impl ScanReport {
                     ("Hostname", fingerprint.hostname.as_deref()),
                     ("Service OS", fingerprint.os.as_deref()),
                     ("Device", fingerprint.device.as_deref()),
-                    ("Banner", fingerprint.banner.as_deref()),
-                    ("HTTP title", fingerprint.http_title.as_deref()),
                 ] {
                     if let Some(value) = value {
                         writeln!(out, "  {label}  {}", display_safe(value))?;
@@ -304,21 +274,6 @@ impl ScanReport {
                 }
                 for cpe in &fingerprint.cpes {
                     writeln!(out, "  CPE  {}", display_safe(cpe))?;
-                }
-                if let Some(certificate) = &fingerprint.tls_certificate {
-                    for (label, value) in [
-                        ("Certificate subject", certificate.subject.as_deref()),
-                        ("Certificate issuer", certificate.issuer.as_deref()),
-                        ("Certificate not before", certificate.not_before.as_deref()),
-                        ("Certificate not after", certificate.not_after.as_deref()),
-                    ] {
-                        if let Some(value) = value {
-                            writeln!(out, "  {label}  {}", display_safe(value))?;
-                        }
-                    }
-                    for san in &certificate.sans {
-                        writeln!(out, "  Certificate alternative name  {}", display_safe(san))?;
-                    }
                 }
             }
         }
@@ -404,34 +359,4 @@ pub(crate) fn display_safe(value: &str) -> String {
             !ch.is_control() && !matches!(ch, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
         })
         .collect()
-}
-
-pub(crate) fn hint(protocol: Protocol, port: u16) -> Option<Service> {
-    let name = match (protocol, port) {
-        (Protocol::Tcp, 21) => "ftp",
-        (Protocol::Tcp, 22) => "ssh",
-        (Protocol::Tcp, 25 | 587) => "smtp",
-        (_, 53) => "dns",
-        (Protocol::Tcp, 80 | 8000 | 8080) => "http",
-        (Protocol::Tcp, 443 | 8443) => "https",
-        (Protocol::Tcp, 445) => "smb",
-        (Protocol::Tcp, 873) => "rsync",
-        (Protocol::Tcp, 3306) => "mysql",
-        (_, 5060) => "sip",
-        (Protocol::Tcp, 5432) => "postgresql",
-        (Protocol::Tcp, 5672) => "amqp",
-        (_, 5683) => "coap",
-        (Protocol::Tcp, 5900) => "vnc",
-        (Protocol::Tcp, 6379) => "redis",
-        (Protocol::Udp, 123) => "ntp",
-        _ => return None,
-    };
-    Some(Service {
-        name: name.into(),
-        confidence: Confidence::Hint,
-        product: None,
-        version: None,
-        evidence: None,
-        fingerprint: None,
-    })
 }

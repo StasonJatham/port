@@ -47,7 +47,7 @@ impl From<&Options> for Scope {
         };
         Self {
             protocols,
-            services: options.version || !options.checks.is_empty(),
+            services: options.version,
         }
     }
 }
@@ -503,7 +503,7 @@ mod tests {
             port: 22,
             state: PortState::Open,
             reason: "connected",
-            service: crate::report::hint(Protocol::Tcp, 22),
+            service: None,
         });
         let state = Mutex::new(report);
         let mut activity = Activity::default();
@@ -512,10 +512,7 @@ mod tests {
             (initial.open, initial.uncertain, initial.recent.len()),
             (1, 20, MAX_ROWS)
         );
-        assert_eq!(
-            initial.recent[0].service.as_ref().unwrap().confidence,
-            Confidence::Hint
-        );
+        assert!(initial.recent[0].service.is_none());
         state.lock().unwrap().findings.last_mut().unwrap().service = Some(Service {
             name: "ssh".into(),
             confidence: Confidence::Observed,

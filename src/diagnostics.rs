@@ -75,50 +75,31 @@ fn infer_os(findings: &[Finding], address: IpAddr) -> OsHint {
         else {
             continue;
         };
-        let likely_iis = matches!(service.name.as_str(), "http" | "https");
-        for field in [
-            service.product.as_deref(),
-            service.version.as_deref(),
-            service.evidence.as_deref(),
-        ]
-        .into_iter()
-        .flatten()
-        {
-            for token in field.split(|character: char| !character.is_ascii_alphanumeric()) {
-                let marker = token.to_ascii_lowercase();
-                let family = match marker.as_str() {
-                    "linux" | "ubuntu" | "debian" | "raspbian" | "fedora" | "centos"
-                    | "almalinux" | "rockylinux" | "alpine" | "opensuse" => "Linux",
-                    "windows" | "win32" | "win64" => "Windows",
-                    "iis" if likely_iis => "Windows",
-                    "darwin" | "macos" | "osx" => "Darwin",
-                    "freebsd" => "FreeBSD",
-                    "openbsd" => "OpenBSD",
-                    "netbsd" => "NetBSD",
-                    "dragonflybsd" => "DragonFly BSD",
-                    "solaris" | "sunos" | "illumos" => "Solaris/illumos",
-                    _ => continue,
-                };
-                match &hint {
-                    Some(previous) if previous.family != family => {
-                        return unknown_os("Conflicting service banners");
-                    }
-                    Some(_) => {}
-                    None => {
-                        hint = Some(OsHint {
-                            family: family.into(),
-                            evidence: format!(
-                                "Observed service on {}/{} advertised {marker}",
-                                finding.port,
-                                finding.protocol.label()
-                            ),
-                        });
-                    }
-                }
+        let Some(family) = service
+            .fingerprint
+            .as_ref()
+            .and_then(|details| details.os.as_deref())
+        else {
+            continue;
+        };
+        match &hint {
+            Some(previous) if previous.family != family => {
+                return unknown_os("Conflicting OS metadata from service fingerprints");
+            }
+            Some(_) => {}
+            None => {
+                hint = Some(OsHint {
+                    family: family.into(),
+                    evidence: format!(
+                        "Service fingerprint on {}/{} reported {family}",
+                        finding.port,
+                        finding.protocol.label()
+                    ),
+                });
             }
         }
     }
-    hint.unwrap_or_else(|| unknown_os("No platform marker in observed service evidence"))
+    hint.unwrap_or_else(|| unknown_os("No OS metadata in matched service fingerprints"))
 }
 
 fn unknown_os(evidence: &str) -> OsHint {
@@ -291,9 +272,9 @@ mod tests {
     }
 
     #[test]
-    fn infers_only_from_observed_nonconflicting_evidence() {
+    fn uses_only_consistent_os_metadata_from_observed_rules() {
         let address = "127.0.0.1".parse().unwrap();
-        let finding = |address, platform| Finding {
+        let finding = |address, platform: &str| Finding {
             address,
             protocol: Protocol::Tcp,
             port: 22,
@@ -305,15 +286,21 @@ mod tests {
                 product: Some("OpenSSH".into()),
                 version: None,
                 evidence: Some(format!("SSH-2.0-OpenSSH_9.6 {platform}")),
-                fingerprint: None,
+                fingerprint: Some(Box::new(crate::report::ServiceFingerprint {
+                    os: Some(platform.into()),
+                    ..Default::default()
+                })),
             }),
         };
+        let mut no_metadata = finding(address, "Ubuntu");
+        no_metadata.service.as_mut().unwrap().fingerprint = None;
+        assert_eq!(infer_os(&[no_metadata], address).family, "unknown");
         let mut unobserved = finding(address, "Ubuntu");
         unobserved.service.as_mut().unwrap().confidence = Confidence::Hint;
         assert_eq!(infer_os(&[unobserved], address).family, "unknown");
         assert_eq!(
             infer_os(&[finding(address, "Ubuntu")], address).family,
-            "Linux"
+            "Ubuntu"
         );
         assert_eq!(
             infer_os(

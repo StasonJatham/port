@@ -7,15 +7,6 @@ const TCP_COMMON: &[u16] = &[
 ];
 const UDP_COMMON: &[u16] = &[53, 67, 68, 69, 123, 137, 161, 500, 514, 1900, 4500, 5353];
 
-#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
-pub enum Check {
-    HttpHeaders,
-    SshGreeting,
-    Banner,
-    HttpTitle,
-    SslCert,
-}
-
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Options {
     pub tcp: Vec<u16>,
@@ -25,7 +16,6 @@ pub struct Options {
     pub(crate) all_service_ports: bool,
     pub os: bool,
     pub traceroute: bool,
-    pub checks: Vec<Check>,
     pub open_only: bool,
     pub tcp_timeout: Duration,
     pub udp_timeout: Duration,
@@ -122,7 +112,6 @@ impl Options {
             all_service_ports,
             os,
             traceroute,
-            checks: Vec::new(),
             open_only,
             tcp_timeout: tcp_timeout.unwrap_or(Duration::from_millis(500)),
             udp_timeout: udp_timeout.unwrap_or(Duration::from_millis(300)),
@@ -490,7 +479,6 @@ mod tests {
         assert_eq!(options.tcp, [80, 873, 5060, 8080]);
         assert_eq!(options.udp, [53, 123, 5060, 5683]);
         assert!(options.version && options.os && options.traceroute);
-        assert!(options.checks.is_empty());
     }
 
     #[test]

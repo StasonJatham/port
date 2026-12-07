@@ -17,6 +17,7 @@ pub(super) fn passive_rules(source: &str) -> io::Result<(String, usize, usize)> 
     let mut seen_wrap_wait = false;
     let mut imported = 0;
     let mut unsupported = 0;
+    let validator = Pattern::validator();
 
     for (index, line) in source.lines().enumerate() {
         let line = line.trim();
@@ -64,8 +65,7 @@ pub(super) fn passive_rules(source: &str) -> io::Result<(String, usize, usize)> 
             "match" | "softmatch"
                 if line.len() <= MAX_LINE_BYTES
                     && Rule::parse(line)
-                        .and_then(|rule| Pattern::compile(rule.pattern.source()))
-                        .is_ok() =>
+                        .is_ok_and(|rule| validator.build(rule.pattern.source()).is_ok()) =>
             {
                 if imported == MAX_RULES {
                     return Err(invalid(format!("passive import exceeds {MAX_RULES} rules")));

@@ -83,6 +83,16 @@ Masscan 1.3.9-integration passed its self-test. A one-port run on `lo0` failed w
 
 ## Performance history
 
+After removal of the legacy detectors, an Apple M4 compared the release with `70c39c2`. The builds imported byte-identical sets of 3,964 Nmap 7.993 rules and produced the same OpenSSH fingerprint on loopback. The executable shrank from 4,189,264 to 3,497,264 bytes.
+
+| Workload | Pairs | Before median | After median | After median peak RSS |
+| --- | ---: | ---: | ---: | ---: |
+| Import the Nmap file | 7 | 169 ms | 118 ms | 44.52 MiB |
+| One TCP port with `-sV` and the imported cache | 9 | 106 ms | 81 ms | 43.03 MiB |
+| Full-range loopback TCP discovery | 7 | 0.797 s | 0.799 s | 3.02 MiB |
+
+The median paired full-range difference was 21 ms slower, and peak RSS fell from 3.17 MiB to 3.02 MiB. All 14 runs completed 65,535 probes and matched the reference open set.
+
 Five full-range TCP pairs compared the Nmap report import build with `bdc9f2a`. Median wall times were 0.760 s and 0.724 s respectively. The new build's median paired difference was 3 ms slower. Both used 3.19 MiB median peak RSS. All ten discovery runs completed 65,535 probes and matched the reference open set.
 
 The indexed passive-rule build was compared with `52f206b` on macOS ARM. A one-port greeting scan with the same 64 synthetic rules had a median wall time of 5.25 ms versus 5.09 ms across seven pairs. Three scans with 4,096 generated rules completed in 117.3 ms median and used 46.33 MiB median peak RSS, including rule loading and validation. All reported the expected product and version.

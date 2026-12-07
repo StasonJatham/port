@@ -1,7 +1,8 @@
 use crate::diagnostics::{TcpFingerprints, tcp_fingerprint};
 use crate::options::Options;
-use crate::report::{Finding, PortState, Protocol, ScanReport, hint};
+use crate::report::{Finding, PortState, Protocol, ScanReport};
 use crate::service;
+use crate::service_rules::RuleSet;
 use futures_util::{StreamExt, stream};
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
@@ -99,17 +100,27 @@ pub async fn run_with_closed(
     let start = Instant::now();
     let request = Arc::new(request);
     let result = async {
-        if request.options.version && request.options.service_rules.is_none() {
-            return Err(MISSING_FINGERPRINTS.into());
-        }
+        let rules = if request.options.version {
+            Some(
+                request
+                    .options
+                    .service_rules
+                    .as_deref()
+                    .ok_or(MISSING_FINGERPRINTS)?,
+            )
+        } else {
+            None
+        };
         let budget = crate::request::socket_budget()
             .map_err(|e| format!("cannot read socket budget: {e}"))?;
         if budget == 0 {
             return Err("descriptor limit is too low to open scan sockets".into());
         }
         let fingerprints = discover(&request, &state, &cancel, start, budget, keep_closed).await?;
-        if !cancel.is_cancelled() && request.options.version {
-            enrich(&request, &state, &cancel, start, budget).await?;
+        if !cancel.is_cancelled()
+            && let Some(rules) = rules
+        {
+            enrich(&request, rules, &state, &cancel, start, budget).await?;
         }
         if !cancel.is_cancelled() && (request.options.os || request.options.traceroute) {
             crate::diagnostics::collect(&request, &state, fingerprints, &cancel).await;
@@ -134,7 +145,6 @@ async fn discover(
         start,
         keep_closed,
         open_only: request.options.open_only,
-        show_port_hints: !request.options.version,
         pending: Vec::with_capacity(64),
         attempted: 0,
         completed: 0,
@@ -216,7 +226,6 @@ struct Discovery {
     start: Instant,
     keep_closed: bool,
     open_only: bool,
-    show_port_hints: bool,
     pending: Vec<Finding>,
     attempted: usize,
     completed: usize,
@@ -243,9 +252,7 @@ impl Discovery {
                 port: address.port(),
                 state,
                 reason,
-                service: (open && self.show_port_hints)
-                    .then(|| hint(protocol, address.port()))
-                    .flatten(),
+                service: None,
             });
         }
         if open || self.pending.len() >= 64 {
@@ -343,6 +350,7 @@ async fn udp_response(address: SocketAddr) -> io::Result<()> {
 
 async fn enrich(
     request: &ScanRequest,
+    rules: &RuleSet,
     state: &Mutex<ScanReport>,
     cancel: &CancellationToken,
     start: Instant,
@@ -357,7 +365,7 @@ async fn enrich(
             .filter(|(_, row)| {
                 row.state == PortState::Open
                     && row.protocol == Protocol::Tcp
-                    && request.options.service_allowed(Protocol::Tcp, row.port)
+                    && request.options.service_allowed(row.port)
             })
             .map(|(index, row)| (index, SocketAddr::new(row.address, row.port)))
             .collect::<Vec<_>>()
@@ -365,18 +373,7 @@ async fn enrich(
     let mut probes = Box::pin(
         stream::iter(open)
             .map(|(index, address)| async move {
-                (
-                    index,
-                    address,
-                    service::identify(
-                        address,
-                        &request.target,
-                        request.options.version,
-                        &request.options.checks,
-                        request.options.service_rules.as_deref(),
-                    )
-                    .await,
-                )
+                (index, address, service::identify(address, rules).await)
             })
             .buffer_unordered(budget.min(16)),
     );
@@ -437,7 +434,7 @@ mod tests {
             format!("{},{}", ports[0], ports[1]),
         ])
         .unwrap();
-        options.load_service_matches(matches.path()).unwrap();
+        options.service_rules = Some(Arc::new(RuleSet::read(matches.path()).unwrap()));
         let request = resolve("127.0.0.1", options).await.unwrap();
         let state = Arc::new(Mutex::new(ScanReport::new(&request)));
         run(request, Arc::clone(&state), CancellationToken::new()).await;

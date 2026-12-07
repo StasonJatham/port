@@ -1,6 +1,7 @@
 use crate::options::{Options, select};
-use crate::report::{Confidence, Protocol, Service, ServiceFingerprint};
+use crate::report::{Confidence, Service, ServiceFingerprint};
 use regex::bytes::{Regex, RegexBuilder, RegexSet, RegexSetBuilder};
+use regex_automata::{nfa::thompson, util::syntax};
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
@@ -32,7 +33,6 @@ pub(crate) struct RuleSet {
     rules: Vec<Rule>,
     index: Vec<RegexSet>,
     excluded_tcp: Vec<u16>,
-    excluded_udp: Vec<u16>,
     passive_wait: Option<Duration>,
     tcpwrapped_wait: Option<Duration>,
 }
@@ -60,6 +60,18 @@ enum Pattern {
 }
 
 impl Pattern {
+    fn validator() -> thompson::Compiler {
+        let mut compiler = thompson::NFA::compiler();
+        compiler
+            .configure(
+                thompson::Config::new()
+                    .nfa_size_limit(Some(MAX_REGEX_BYTES))
+                    .utf8(false),
+            )
+            .syntax(syntax::Config::new().unicode(false).utf8(false));
+        compiler
+    }
+
     fn source(&self) -> &str {
         match self {
             Self::Source(pattern) => pattern,
@@ -112,35 +124,31 @@ impl Options {
         Some(folder.join("service-matches"))
     }
 
-    pub(crate) fn service_allowed(&self, protocol: Protocol, port: u16) -> bool {
+    pub(crate) fn service_allowed(&self, port: u16) -> bool {
         self.all_service_ports
             || self
                 .service_rules
                 .as_ref()
-                .is_none_or(|rules| !rules.excludes(protocol, port))
+                .is_none_or(|rules| !rules.excludes(port))
     }
 
     pub(crate) fn has_service_exclusions(&self) -> bool {
-        self.service_rules.as_ref().is_some_and(|rules| {
-            self.tcp
-                .iter()
-                .any(|&port| rules.excludes(Protocol::Tcp, port))
-                || self
-                    .udp
-                    .iter()
-                    .any(|&port| rules.excludes(Protocol::Udp, port))
-        })
+        self.service_rules
+            .as_ref()
+            .is_some_and(|rules| self.tcp.iter().any(|&port| rules.excludes(port)))
     }
 
-    pub fn load_service_matches(&mut self, path: &Path) -> io::Result<()> {
-        self.service_rules = Some(Arc::new(RuleSet::read(path)?));
-        self.version = true;
+    pub fn load_fingerprints(&mut self) -> io::Result<()> {
+        if self.version
+            && let Some(cache) = Self::service_match_cache()
+        {
+            match RuleSet::refresh(&cache, None) {
+                Ok(rules) => self.service_rules = Some(rules),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error),
+            }
+        }
         Ok(())
-    }
-
-    pub fn update_service_matches(source: &Path, cache: &Path) -> io::Result<()> {
-        let rules = RuleSet::read(source)?;
-        persist_rules(cache, &rules.source)
     }
 
     pub fn import_service_probes(source: &Path, cache: &Path) -> io::Result<(usize, usize)> {
@@ -184,6 +192,7 @@ fn read_source(path: &Path, limit: usize, limit_message: &str) -> io::Result<Str
 }
 
 impl RuleSet {
+    #[cfg(test)]
     pub(crate) fn read(path: &Path) -> io::Result<Self> {
         Self::parse(read_source(
             path,
@@ -285,36 +294,39 @@ impl RuleSet {
         } else {
             Vec::new()
         };
+        let validator = (!index.is_empty()).then(Pattern::validator);
         let rules = rules
             .into_iter()
             .map(|(line, mut rule)| {
-                let compiled = Pattern::compile(rule.pattern.source())
-                    .map_err(|error| invalid(format!("service match line {line}: {error}")))?;
-                if index.is_empty() {
-                    rule.pattern = Pattern::Compiled(compiled);
+                let source = rule.pattern.source();
+                if let Some(validator) = &validator {
+                    validator.build(source).map_err(|error| {
+                        invalid(format!(
+                            "service match line {line}: invalid byte regex: {error}"
+                        ))
+                    })?;
+                } else {
+                    rule.pattern =
+                        Pattern::Compiled(Pattern::compile(source).map_err(|error| {
+                            invalid(format!("service match line {line}: {error}"))
+                        })?);
                 }
                 Ok(rule)
             })
             .collect::<io::Result<Vec<_>>>()?;
-        let (excluded_tcp, excluded_udp) = excluded.unwrap_or_default();
+        let (excluded_tcp, _) = excluded.unwrap_or_default();
         Ok(Self {
             source,
             rules,
             index,
             excluded_tcp,
-            excluded_udp,
             passive_wait,
             tcpwrapped_wait,
         })
     }
 
-    fn excludes(&self, protocol: Protocol, port: u16) -> bool {
-        match protocol {
-            Protocol::Tcp => &self.excluded_tcp,
-            Protocol::Udp => &self.excluded_udp,
-        }
-        .binary_search(&port)
-        .is_ok()
+    fn excludes(&self, port: u16) -> bool {
+        self.excluded_tcp.binary_search(&port).is_ok()
     }
 
     pub(crate) fn passive_wait(&self) -> Option<Duration> {
@@ -425,7 +437,6 @@ impl Rule {
                 .filter(|value| valid_cpe(value))
                 .map(|value| format!("cpe:/{value}"))
                 .collect(),
-            ..ServiceFingerprint::default()
         };
         let has_fingerprint = fingerprint.info.is_some()
             || fingerprint.hostname.is_some()
@@ -640,12 +651,9 @@ mod tests {
         assert_eq!(rules.passive_wait(), Some(Duration::from_secs(1)));
         assert_eq!(rules.tcpwrapped_wait(), Some(Duration::from_secs(1)));
         assert!(options.has_service_exclusions());
-        assert!(!options.service_allowed(Protocol::Tcp, 9101));
-        assert!(options.service_allowed(Protocol::Udp, 9101));
-        assert!(!options.service_allowed(Protocol::Udp, 5060));
+        assert!(!options.service_allowed(9101));
         options.all_service_ports = true;
-        assert!(options.service_allowed(Protocol::Tcp, 9101));
-        assert!(options.service_allowed(Protocol::Udp, 5060));
+        assert!(options.service_allowed(9101));
 
         for invalid in [
             "Exclude T:80\nExclude U:53\nmatch sample m|^Sample|",
@@ -739,15 +747,15 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let source = dir.path().join("rules");
         let cache = dir.path().join("cache").join("service-matches");
-        let first = "match fixture m|^hello| p/First/\n";
-        let second = "match fixture m|^hello| p/Second/\n";
+        let first = "Probe TCP NULL q||\nmatch fixture m|^hello| p/First/\n";
+        let second = "Probe TCP NULL q||\nmatch fixture m|^hello| p/Second/\n";
         fs::write(&source, first).unwrap();
-        Options::update_service_matches(&source, &cache).unwrap();
+        Options::import_service_probes(&source, &cache).unwrap();
         fs::write(&source, "invalid").unwrap();
-        assert!(Options::update_service_matches(&source, &cache).is_err());
+        assert!(Options::import_service_probes(&source, &cache).is_err());
         assert_eq!(fs::read_to_string(&cache).unwrap(), first);
         fs::write(&source, second).unwrap();
-        Options::update_service_matches(&source, &cache).unwrap();
+        Options::import_service_probes(&source, &cache).unwrap();
         fs::remove_file(&source).unwrap();
         let rules = RuleSet::read(&cache).unwrap();
         assert_eq!(rules.source, second);

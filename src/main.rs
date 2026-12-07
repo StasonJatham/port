@@ -11,8 +11,7 @@ const HELP: &str = "port — TCP and UDP service inventory
 
 Usage:
   port [options] <host>
-  port serve --allow <ip> [--allow <ip> ...] [--bind <loopback:port>] [--service-matches <file>]
-  port update <service-matches-file>
+  port serve --allow <ip> [--allow <ip> ...] [--bind <loopback:port>]
   port update --service-probes <file>
   port import-nmap [--json] <report.xml|->
 
@@ -23,7 +22,6 @@ Scan options:
   -6                          Use IPv6
   -sV                         Match passive fingerprints from the local cache
   --allports                  Override service match port exclusions
-  --service-matches <file>    Use this passive TCP rule file instead of the cache
   -O                          Collect TCP fingerprints and service-derived OS hints
   --traceroute                Trace the route to the resolved target
   -A                          Combine passive matching, OS diagnostics, and traceroute
@@ -63,15 +61,11 @@ fn command(args: &[OsString]) -> io::Result<ExitCode> {
                 Some("-h" | "--help")
             ) {
                 println!(
-                    "Usage: port serve --allow <ip> [--allow <ip> ...] [--bind <loopback:port>] [--service-matches <file>]"
+                    "Usage: port serve --allow <ip> [--allow <ip> ...] [--bind <loopback:port>]"
                 );
             } else {
                 let server = server_options(&args[1..])?;
-                runtime()?.block_on(api::serve_with_service_matches(
-                    server.bind,
-                    server.allow,
-                    server.service_matches.as_deref(),
-                ))?;
+                runtime()?.block_on(api::serve(server.bind, server.allow))?;
             }
         }
         Some(_)
@@ -113,25 +107,19 @@ fn import_nmap(args: &[OsString]) -> io::Result<()> {
 }
 
 fn update_cache(args: &[OsString]) -> io::Result<()> {
-    const USAGE: &str =
-        "Usage: port update <service-matches-file>\n       port update --service-probes <file>";
-    let (path, service_probes) = match args {
+    const USAGE: &str = "Usage: port update --service-probes <file>";
+    let source = match args {
         [help] if matches!(help.to_str(), Some("-h" | "--help")) => {
             println!("{USAGE}");
             return Ok(());
         }
-        [path] if path != "--service-probes" => (Path::new(path), false),
-        [flag, path] if flag == "--service-probes" => (Path::new(path), true),
+        [flag, path] if flag == "--service-probes" => Path::new(path),
         _ => return Err(invalid(USAGE)),
     };
     let cache = options::Options::service_match_cache()
         .ok_or_else(|| invalid("set PORT_CACHE_DIR to a cache directory"))?;
-    if service_probes {
-        let (imported, unsupported) = options::Options::import_service_probes(path, &cache)?;
-        println!("Imported {imported} passive rules. Skipped {unsupported} unsupported rules.");
-    } else {
-        options::Options::update_service_matches(path, &cache)?;
-    }
+    let (imported, unsupported) = options::Options::import_service_probes(source, &cache)?;
+    println!("Imported {imported} passive rules. Skipped {unsupported} unsupported rules.");
     println!("Updated service match cache at {}", cache.display());
     Ok(())
 }
@@ -139,14 +127,12 @@ fn update_cache(args: &[OsString]) -> io::Result<()> {
 struct ServerOptions {
     bind: SocketAddr,
     allow: Vec<IpAddr>,
-    service_matches: Option<PathBuf>,
 }
 
 fn server_options(args: &[OsString]) -> io::Result<ServerOptions> {
     let mut args = args.iter();
     let mut bind = SocketAddr::from(([127, 0, 0, 1], 8080));
     let mut allow = Vec::new();
-    let mut service_matches = None;
     while let Some(flag) = args.next() {
         let value = args
             .next()
@@ -162,11 +148,6 @@ fn server_options(args: &[OsString]) -> io::Result<ServerOptions> {
                     .parse()
                     .map_err(|_| invalid("expected an IP address for --allow"))?,
             ),
-            "--service-matches" => {
-                if service_matches.replace(PathBuf::from(value)).is_some() {
-                    return Err(invalid("--service-matches can only be specified once"));
-                }
-            }
             _ => return Err(invalid(format!("unknown server option {flag:?}"))),
         }
     }
@@ -176,11 +157,7 @@ fn server_options(args: &[OsString]) -> io::Result<ServerOptions> {
     if allow.is_empty() {
         return Err(invalid("provide an explicit --allow IP address"));
     }
-    Ok(ServerOptions {
-        bind,
-        allow,
-        service_matches,
-    })
+    Ok(ServerOptions { bind, allow })
 }
 
 async fn scan_command(args: &[OsString]) -> io::Result<ExitCode> {
@@ -191,16 +168,7 @@ async fn scan_command(args: &[OsString]) -> io::Result<ExitCode> {
             .as_ref()
             .is_some_and(|p| p.as_os_str() == "-");
     let mut options = options::Options::parse(&command.flags).map_err(invalid)?;
-    if let Some(path) = command.service_matches.as_deref() {
-        options.load_service_matches(path)?;
-    } else if options.version
-        && let Some(cache) = options::Options::service_match_cache()
-    {
-        match options.load_service_matches(&cache) {
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-            result => result?,
-        }
-    }
+    options.load_fingerprints()?;
     let request = scan::resolve(&command.target, options)
         .await
         .map_err(invalid)?;
@@ -263,7 +231,6 @@ struct ScanCommand {
     json: bool,
     text_file: Option<PathBuf>,
     json_file: Option<PathBuf>,
-    service_matches: Option<PathBuf>,
 }
 
 impl ScanCommand {
@@ -275,7 +242,6 @@ impl ScanCommand {
             json: false,
             text_file: None,
             json_file: None,
-            service_matches: None,
         };
         let mut args = args.iter();
         while let Some(arg) = args.next() {
@@ -283,13 +249,12 @@ impl ScanCommand {
             match arg {
                 "--json" => command.json = true,
                 "--plain" => command.plain = true,
-                "-oN" | "-oJ" | "--service-matches" => {
+                "-oN" | "-oJ" => {
                     let path = args
                         .next()
                         .ok_or_else(|| invalid(format!("{arg} needs a path")))?;
                     let slot = match arg {
                         "-oJ" => &mut command.json_file,
-                        "--service-matches" => &mut command.service_matches,
                         _ => &mut command.text_file,
                     };
                     if slot.is_some() {

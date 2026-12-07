@@ -44,7 +44,7 @@ jobs:
             curl -fsSL --retry 2 -o cross.tar.gz https://github.com/cross-rs/cross/releases/download/v0.2.5/cross-x86_64-unknown-linux-musl.tar.gz
             printf '%s  cross.tar.gz\n' a486cefa6cb486971b97be321ea9dfc2e90c1979550295314a368f53fab6d588 | sha256sum -c -
             tar -xzf cross.tar.gz -C "$RUNNER_TEMP" cross
-            "$RUNNER_TEMP/cross" build --release --locked --target "$TARGET" --features tokio-native-tls/vendored
+            "$RUNNER_TEMP/cross" build --release --locked --target "$TARGET"
           else
             cargo build --release --locked --target "$TARGET"
           fi
