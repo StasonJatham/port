@@ -2,6 +2,7 @@ use std::{
     collections::VecDeque,
     io,
     net::{IpAddr, SocketAddr},
+    path::PathBuf,
     sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError},
     time::{Duration, Instant},
 };
@@ -16,7 +17,7 @@ use axum::{
     routing::{get, post},
 };
 use serde::{Deserialize, Serialize};
-use tokio::{net::TcpListener, task::JoinHandle};
+use tokio::{net::TcpListener, sync::Mutex as AsyncMutex, task::JoinHandle};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
@@ -189,10 +190,69 @@ impl Jobs {
 
 struct Api {
     allowed: Vec<IpAddr>,
-    service_rules: Option<Arc<RuleSet>>,
+    fingerprints: FingerprintSource,
     address: SocketAddr,
     shutdown: CancellationToken,
     jobs: Mutex<Jobs>,
+}
+
+enum FingerprintSource {
+    Override(Arc<RuleSet>),
+    Cache {
+        path: PathBuf,
+        previous: Arc<AsyncMutex<Option<Arc<RuleSet>>>>,
+    },
+    Unconfigured,
+}
+
+impl FingerprintSource {
+    fn new(service_matches: Option<&std::path::Path>) -> io::Result<Self> {
+        if let Some(path) = service_matches {
+            return RuleSet::refresh(path, None).map(Self::Override);
+        }
+        Ok(match Options::service_match_cache() {
+            Some(path) => Self::Cache {
+                path,
+                previous: Arc::new(AsyncMutex::new(None)),
+            },
+            None => Self::Unconfigured,
+        })
+    }
+
+    async fn rules(&self) -> Result<Arc<RuleSet>, ApiError> {
+        match self {
+            Self::Override(rules) => Ok(Arc::clone(rules)),
+            Self::Unconfigured => Err(fingerprints_required()),
+            Self::Cache { path, previous } => {
+                let path = path.clone();
+                let mut previous = Arc::clone(previous).lock_owned().await;
+                tokio::task::spawn_blocking(move || {
+                    let rules = RuleSet::refresh(&path, previous.as_ref())?;
+                    *previous = Some(Arc::clone(&rules));
+                    Ok(rules)
+                })
+                .await
+                .map_err(|error| ApiError(StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))?
+                .map_err(|error: io::Error| match error.kind() {
+                    io::ErrorKind::NotFound => fingerprints_required(),
+                    _ => ApiError(
+                        StatusCode::BAD_REQUEST,
+                        format!(
+                            "Cannot load the service fingerprint cache ({error}). Run port update --service-probes <file>."
+                        ),
+                    ),
+                })
+            }
+        }
+    }
+}
+
+fn fingerprints_required() -> ApiError {
+    ApiError(
+        StatusCode::BAD_REQUEST,
+        "Version scans require a service fingerprint cache. Run port update --service-probes <file>."
+            .into(),
+    )
 }
 
 pub async fn serve(bind: SocketAddr, allowed: Vec<IpAddr>) -> io::Result<()> {
@@ -210,16 +270,13 @@ pub async fn serve_with_service_matches(
             "The API must bind to a loopback address",
         ));
     }
-    let service_rules = service_matches
-        .map(RuleSet::read)
-        .transpose()?
-        .map(Arc::new);
+    let fingerprints = FingerprintSource::new(service_matches)?;
     let listener = TcpListener::bind(bind).await?;
     let address = listener.local_addr()?;
     let shutdown = CancellationToken::new();
     let api = Arc::new(Api {
         allowed: allowed.into_iter().map(|ip| ip.to_canonical()).collect(),
-        service_rules,
+        fingerprints,
         address,
         shutdown: shutdown.clone(),
         jobs: Mutex::new(Jobs::default()),
@@ -310,7 +367,7 @@ async fn submit(
     let mut options = Options::parse(&body.flags)
         .map_err(|message| ApiError(StatusCode::BAD_REQUEST, message))?;
     if options.version {
-        options.service_rules = api.service_rules.clone();
+        options.service_rules = Some(api.fingerprints.rules().await?);
     }
     let request = scan::resolve(&body.target, options)
         .await
@@ -379,6 +436,36 @@ mod tests {
     use std::{sync::Barrier, thread};
 
     use super::*;
+
+    #[tokio::test]
+    async fn fingerprint_cache_refresh_preserves_loaded_snapshots() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("service-matches");
+        let cache = FingerprintSource::Cache {
+            path: path.clone(),
+            previous: Arc::new(AsyncMutex::new(None)),
+        };
+        assert!(matches!(
+            cache.rules().await,
+            Err(ApiError(StatusCode::BAD_REQUEST, message))
+                if message.contains("port update --service-probes <file>")
+        ));
+
+        std::fs::write(&path, "match original m|^fixture|\n").unwrap();
+        let initial = cache.rules().await.unwrap();
+        assert!(Arc::ptr_eq(&initial, &cache.rules().await.unwrap()));
+        let explicit = FingerprintSource::new(Some(&path)).unwrap();
+
+        std::fs::write(&path, "match replacement m|^fixture|\n").unwrap();
+        let refreshed = cache.rules().await.unwrap();
+        assert!(!Arc::ptr_eq(&initial, &refreshed));
+        assert_eq!(initial.identify_tcp(b"fixture").unwrap().name, "original");
+        assert_eq!(
+            refreshed.identify_tcp(b"fixture").unwrap().name,
+            "replacement"
+        );
+        assert_eq!(explicit.rules().await.unwrap(), initial);
+    }
 
     #[tokio::test]
     async fn concurrent_duplicate_submissions_share_a_job() {

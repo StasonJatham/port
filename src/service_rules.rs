@@ -3,16 +3,18 @@ use crate::report::{Confidence, Protocol, Service, ServiceFingerprint};
 use regex::bytes::{Regex, RegexBuilder, RegexSet, RegexSetBuilder};
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
+mod import;
 mod pattern;
 mod template;
 
 use template::Template;
 
 const MAX_FILE_BYTES: usize = 1024 * 1024;
+const MAX_PROBE_FILE_BYTES: usize = 8 * 1024 * 1024;
 const MAX_RULES: usize = 4096;
 const MAX_UNINDEXED_RULES: usize = 64;
 const INDEX_BATCH_RULES: usize = 256;
@@ -87,6 +89,29 @@ struct Metadata {
 }
 
 impl Options {
+    pub fn service_match_cache() -> Option<PathBuf> {
+        let variable = |name| {
+            std::env::var_os(name)
+                .filter(|value| !value.is_empty())
+                .map(PathBuf::from)
+        };
+        let folder = if let Some(folder) = variable("PORT_CACHE_DIR") {
+            folder
+        } else {
+            let folder = if cfg!(target_os = "macos") {
+                std::env::home_dir()?.join("Library").join("Caches")
+            } else if cfg!(windows) {
+                variable("LOCALAPPDATA")?
+            } else {
+                variable("XDG_CACHE_HOME")
+                    .filter(|path| path.is_absolute())
+                    .or_else(|| std::env::home_dir().map(|home| home.join(".cache")))?
+            };
+            folder.join("port")
+        };
+        Some(folder.join("service-matches"))
+    }
+
     pub(crate) fn service_allowed(&self, protocol: Protocol, port: u16) -> bool {
         self.all_service_ports
             || self
@@ -115,32 +140,64 @@ impl Options {
 
     pub fn update_service_matches(source: &Path, cache: &Path) -> io::Result<()> {
         let rules = RuleSet::read(source)?;
-        let parent = cache
-            .parent()
-            .filter(|path| !path.as_os_str().is_empty())
-            .unwrap_or_else(|| Path::new("."));
-        fs::create_dir_all(parent)?;
-        let mut file = tempfile::NamedTempFile::new_in(parent)?;
-        file.write_all(rules.source.as_bytes())?;
-        file.as_file().sync_all()?;
-        file.persist(cache)?;
-        Ok(())
+        persist_rules(cache, &rules.source)
     }
+
+    pub fn import_service_probes(source: &Path, cache: &Path) -> io::Result<(usize, usize)> {
+        let source = read_source(
+            source,
+            MAX_PROBE_FILE_BYTES,
+            "service probe file exceeds 8 MiB",
+        )?;
+        let (source, imported, unsupported) = import::passive_rules(&source)?;
+        let rules = RuleSet::parse(source)?;
+        persist_rules(cache, &rules.source)?;
+        Ok((imported, unsupported))
+    }
+}
+
+fn persist_rules(cache: &Path, source: &str) -> io::Result<()> {
+    let parent = cache
+        .parent()
+        .filter(|path| !path.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent)?;
+    let mut file = tempfile::NamedTempFile::new_in(parent)?;
+    file.write_all(source.as_bytes())?;
+    file.as_file().sync_all()?;
+    file.persist(cache)?;
+    Ok(())
+}
+
+fn read_source(path: &Path, limit: usize, limit_message: &str) -> io::Result<String> {
+    if !path.metadata()?.is_file() {
+        return Err(invalid("service match rules require a regular file"));
+    }
+    let mut source = String::new();
+    File::open(path)?
+        .take((limit + 1) as u64)
+        .read_to_string(&mut source)?;
+    if source.len() > limit {
+        return Err(invalid(limit_message));
+    }
+    Ok(source)
 }
 
 impl RuleSet {
     pub(crate) fn read(path: &Path) -> io::Result<Self> {
-        if !path.metadata()?.is_file() {
-            return Err(invalid("service match rules require a regular file"));
+        Self::parse(read_source(
+            path,
+            MAX_FILE_BYTES,
+            "service match rules exceed 1 MiB",
+        )?)
+    }
+
+    pub(crate) fn refresh(path: &Path, previous: Option<&Arc<Self>>) -> io::Result<Arc<Self>> {
+        let source = read_source(path, MAX_FILE_BYTES, "service match rules exceed 1 MiB")?;
+        if let Some(previous) = previous.filter(|previous| previous.source == source) {
+            return Ok(Arc::clone(previous));
         }
-        let mut source = String::new();
-        File::open(path)?
-            .take((MAX_FILE_BYTES + 1) as u64)
-            .read_to_string(&mut source)?;
-        if source.len() > MAX_FILE_BYTES {
-            return Err(invalid("service match rules exceed 1 MiB"));
-        }
-        Self::parse(source)
+        Self::parse(source).map(Arc::new)
     }
 
     fn parse(source: String) -> io::Result<Self> {

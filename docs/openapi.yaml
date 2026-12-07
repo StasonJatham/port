@@ -5,7 +5,7 @@ info:
   description: |
     Local API for authorized inventory of a single allowlisted target.
     Bind to loopback and pin the validated addresses for the duration of a scan.
-    The server can load passive TCP service match rules and TCP or UDP probe exclusions at startup.
+    Version scans use the local passive TCP fingerprint cache. Cache updates apply to new jobs.
 servers:
   - url: http://127.0.0.1:8080
     description: Example loopback listener
@@ -158,14 +158,13 @@ components:
           default: []
           description: |
             Individual CLI tokens. Supported scan options include `-p`, `-p-`,
-            `--exclude-ports`, `-sT`, `-sU`, `-6`, `-sV`, `-sC`,
-            `--script` for built-in inventory checks, `--details`, and `--open`.
+            `--exclude-ports`, `-sT`, `-sU`, `-6`, `-sV`, `--details`, and `--open`.
+            Version scans require the local passive fingerprint cache. New jobs read the current cache.
             Port selections accept `*` and `?` in built-in service names and bracketed service ranges such as `[1-1024]`.
-            `--allports` overrides exclusions from startup service match rules.
-            Explicit check names include `banner`, `http-title`, `http-server-header`, and `ssl-cert`.
+            `--allports` overrides exclusions from the service match rules.
             `--tcp-timeout`, `--udp-timeout`, `--max-retries`, and `--max-rate`
             control discovery. `-O` adds TCP fingerprints and service-derived OS hints, `--traceroute`
-            adds route diagnostics, and `-A` combines these with service checks.
+            adds route diagnostics, and `-A` combines these with passive service matching.
             `-n` and `-Pn` are accepted because reverse DNS and host discovery are already disabled.
             Use a separate array item for values. Omit flags to use scan defaults.
     ScanSnapshot:
@@ -267,7 +266,7 @@ components:
             evidence: {type: string}
             fingerprint:
               type: object
-              description: Optional metadata supplied by a passive match rule or built-in inventory check.
+              description: Optional metadata supplied by a passive service match rule.
               properties:
                 info: {type: string}
                 hostname: {type: string}

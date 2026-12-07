@@ -2,7 +2,7 @@ use port::{api, nmap_report, options, report::ScanReport, report::Status, scan, 
 use std::ffi::{OsStr, OsString};
 use std::io::{self, IsTerminal};
 use std::net::{IpAddr, SocketAddr};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::{Arc, Mutex};
 use tokio_util::sync::CancellationToken;
@@ -13,6 +13,7 @@ Usage:
   port [options] <host>
   port serve --allow <ip> [--allow <ip> ...] [--bind <loopback:port>] [--service-matches <file>]
   port update <service-matches-file>
+  port update --service-probes <file>
   port import-nmap [--json] <report.xml|->
 
 Scan options:
@@ -20,16 +21,13 @@ Scan options:
   --exclude-ports <ports>     Omit these ports
   -sT / -sU                   TCP connect / UDP discovery (TCP by default)
   -6                          Use IPv6
-  -sV                         Identify services and versions
+  -sV                         Match passive fingerprints from the local cache
   --allports                  Override service match port exclusions
   --service-matches <file>    Use this passive TCP rule file instead of the cache
-  -sC                         Run default read-only inventory checks
-  --script <names>            Select built-in read-only inventory checks
-                              Includes banner, http-title, http-server-header, ssl-cert
   -O                          Collect TCP fingerprints and service-derived OS hints
   --traceroute                Trace the route to the resolved target
-  -A                          Combine service checks, OS diagnostics, and traceroute
-  --details                   Identify services and run default checks
+  -A                          Combine passive matching, OS diagnostics, and traceroute
+  --details                   Match passive service fingerprints
   --tcp-timeout <duration>    TCP deadline per attempt
   --udp-timeout <duration>    UDP deadline per attempt
   --max-retries <count>       Retry timed-out discovery probes
@@ -114,40 +112,26 @@ fn import_nmap(args: &[OsString]) -> io::Result<()> {
     }
 }
 
-fn service_match_cache() -> Option<PathBuf> {
-    let variable = |name| {
-        std::env::var_os(name)
-            .filter(|value| !value.is_empty())
-            .map(PathBuf::from)
-    };
-    let folder = if let Some(folder) = variable("PORT_CACHE_DIR") {
-        folder
-    } else {
-        let folder = if cfg!(target_os = "macos") {
-            std::env::home_dir()?.join("Library").join("Caches")
-        } else if cfg!(windows) {
-            variable("LOCALAPPDATA")?
-        } else {
-            variable("XDG_CACHE_HOME")
-                .filter(|path| path.is_absolute())
-                .or_else(|| std::env::home_dir().map(|home| home.join(".cache")))?
-        };
-        folder.join("port")
-    };
-    Some(folder.join("service-matches"))
-}
-
 fn update_cache(args: &[OsString]) -> io::Result<()> {
-    let [path] = args else {
-        return Err(invalid("expected port update <service-matches-file>"));
+    const USAGE: &str =
+        "Usage: port update <service-matches-file>\n       port update --service-probes <file>";
+    let (path, service_probes) = match args {
+        [help] if matches!(help.to_str(), Some("-h" | "--help")) => {
+            println!("{USAGE}");
+            return Ok(());
+        }
+        [path] if path != "--service-probes" => (Path::new(path), false),
+        [flag, path] if flag == "--service-probes" => (Path::new(path), true),
+        _ => return Err(invalid(USAGE)),
     };
-    if matches!(path.to_str(), Some("-h" | "--help")) {
-        println!("Usage: port update <service-matches-file>");
-        return Ok(());
+    let cache = options::Options::service_match_cache()
+        .ok_or_else(|| invalid("set PORT_CACHE_DIR to a cache directory"))?;
+    if service_probes {
+        let (imported, unsupported) = options::Options::import_service_probes(path, &cache)?;
+        println!("Imported {imported} passive rules. Skipped {unsupported} unsupported rules.");
+    } else {
+        options::Options::update_service_matches(path, &cache)?;
     }
-    let cache =
-        service_match_cache().ok_or_else(|| invalid("set PORT_CACHE_DIR to a cache directory"))?;
-    options::Options::update_service_matches(&PathBuf::from(path), &cache)?;
     println!("Updated service match cache at {}", cache.display());
     Ok(())
 }
@@ -210,7 +194,7 @@ async fn scan_command(args: &[OsString]) -> io::Result<ExitCode> {
     if let Some(path) = command.service_matches.as_deref() {
         options.load_service_matches(path)?;
     } else if options.version
-        && let Some(cache) = service_match_cache()
+        && let Some(cache) = options::Options::service_match_cache()
     {
         match options.load_service_matches(&cache) {
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}

@@ -1,4 +1,3 @@
-use std::collections::BTreeSet;
 use std::num::NonZeroU32;
 use std::time::Duration;
 
@@ -44,7 +43,6 @@ impl Options {
         let mut all_service_ports = false;
         let mut os = false;
         let mut traceroute = false;
-        let mut default_checks = false;
         let mut open_only = false;
         let mut ports = None;
         let mut exclude = None;
@@ -52,7 +50,6 @@ impl Options {
         let mut udp_timeout = None;
         let mut max_retries = None;
         let mut max_rate = None;
-        let mut checks = BTreeSet::new();
         let mut args = flags.iter().map(String::as_str);
         while let Some(flag) = args.next() {
             if let Some(attached) = flag.strip_prefix("-p").filter(|val| !val.is_empty()) {
@@ -74,13 +71,9 @@ impl Options {
                 "-6" => ipv6 = true,
                 "-sV" => version = true,
                 "--allports" => all_service_ports = true,
-                "-sC" => default_checks = true,
                 "-n" | "-Pn" => {}
                 "--open" => open_only = true,
-                "--details" => {
-                    version = true;
-                    default_checks = true;
-                }
+                "--details" => version = true,
                 "-O" => {
                     os = true;
                     version = true;
@@ -88,7 +81,6 @@ impl Options {
                 "--traceroute" => traceroute = true,
                 "-A" => {
                     version = true;
-                    default_checks = true;
                     os = true;
                     traceroute = true;
                 }
@@ -98,28 +90,11 @@ impl Options {
                 "--udp-timeout" => set_once(&mut udp_timeout, duration(required()?, name)?, name)?,
                 "--max-retries" => set_once(&mut max_retries, number(required()?, name)?, name)?,
                 "--max-rate" => set_once(&mut max_rate, number(required()?, name)?, name)?,
-                "--script" => {
-                    for script in required()?.split(',') {
-                        let check = match script {
-                            "http-headers" | "http-server-header" => Check::HttpHeaders,
-                            "ssh-greeting" => Check::SshGreeting,
-                            "banner" => Check::Banner,
-                            "http-title" => Check::HttpTitle,
-                            "ssl-cert" => Check::SslCert,
-                            "default" | "safe" => {
-                                checks.extend(DEFAULT_CHECKS);
-                                continue;
-                            }
-                            _ => return Err(format!("unknown inventory check {script:?}")),
-                        };
-                        checks.insert(check);
-                    }
+                "-sC" | "--script" => {
+                    return Err("NSE execution is unavailable in port. Use import-nmap to read saved script results.".into());
                 }
                 _ => return Err(format!("unknown scan option {flag:?}")),
             }
-        }
-        if default_checks && checks.is_empty() {
-            checks.extend(DEFAULT_CHECKS);
         }
         if !udp {
             tcp = true;
@@ -147,7 +122,7 @@ impl Options {
             all_service_ports,
             os,
             traceroute,
-            checks: checks.into_iter().collect(),
+            checks: Vec::new(),
             open_only,
             tcp_timeout: tcp_timeout.unwrap_or(Duration::from_millis(500)),
             udp_timeout: udp_timeout.unwrap_or(Duration::from_millis(300)),
@@ -169,13 +144,6 @@ pub fn takes_value(flag: &str) -> bool {
             | "--max-rate"
     )
 }
-
-const DEFAULT_CHECKS: [Check; 4] = [
-    Check::HttpHeaders,
-    Check::SshGreeting,
-    Check::HttpTitle,
-    Check::SslCert,
-];
 
 fn set_once<T>(slot: &mut Option<T>, value: T, flag: &str) -> Result<(), String> {
     if slot.is_some() {
@@ -517,40 +485,23 @@ mod tests {
             "-pHTTP,domain,http-alt,sip,rsync,U:ntp,coap",
             "--exclude-ports=T:domain",
             "-A",
-            "--script=safe",
         ];
         let options = Options::parse(&flags.map(str::to_owned)).unwrap();
         assert_eq!(options.tcp, [80, 873, 5060, 8080]);
         assert_eq!(options.udp, [53, 123, 5060, 5683]);
         assert!(options.version && options.os && options.traceroute);
-        assert_eq!(options.checks, DEFAULT_CHECKS);
+        assert!(options.checks.is_empty());
     }
 
     #[test]
-    fn inventory_selectors_deduplicate_aliases_and_preserve_explicit_checks() {
-        let flags = [
-            "--script=banner,http-headers,http-title",
-            "--script",
-            "ssl-cert,http-server-header,banner",
-            "-sC",
-        ];
-        let options = Options::parse(&flags.map(str::to_owned)).unwrap();
-        assert_eq!(
-            options.checks,
-            [
-                Check::HttpHeaders,
-                Check::Banner,
-                Check::HttpTitle,
-                Check::SslCert
-            ]
-        );
-        assert_eq!(
-            Options::parse(&["--script=default,safe,http-server-header".into()])
-                .unwrap()
-                .checks,
-            DEFAULT_CHECKS
-        );
-        assert!(Options::parse(&["--script=*.nse".into()]).is_err());
+    fn nse_flags_report_that_scripts_are_unavailable() {
+        for flag in ["-sC", "--script=banner", "--script=*.nse"] {
+            assert!(
+                Options::parse(&[flag.into()])
+                    .unwrap_err()
+                    .contains("NSE execution is unavailable")
+            );
+        }
         assert!(Options::parse(&["--script-args=key=value".into()]).is_err());
     }
 }

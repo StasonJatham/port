@@ -19,9 +19,6 @@ mod http_title;
 mod postgres;
 mod smb;
 mod tcp;
-mod udp;
-
-pub(crate) use udp::{probe_udp, supports_udp_probe};
 
 const SERVICE_DEADLINE: Duration = Duration::from_secs(2);
 const GREETING_WAIT: Duration = Duration::from_millis(150);
@@ -42,6 +39,11 @@ pub(crate) async fn identify(
     checks: &[Check],
     rules: Option<&RuleSet>,
 ) -> io::Result<Option<Service>> {
+    if version && let Some(rules) = rules {
+        return timeout(SERVICE_DEADLINE, identify_from_rules(address, rules))
+            .await
+            .unwrap_or(Ok(None));
+    }
     let http = if checks.contains(&Check::HttpTitle) {
         Some(HttpProbe::Title)
     } else if version || checks.contains(&Check::HttpHeaders) {
@@ -162,6 +164,30 @@ pub(crate) async fn identify(
     .await
     .unwrap_or(Ok(hint))?;
     Ok(with_banner(service, address.port(), captured_banner))
+}
+
+async fn identify_from_rules(address: SocketAddr, rules: &RuleSet) -> io::Result<Option<Service>> {
+    let Some(stream) = open(address).await? else {
+        return Ok(None);
+    };
+    let mut banner = Vec::new();
+    let wait = rules.passive_wait().unwrap_or(GREETING_WAIT);
+    let wrapped = rules
+        .tcpwrapped_wait()
+        .map(|duration| Instant::now() + duration.min(wait));
+    let result = timeout(wait, stream.take(GREETING_BYTES).read_to_end(&mut banner)).await;
+    if matches!(result, Ok(Ok(0))) && wrapped.is_some_and(|cutoff| Instant::now() < cutoff) {
+        let mut service = observed(
+            "tcpwrapped",
+            "Peer closed the TCP connection promptly without a greeting".into(),
+        );
+        service.confidence = Confidence::Hint;
+        return Ok(Some(service));
+    }
+    if banner.is_empty() {
+        return Ok(None);
+    }
+    Ok(rules.identify_tcp(&banner))
 }
 
 fn printable_banner(bytes: &[u8]) -> Option<String> {
@@ -629,11 +655,7 @@ match example m|^\x00\xffhello\r\nVersion ([0-9.]+)$| v/$1/",
                 Some(0),
                 Some(("fixture", Confidence::Observed)),
             ),
-            (
-                "SSH-2.0-OpenSSH_9.4\r\n",
-                Some(0),
-                Some(("ssh", Confidence::Observed)),
-            ),
+            ("SSH-2.0-OpenSSH_9.4\r\n", Some(0), None),
         ] {
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let address = listener.local_addr().unwrap();

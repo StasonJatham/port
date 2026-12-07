@@ -32,11 +32,12 @@ Check `port --version` and `port --help` in the same terminal. Use the same inst
 
 ```sh
 port -p 22,80,443 --open 127.0.0.1
+port update --service-probes /path/to/nmap-service-probes
 port --details -p 22,80,443 -oJ inventory.json 127.0.0.1
 port -sT -sU -p T:8080,U:53 --json 127.0.0.1
 ```
 
-`--details` combines service identification with the default inventory checks. Use `-p-` for the full port range or `--script` to select built-in checks. [CLI reference and agent skill](.agents/skills/port/SKILL.md)
+`--details` and `-sV` use the shared cache of passive fingerprints from your supplied Nmap-format database. Repeat `port update --service-probes` with the latest local file to refresh it. Use `-p-` for the full port range. [CLI reference and agent skill](.agents/skills/port/SKILL.md)
 
 ### Nmap reports
 
@@ -52,7 +53,7 @@ The installed Nmap release supplies the rule and script versions. `port` reads t
 
 ### API
 
-Start the API with an explicit target allowlist.
+Start the API with an explicit target allowlist. Its version scans use the same fingerprint cache as the CLI and pick up cache updates on new jobs.
 
 ```sh
 port serve --allow 127.0.0.1

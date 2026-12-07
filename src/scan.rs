@@ -1,6 +1,6 @@
 use crate::diagnostics::{TcpFingerprints, tcp_fingerprint};
 use crate::options::Options;
-use crate::report::{Finding, PortState, Protocol, ScanReport, Service, hint};
+use crate::report::{Finding, PortState, Protocol, ScanReport, hint};
 use crate::service;
 use futures_util::{StreamExt, stream};
 use std::io;
@@ -18,7 +18,13 @@ const REPORT_INTERVAL: Duration = Duration::from_millis(75);
 
 pub use crate::request::ScanRequest;
 
+const MISSING_FINGERPRINTS: &str =
+    "Service fingerprints are required. Run port update --service-probes <file>.";
+
 pub async fn resolve(input: &str, mut options: Options) -> Result<ScanRequest, String> {
+    if options.version && options.service_rules.is_none() {
+        return Err(MISSING_FINGERPRINTS.into());
+    }
     let literal = input.parse::<IpAddr>().ok();
     let target = match literal {
         Some(ip) => ip.to_string(),
@@ -93,14 +99,16 @@ pub async fn run_with_closed(
     let start = Instant::now();
     let request = Arc::new(request);
     let result = async {
+        if request.options.version && request.options.service_rules.is_none() {
+            return Err(MISSING_FINGERPRINTS.into());
+        }
         let budget = crate::request::socket_budget()
             .map_err(|e| format!("cannot read socket budget: {e}"))?;
         if budget == 0 {
             return Err("descriptor limit is too low to open scan sockets".into());
         }
         let fingerprints = discover(&request, &state, &cancel, start, budget, keep_closed).await?;
-        if !cancel.is_cancelled() && (request.options.version || !request.options.checks.is_empty())
-        {
+        if !cancel.is_cancelled() && request.options.version {
             enrich(&request, &state, &cancel, start, budget).await?;
         }
         if !cancel.is_cancelled() && (request.options.os || request.options.traceroute) {
@@ -126,6 +134,7 @@ async fn discover(
         start,
         keep_closed,
         open_only: request.options.open_only,
+        show_port_hints: !request.options.version,
         pending: Vec::with_capacity(64),
         attempted: 0,
         completed: 0,
@@ -183,7 +192,7 @@ async fn discover(
         };
         progress.attempted = attempted.load(Ordering::Relaxed);
         match outcome {
-            Ok((outcome, service)) => progress.record(address, Protocol::Udp, outcome, service),
+            Ok(outcome) => progress.record(address, Protocol::Udp, outcome),
             Err(err) => {
                 progress.publish();
                 return Err(format!("udp probe for {address} failed: {err}"));
@@ -207,6 +216,7 @@ struct Discovery {
     start: Instant,
     keep_closed: bool,
     open_only: bool,
+    show_port_hints: bool,
     pending: Vec<Finding>,
     attempted: usize,
     completed: usize,
@@ -223,13 +233,7 @@ impl Discovery {
         }
     }
 
-    fn record(
-        &mut self,
-        address: SocketAddr,
-        protocol: Protocol,
-        (state, reason): Outcome,
-        identified: Option<Service>,
-    ) {
+    fn record(&mut self, address: SocketAddr, protocol: Protocol, (state, reason): Outcome) {
         self.completed += 1;
         let open = state == PortState::Open;
         if open || (!self.open_only && (self.keep_closed || state != PortState::Closed)) {
@@ -239,8 +243,8 @@ impl Discovery {
                 port: address.port(),
                 state,
                 reason,
-                service: open
-                    .then(|| identified.or_else(|| hint(protocol, address.port())))
+                service: (open && self.show_port_hints)
+                    .then(|| hint(protocol, address.port()))
                     .flatten(),
             });
         }
@@ -277,9 +281,8 @@ async fn udp_probe(
     options: &Options,
     attempted: &AtomicUsize,
     pacing: Option<&tokio::sync::Mutex<Pacer>>,
-) -> io::Result<(Outcome, Option<Service>)> {
+) -> io::Result<Outcome> {
     let mut retries = options.max_retries;
-    let version = options.version && options.service_allowed(Protocol::Udp, address.port());
     loop {
         if let Some(pacing) = pacing {
             let mut pacing = pacing.lock().await;
@@ -291,21 +294,14 @@ async fn udp_probe(
         if retries == options.max_retries {
             attempted.fetch_add(1, Ordering::Relaxed);
         }
-        match timeout(options.udp_timeout, udp_response(address, version)).await {
-            Ok(Ok(service)) => {
-                let reason = if service.is_some() {
-                    "protocol reply received"
-                } else {
-                    "datagram received"
-                };
-                return Ok(((PortState::Open, reason), service));
-            }
+        match timeout(options.udp_timeout, udp_response(address)).await {
+            Ok(Ok(())) => return Ok((PortState::Open, "datagram received")),
             Ok(Err(error)) if retries > 0 && error.kind() == io::ErrorKind::TimedOut => {}
             Ok(Err(error)) => {
-                return classify_error(udp_error(error)).map(|outcome| (outcome, None));
+                return classify_error(udp_error(error));
             }
             Err(_) if retries > 0 => {}
-            Err(_) => return Ok(((PortState::OpenFiltered, "no matching reply"), None)),
+            Err(_) => return Ok((PortState::OpenFiltered, "no matching reply")),
         }
         retries -= 1;
     }
@@ -319,7 +315,7 @@ fn udp_error(error: io::Error) -> io::Error {
     error
 }
 
-async fn udp_response(address: SocketAddr, version: bool) -> io::Result<Option<Service>> {
+async fn udp_response(address: SocketAddr) -> io::Result<()> {
     let source = if address.is_ipv6() {
         IpAddr::V6(Ipv6Addr::UNSPECIFIED)
     } else {
@@ -327,21 +323,18 @@ async fn udp_response(address: SocketAddr, version: bool) -> io::Result<Option<S
     };
     let socket = UdpSocket::bind(SocketAddr::new(source, 0)).await?;
     socket.connect(address).await?;
-    if version && service::supports_udp_probe(address.port()) {
-        return service::probe_udp(&socket, address.port()).await.map(Some);
-    }
     socket.send(&[]).await?;
     let mut response = [0; 1];
     loop {
         match socket.recv(&mut response).await {
             Ok(0) => {}
-            Ok(_) => return Ok(None),
+            Ok(_) => return Ok(()),
             #[cfg(windows)]
             Err(err)
                 if err.raw_os_error()
                     == Some(windows_sys::Win32::Networking::WinSock::WSAEMSGSIZE) =>
             {
-                return Ok(None);
+                return Ok(());
             }
             Err(err) => return Err(err),
         }
@@ -436,17 +429,16 @@ mod tests {
             first.local_addr().unwrap().port(),
             second.local_addr().unwrap().port(),
         ];
-        let request = resolve(
-            "127.0.0.1",
-            Options::parse(&[
-                "-O".into(),
-                "-p".into(),
-                format!("{},{}", ports[0], ports[1]),
-            ])
-            .unwrap(),
-        )
-        .await
+        let matches = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(matches.path(), "match fixture m|^Fixture|\n").unwrap();
+        let mut options = Options::parse(&[
+            "-O".into(),
+            "-p".into(),
+            format!("{},{}", ports[0], ports[1]),
+        ])
         .unwrap();
+        options.load_service_matches(matches.path()).unwrap();
+        let request = resolve("127.0.0.1", options).await.unwrap();
         let state = Arc::new(Mutex::new(ScanReport::new(&request)));
         run(request, Arc::clone(&state), CancellationToken::new()).await;
         let report = state.lock().unwrap();
