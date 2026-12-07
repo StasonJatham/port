@@ -233,22 +233,37 @@ pub(crate) fn select(value: &str, tcp: bool, udp: bool) -> Result<(Vec<u16>, Vec
         } else {
             token
         };
+        let named_range = term
+            .strip_prefix('[')
+            .map(|range| {
+                let range = range
+                    .strip_suffix(']')
+                    .ok_or_else(|| format!("unclosed named port range {term:?}"))?;
+                port_range(range)
+            })
+            .transpose()?;
         let wildcard = term.contains(['*', '?']);
-        if wildcard || term.as_bytes().first().is_some_and(u8::is_ascii_alphabetic) {
+        if named_range.is_some()
+            || wildcard
+            || term.as_bytes().first().is_some_and(u8::is_ascii_alphabetic)
+        {
             let mut matched = false;
-            for (index, &(names, _, transport)) in NAMED_PORTS.iter().enumerate() {
+            for (index, &(names, port, transport)) in NAMED_PORTS.iter().enumerate() {
                 let tcp =
                     use_tcp && matches!(transport, NamedTransport::Tcp | NamedTransport::Both);
                 let udp =
                     use_udp && matches!(transport, NamedTransport::Udp | NamedTransport::Both);
                 if (tcp || udp)
-                    && names.iter().any(|name| {
-                        if wildcard {
-                            wildcard_matches(term, name)
-                        } else {
-                            term.eq_ignore_ascii_case(name)
-                        }
-                    })
+                    && match named_range {
+                        Some((first, last)) => (first..=last).contains(&port),
+                        None => names.iter().any(|name| {
+                            if wildcard {
+                                wildcard_matches(term, name)
+                            } else {
+                                term.eq_ignore_ascii_case(name)
+                            }
+                        }),
+                    }
                 {
                     tcp_names[index] |= tcp;
                     udp_names[index] |= udp;
@@ -256,28 +271,18 @@ pub(crate) fn select(value: &str, tcp: bool, udp: bool) -> Result<(Vec<u16>, Vec
                 }
             }
             if !matched {
+                if named_range.is_some() {
+                    return Err(format!(
+                        "no named ports in range {term:?} for the selected protocols"
+                    ));
+                }
                 return Err(format!(
                     "unknown named port {term:?} for the selected protocols"
                 ));
             }
             continue;
         }
-        let (first, last) = if let Some((first, last)) = term.split_once('-') {
-            (
-                if first.is_empty() { 1 } else { port(first)? },
-                if last.is_empty() {
-                    u16::MAX
-                } else {
-                    port(last)?
-                },
-            )
-        } else {
-            let p = port(term)?;
-            (p, p)
-        };
-        if first > last {
-            return Err(format!("reversed port range {term:?}"));
-        }
+        let (first, last) = port_range(term)?;
         if use_tcp {
             tcp_ports.push((first, last));
         }
@@ -412,6 +417,26 @@ fn port(token: &str) -> Result<u16, String> {
         .ok_or_else(|| format!("invalid numeric port {token:?}"))
 }
 
+fn port_range(term: &str) -> Result<(u16, u16), String> {
+    let (first, last) = if let Some((first, last)) = term.split_once('-') {
+        (
+            if first.is_empty() { 1 } else { port(first)? },
+            if last.is_empty() {
+                u16::MAX
+            } else {
+                port(last)?
+            },
+        )
+    } else {
+        let port = port(term)?;
+        (port, port)
+    };
+    if first > last {
+        return Err(format!("reversed port range {term:?}"));
+    }
+    Ok((first, last))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -452,6 +477,31 @@ mod tests {
         );
         assert!(select("U:ssh*", true, true).is_err());
         assert!(select("http??", true, false).is_err());
+    }
+
+    #[test]
+    fn named_service_ranges_follow_protocols_and_normalize_like_numbers() {
+        let flags = [
+            "-sT",
+            "-sU",
+            "-pT:[-25],22,U:[53-88],53",
+            "--exclude-ports=T:[21-23]",
+        ];
+        let bracketed = Options::parse(&flags.map(str::to_owned)).unwrap();
+        let numeric =
+            Options::parse(&["-sT".into(), "-sU".into(), "-pT:20,25,U:53,67-69,88".into()])
+                .unwrap();
+        assert_eq!(bracketed, numeric);
+        assert_eq!(
+            select("T:[8080-],U:[443]", true, true).unwrap(),
+            (vec![8080, 8443, 27017], vec![443])
+        );
+        assert_eq!(select("[-]", true, true), select("*", true, true));
+        assert_eq!(select("[80-81]", true, false).unwrap().0, [80]);
+        assert_eq!(select("80-81", true, false).unwrap().0, [80, 81]);
+        for invalid in ["[88-53]", "[-1024", "[http]", "[0-80]", "U:[20-25]"] {
+            assert!(select(invalid, true, true).is_err(), "{invalid}");
+        }
     }
 
     #[test]

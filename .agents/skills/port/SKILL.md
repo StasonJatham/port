@@ -28,7 +28,7 @@ port --details -p http,https -oJ inventory.json 127.0.0.1
 
 | Need | Flags and behavior |
 | --- | --- |
-| Select ports | `-p` accepts numbers, ranges, and common service names. Quote wildcards such as `-p 'http*'` to match built-in names with `*` or `?`. A `T:` or `U:` selector applies until the next selector. `-p-` checks 1–65,535 on the selected protocols. `--exclude-ports` uses the same selection syntax. The defaults are 34 TCP and 12 UDP ports. |
+| Select ports | `-p` accepts numbers, ranges, and common service names. Quote wildcards such as `-p 'http*'` to match built-in names with `*` or `?`. Use `-p '[-1024]'` for named ports through 1,024. A `T:` or `U:` selector applies until the next selector. `-p-` checks all 65,535 ports on the selected protocols. `--exclude-ports` uses the same selection syntax. The defaults are 34 TCP and 12 UDP ports. |
 | Select transport | `-sT` uses unprivileged TCP connect and is the default. `-sU` selects UDP. Pass both to scan both protocols. `-6` selects IPv6. `-n` and `-Pn` are accepted since reverse DNS and host discovery are already disabled. |
 | Identify services | `-sV` enables service identification and version evidence. TCP checks include common passive greetings, HTTP headers and TLS peer fingerprints, SMB, MySQL, MariaDB, PostgreSQL, AMQP, Redis, and Memcached. UDP checks cover DNS on 53, NTP on 123, QUIC on 443, SIP on 5060, and CoAP on 5683. `--allports` overrides service exclusions in the loaded rule file. |
 | Run inventory checks | Use `-sC` for the default read-only checks. `--script` accepts comma-separated `banner`, `http-title`, `http-server-header`, `ssl-cert`, `http-headers`, `ssh-greeting`, `default`, and `safe` selectors. `--details` combines service identification with the default checks. |
@@ -63,7 +63,9 @@ match example m|^Example/([0-9_]+)| p/Example/ v/$SUBST(1,"_",".")/ i/passive gr
 softmatch example m|^Example|
 ```
 
-The optional `Probe TCP NULL q||` header declares a passive rule set. Rules use Rust byte regexes with optional `i` and `s` flags and accept Nmap-style `\0` byte escapes. Generic TCP captures stop at 512 bytes, EOF, or the passive wait deadline. That wait defaults to 150 ms. A `totalwaitms` directive in the TCP NULL section sets it up to a one-second limit. The matcher also sees the initial bounded MySQL packet on ports 3306 and 3307. A `match` supplies observed evidence. A `softmatch` supplies a hint when built-in identification has no result. A file can contain up to 64 rules in 32 KiB. [Nmap service probe format](https://nmap.org/book/vscan-fileformat.html)
+The optional `Probe TCP NULL q||` header declares a passive rule set. Rules use Rust byte regexes with optional `i` and `s` flags. Supported PCRE byte escapes include `\0`, `\e`, `\h`, `\H`, and nonempty `\Q…\E` quoting in ordinary mode. Generic TCP captures stop at 512 bytes, EOF, or the passive wait deadline. The default wait is 150 ms. `totalwaitms` can raise it to one second. The matcher also sees the initial bounded MySQL packet on ports 3306 and 3307. [Nmap service probe format](https://nmap.org/book/vscan-fileformat.html) · [PCRE2 pattern reference](https://www.pcre.org/current/doc/html/pcre2pattern.html)
+
+A file can contain up to 4,096 passive rules in 1 MiB. Larger sets use a compiled index with a size limit per batch. A `match` supplies observed evidence. A `softmatch` supplies a hint when built-in identification has no result. Within each kind, rules keep file order.
 
 `tcpwrappedms` in the TCP NULL section adds a `tcpwrapped` hint when the peer closes promptly without sending greeting bytes. The close must fall within both the configured threshold and the passive capture window. The threshold is capped at one second. The port remains open in the report. [Nmap directive](https://nmap.org/book/vscan-fileformat.html#vscan-tcpwrappedms)
 

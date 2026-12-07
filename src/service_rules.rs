@@ -1,21 +1,25 @@
 use crate::options::{Options, select};
 use crate::report::{Confidence, Protocol, Service, ServiceFingerprint};
-use regex::bytes::{Regex, RegexBuilder};
-use std::borrow::Cow;
-use std::fmt::Write as _;
+use regex::bytes::{Regex, RegexBuilder, RegexSet, RegexSetBuilder};
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
+mod pattern;
 mod template;
 
 use template::Template;
 
-const MAX_FILE_BYTES: usize = 32 * 1024;
-const MAX_RULES: usize = 64;
-const MAX_LINE_BYTES: usize = 1024;
+const MAX_FILE_BYTES: usize = 1024 * 1024;
+const MAX_RULES: usize = 4096;
+const MAX_UNINDEXED_RULES: usize = 64;
+const INDEX_BATCH_RULES: usize = 256;
+const MAX_LINE_BYTES: usize = 4096;
+const MAX_REGEX_BYTES: usize = 128 * 1024;
+const MAX_INDEX_BYTES: usize = 4 * 1024 * 1024;
+const MAX_INDEX_CACHE_BYTES: usize = 256 * 1024;
 const MAX_TEMPLATE_BYTES: usize = 128;
 const MAX_GREETING_BYTES: usize = 512;
 const MAX_PASSIVE_WAIT_MS: u32 = 1_000;
@@ -24,6 +28,7 @@ const MAX_PASSIVE_WAIT_MS: u32 = 1_000;
 pub(crate) struct RuleSet {
     source: String,
     rules: Vec<Rule>,
+    index: Vec<RegexSet>,
     excluded_tcp: Vec<u16>,
     excluded_udp: Vec<u16>,
     passive_wait: Option<Duration>,
@@ -42,8 +47,32 @@ impl Eq for RuleSet {}
 struct Rule {
     name: String,
     soft: bool,
-    pattern: Regex,
+    pattern: Pattern,
     metadata: Metadata,
+}
+
+#[derive(Debug)]
+enum Pattern {
+    Source(String),
+    Compiled(Regex),
+}
+
+impl Pattern {
+    fn source(&self) -> &str {
+        match self {
+            Self::Source(pattern) => pattern,
+            Self::Compiled(pattern) => pattern.as_str(),
+        }
+    }
+
+    fn compile(source: &str) -> io::Result<Regex> {
+        RegexBuilder::new(source)
+            .unicode(false)
+            .size_limit(MAX_REGEX_BYTES)
+            .dfa_size_limit(MAX_REGEX_BYTES)
+            .build()
+            .map_err(|error| invalid(format!("invalid byte regex: {error}")))
+    }
 }
 
 #[derive(Debug, Default)]
@@ -109,7 +138,7 @@ impl RuleSet {
             .take((MAX_FILE_BYTES + 1) as u64)
             .read_to_string(&mut source)?;
         if source.len() > MAX_FILE_BYTES {
-            return Err(invalid("service match rules exceed 32 KiB"));
+            return Err(invalid("service match rules exceed 1 MiB"));
         }
         Self::parse(source)
     }
@@ -126,9 +155,10 @@ impl RuleSet {
                 continue;
             }
             if line.len() > MAX_LINE_BYTES {
-                return Err(invalid(
-                    "service match rules exceed the count or line length limit",
-                ));
+                return Err(invalid(format!(
+                    "service match line {} exceeds 4 KiB",
+                    index + 1
+                )));
             }
             let line_error = |error| invalid(format!("service match line {}: {error}", index + 1));
             let (directive, value) = line.split_once(char::is_whitespace).unwrap_or((line, ""));
@@ -171,21 +201,49 @@ impl RuleSet {
                 _ => {
                     if rules.len() == MAX_RULES {
                         return Err(line_error(invalid(
-                            "service match rules exceed the 64-rule limit",
+                            "service match rules exceed the 4,096-rule limit",
                         )));
                     }
-                    rules.push(Rule::parse(line).map_err(line_error)?);
+                    rules.push((index + 1, Rule::parse(line).map_err(line_error)?));
                 }
             }
         }
         if rules.is_empty() {
             return Err(invalid("service match file has no rules"));
         }
-        rules.sort_by_key(|rule| rule.soft);
+        rules.sort_by_key(|(_, rule)| rule.soft);
+        let index = if rules.len() > MAX_UNINDEXED_RULES {
+            rules
+                .chunks(INDEX_BATCH_RULES)
+                .map(|batch| {
+                    let patterns = batch.iter().map(|(_, rule)| rule.pattern.source());
+                    RegexSetBuilder::new(patterns)
+                        .unicode(false)
+                        .size_limit(MAX_INDEX_BYTES)
+                        .dfa_size_limit(MAX_INDEX_CACHE_BYTES)
+                        .build()
+                        .map_err(|error| invalid(format!("invalid passive regex index: {error}")))
+                })
+                .collect::<io::Result<Vec<_>>>()?
+        } else {
+            Vec::new()
+        };
+        let rules = rules
+            .into_iter()
+            .map(|(line, mut rule)| {
+                let compiled = Pattern::compile(rule.pattern.source())
+                    .map_err(|error| invalid(format!("service match line {line}: {error}")))?;
+                if index.is_empty() {
+                    rule.pattern = Pattern::Compiled(compiled);
+                }
+                Ok(rule)
+            })
+            .collect::<io::Result<Vec<_>>>()?;
         let (excluded_tcp, excluded_udp) = excluded.unwrap_or_default();
         Ok(Self {
             source,
             rules,
+            index,
             excluded_tcp,
             excluded_udp,
             passive_wait,
@@ -212,7 +270,18 @@ impl RuleSet {
 
     pub(crate) fn identify_tcp(&self, greeting: &[u8]) -> Option<Service> {
         let greeting = &greeting[..greeting.len().min(MAX_GREETING_BYTES)];
-        self.rules.iter().find_map(|rule| rule.identify(greeting))
+        if self.index.is_empty() {
+            return self.rules.iter().find_map(|rule| rule.identify(greeting));
+        }
+        self.index
+            .iter()
+            .zip(self.rules.chunks(INDEX_BATCH_RULES))
+            .find_map(|(index, rules)| {
+                index
+                    .matches(greeting)
+                    .iter()
+                    .find_map(|index| rules[index].identify(greeting))
+            })
     }
 }
 
@@ -253,14 +322,18 @@ impl Rule {
             return Err(invalid("patterns accept only the i and s flags"));
         }
 
-        let pattern = RegexBuilder::new(&nul_escapes(expression))
-            .unicode(false)
-            .case_insensitive(flags.contains('i'))
-            .dot_matches_new_line(flags.contains('s'))
-            .size_limit(128 * 1024)
-            .dfa_size_limit(128 * 1024)
-            .build()
-            .map_err(|error| invalid(format!("invalid byte regex: {error}")))?;
+        let expression = pattern::normalize(expression);
+        let prefix = match (flags.contains('i'), flags.contains('s')) {
+            (true, true) => "(?is)",
+            (true, false) => "(?i)",
+            (false, true) => "(?s)",
+            (false, false) => "",
+        };
+        let pattern = Pattern::Source(if prefix.is_empty() {
+            expression.into_owned()
+        } else {
+            format!("{prefix}{expression}")
+        });
         let mut metadata = Metadata::default();
         metadata.parse_fields(rest[flags.len()..].trim_start())?;
         Ok(Self {
@@ -272,7 +345,15 @@ impl Rule {
     }
 
     fn identify(&self, greeting: &[u8]) -> Option<Service> {
-        let captures = self.pattern.captures(greeting)?;
+        let compiled;
+        let pattern = match &self.pattern {
+            Pattern::Source(source) => {
+                compiled = Pattern::compile(source).ok()?;
+                &compiled
+            }
+            Pattern::Compiled(pattern) => pattern,
+        };
+        let captures = pattern.captures(greeting)?;
         let render = |field: &Option<Template>| field.as_ref()?.render(&captures, false);
         let fingerprint = ServiceFingerprint {
             info: render(&self.metadata.info),
@@ -425,38 +506,6 @@ fn delimited(text: &str) -> Option<(&str, &str)> {
     None
 }
 
-fn nul_escapes(expression: &str) -> Cow<'_, str> {
-    if !expression.contains(r"\0") {
-        return Cow::Borrowed(expression);
-    }
-    let mut normalized = String::with_capacity(expression.len());
-    let mut chars = expression.chars().peekable();
-    while let Some(character) = chars.next() {
-        if character != '\\' {
-            normalized.push(character);
-            continue;
-        }
-        normalized.push('\\');
-        match chars.next() {
-            Some('0') => {
-                let mut value = 0;
-                for _ in 0..2 {
-                    let Some(digit) = chars.peek().and_then(|character| character.to_digit(8))
-                    else {
-                        break;
-                    };
-                    value = value * 8 + digit;
-                    chars.next();
-                }
-                write!(normalized, "x{value:02x}").expect("writing to a string cannot fail");
-            }
-            Some(escaped) => normalized.push(escaped),
-            None => {}
-        }
-    }
-    Cow::Owned(normalized)
-}
-
 fn clean(bytes: &[u8]) -> String {
     bytes
         .iter()
@@ -478,6 +527,7 @@ fn invalid(message: impl Into<String>) -> io::Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fmt::Write as _;
 
     #[test]
     fn bounded_tcp_match_rules_prefer_observed_captures() {
@@ -495,6 +545,33 @@ mod tests {
             Confidence::Hint
         );
         assert!(RuleSet::parse("Probe TCP example q||".into()).is_err());
+    }
+
+    #[test]
+    fn indexed_rules_preserve_first_hard_match_and_capture_semantics() {
+        let mut source = String::from(
+            "softmatch hint m|^PROBE|i\n\
+             match priority m|MARK\\0([0-9.]+)|ii p/First/ v/$1/\n",
+        );
+        for index in 0..INDEX_BATCH_RULES {
+            writeln!(source, "match filler m|^fixture-{index}: ([0-9]+)| v/$1/").unwrap();
+        }
+        source.push_str("match fallback m|^PROBE.*MARK|is\n");
+        let rules = RuleSet::parse(source).unwrap();
+        assert_eq!(rules.index.len(), 2);
+        let priority = rules.identify_tcp(b"PROBE\nmark\x0022.4").unwrap();
+        assert_eq!(priority.name, "priority");
+        assert_eq!(priority.version.as_deref(), Some("22.4"));
+        assert_eq!(priority.confidence, Confidence::Observed);
+        assert_eq!(
+            rules.identify_tcp(b"probe\nmarker").unwrap().name,
+            "fallback"
+        );
+        assert_eq!(
+            rules.identify_tcp(b"probe only").unwrap().confidence,
+            Confidence::Hint
+        );
+        assert!(rules.identify_tcp(b"unrelated").is_none());
     }
 
     #[test]
