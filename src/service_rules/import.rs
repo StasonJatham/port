@@ -66,6 +66,7 @@ fn passive_rules(source: &str) -> io::Result<(String, usize, usize)> {
     let mut seen_total_wait = false;
     let mut seen_wrap_wait = false;
     let mut http_ports = None;
+    let mut https_ports = None;
     let mut imported = 0;
     let mut unsupported = 0;
     let validator = Pattern::validator();
@@ -106,8 +107,13 @@ fn passive_rules(source: &str) -> io::Result<(String, usize, usize)> {
                 seen_exclude = true;
                 append_line(&mut output, line, number)?;
             }
-            "ports" if matches!(section, Section::Http) => {
-                if http_ports.replace((number, line)).is_some() {
+            "ports" | "sslports" if matches!(section, Section::Http) => {
+                let entry = if directive == "ports" {
+                    &mut http_ports
+                } else {
+                    &mut https_ports
+                };
+                if entry.replace((number, line)).is_some() {
                     return Err(invalid(format!(
                         "duplicate GetRequest port list at line {number}"
                     )));
@@ -149,6 +155,9 @@ fn passive_rules(source: &str) -> io::Result<(String, usize, usize)> {
     if let Some((number, ports)) = http_ports {
         append_line(&mut output, HTTP_PROBE_HEADER.trim(), number)?;
         append_line(&mut output, ports, number)?;
+        if let Some((number, ports)) = https_ports {
+            append_line(&mut output, ports, number)?;
+        }
     }
     Ok((output, imported, unsupported))
 }
@@ -213,10 +222,12 @@ mod tests {
                       Probe TCP Other q|test|\nports 99\n";
         let (output, _, _) = passive_rules(source).unwrap();
         let rules = RuleSet::parse(output).unwrap();
-        assert!(rules.has_http_probe(80));
-        assert!(rules.has_http_probe(8081));
-        assert!(!rules.has_http_probe(443));
-        assert!(!rules.has_http_probe(99));
+        use crate::service_rules::HttpTransport::{Plain, Tls};
+
+        assert_eq!(rules.http_probe(80), Some(Plain));
+        assert_eq!(rules.http_probe(8081), Some(Plain));
+        assert_eq!(rules.http_probe(443), Some(Tls));
+        assert_eq!(rules.http_probe(99), None);
         assert!(passive_rules(&source.replace("GET /", "ANY /")).is_err());
     }
 

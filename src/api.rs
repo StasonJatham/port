@@ -348,7 +348,7 @@ async fn submit(
             "The target is outside the configured IP allowlist".into(),
         ));
     }
-    if request.options.version {
+    if request.options.needs_service_rules() {
         request.options.service_rules = Some(api.fingerprints.rules().await?);
     }
     scan::normalize_options(&mut request.options);

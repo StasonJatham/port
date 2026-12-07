@@ -36,7 +36,7 @@ port --details -p 22,80,443 -oJ inventory.json 127.0.0.1
 port -sT -sU -p T:8080,U:53 --json 127.0.0.1
 ```
 
-`--details` and `-sV` match passive Nmap fingerprints and read plain HTTP `Server` headers on eligible open ports. The standalone Rust executable fetches the shared rules on first use and refreshes them after seven days. Run `port -update` for an immediate refresh, including when upgrading an existing cache to use HTTP inventory. [Nmap data source](https://github.com/nmap/nmap/blob/master/nmap-service-probes) · [CLI reference and agent skill](.agents/skills/port/SKILL.md)
+`--details` and `-sV` match passive Nmap fingerprints and read HTTP and HTTPS `Server` headers on eligible open ports. The standalone Rust executable fetches the shared rules on first use and refreshes them after seven days. Run `port -update` to refresh an existing cache with the HTTPS probe ports. [Nmap data source](https://github.com/nmap/nmap/blob/master/nmap-service-probes) · [CLI reference and agent skill](.agents/skills/port/SKILL.md)
 
 ### Nmap reports
 
@@ -72,9 +72,9 @@ Poll `GET /v1/scans/{id}` for status, coverage, and current findings. `DELETE /v
 
 These Apple M4 measurements cover discovery and service identification. [Methods, versions, and results](docs/BENCHMARKS.md)
 
-### Service versions and HTTP headers
+### Service versions, HTTP and HTTPS headers
 
-Native `port -sV` finished in 2.183 s. RustScan with its Nmap follow-up finished in 7.346 s. Both found the exact open set, the OpenSSH version and CPE, and the HTTP `Server` header across seven rounds of 65,527 loopback ports. Nmap also returned the page title. [Service benchmark](docs/BENCHMARKS.md#tcp-inventory-with-service-versions-and-http-headers)
+Native `port -sV` finished in 2.128 s. RustScan with its Nmap follow-up at light version intensity finished in 12.311 s. Both found the exact open set, the OpenSSH version and CPE, and the HTTP and HTTPS `Server` headers across seven rounds of 65,527 loopback ports. Nmap also returned page titles and additional HTTPS product metadata. [Service benchmark](docs/BENCHMARKS.md#tcp-inventory-with-http-and-https-headers)
 
 ### Full-range loopback TCP
 

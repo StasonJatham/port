@@ -5,7 +5,7 @@ info:
   description: |
     Local API for authorized inventory of a single allowlisted target.
     Bind to loopback and pin the validated addresses for the duration of a scan.
-    Version scans fetch service rules on first use and refresh the local cache after seven days. Cache updates apply to new jobs.
+    TCP version scans fetch service rules on first use and refresh the local cache after seven days. Cache updates apply to new jobs.
 servers:
   - url: http://127.0.0.1:8080
     description: Example loopback listener
@@ -163,7 +163,7 @@ components:
           description: |
             Individual CLI tokens. Supported scan options include `-p`, `-p-`,
             `--exclude-ports`, `-sT`, `-sU`, `-6`, `-sV`, `--details`, and `--open`.
-            Version scans use cached passive TCP fingerprints and check plain HTTP Server headers on eligible open ports.
+            Version scans use cached passive TCP fingerprints and check HTTP and HTTPS Server headers on eligible open ports.
             Port selections accept `*` and `?` in built-in service names and bracketed service ranges such as `[1-1024]`.
             `--allports` overrides exclusions from the service match rules.
             `--tcp-timeout`, `--udp-timeout`, `--max-retries`, and `--max-rate`
@@ -276,7 +276,7 @@ components:
                 hostname: {type: string}
                 os: {type: string, description: Service OS from the match. Host stack diagnostics are reported separately.}
                 device: {type: string}
-                http_server: {type: string, description: Server header from a validated plain HTTP response.}
+                http_server: {type: string, description: Server header from a parsed HTTP or HTTPS response.}
                 cpes:
                   type: array
                   items: {type: string}

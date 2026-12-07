@@ -32,7 +32,22 @@ The full release with the Mio TCP engine at `1c9fc7c` ran against RustScan 2.4.1
 | Nmap | 0.893 s | 0.873 s | 13.27 MiB | 3/3 |
 | Naabu | 4.326 s | 5.126 s | 354.94 MiB | 3/3 |
 
-## TCP inventory with service versions and HTTP headers
+## TCP inventory with HTTP and HTTPS headers
+
+The Apple M4 fixture served an OpenSSH greeting, a plain HTTP response, and an HTTPS response with a self-signed certificate. The web fixtures returned known `Server` headers and page titles. Both scanners requested the full TCP range and omitted unrelated loopback listeners found by an independent connect pass. Native `port -sV` used the cached Nmap rules and wrote its own JSON. RustScan 2.4.1 invoked Nmap 7.993 on the ports it found. [RustScan's Nmap launcher](https://github.com/bee-san/RustScan/blob/b46f982b9ba5cee8feb79cfca2208f1809f31fd8/src/scripts/mod.rs#L89-L96)
+
+The completed Nmap runs used `-sV --version-light` with `http-server-header` and `http-title`. The standard-intensity attempt reached the 25-second benchmark host cutoff and omitted the host's port results. Wall time includes process startup and report output. CPU includes child processes. Peak RSS is the largest process peak in each run, measured by macOS. [Nmap version detection](https://nmap.org/book/man-version-detection.html) · [HTTP Server header](https://nmap.org/nsedoc/scripts/http-server-header.html)
+
+Each of the seven pairs checked 65,527 ports. Both tools found the exact open set, the OpenSSH version and CPE, and the correct HTTP and HTTPS `Server` headers. Nmap also returned the page titles and identified the HTTPS fixture's advertised product, version, and CPE. The timings cover each tool's actual output.
+
+| Scanner | Median wall | p95 wall | Median CPU | Median peak RSS |
+| --- | ---: | ---: | ---: | ---: |
+| Native `port -sV` | 2.128 s | 2.204 s | 0.808 s | 36.83 MiB |
+| RustScan with Nmap follow-up | 12.311 s | 12.329 s | 0.986 s | 184.91 MiB |
+
+Five separate full-range TCP discovery pairs exercised the final build and RustScan with the same discovery settings. Every run matched the independent open set. Median wall time was 0.756 s versus 0.843 s, median CPU time was 0.738 s versus 0.813 s, and median peak RSS was 3.11 MiB versus 4.72 MiB. The slowest runs were 0.963 s and 0.934 s respectively.
+
+### Earlier plain HTTP inventory
 
 The Apple M4 fixture included an OpenSSH greeting, an HTTP service with a known `Server` header and page title, and 126 reserved ports without listeners. Both scanners requested the full TCP range and excluded other listeners identified by an independent loopback pass. Discovery used a 500 ms timeout, one attempt, and a 512-socket budget. The fixture's two open ports were verified before and after the benchmark. [RustScan's Nmap launcher](https://github.com/bee-san/RustScan/blob/b46f982b9ba5cee8feb79cfca2208f1809f31fd8/src/scripts/mod.rs#L89-L96)
 
@@ -48,6 +63,24 @@ Each of the seven pairs scanned 65,527 ports. The HTTP fixture used a port liste
 Seven paired 128-port runs checked the cost of adding native HTTP inventory. The release candidate with refreshed rules returned the header in 1.592 s median, using 0.087 s CPU and 35.47 MiB peak RSS. The preceding build with its passive cache took 1.593 s, used 0.087 s CPU and 35.73 MiB peak RSS, and found the same open ports and OpenSSH fingerprint.
 
 An earlier passive-only run measured 2.243 s for native `port` and 7.414 s for RustScan with Nmap. That fixture used an ephemeral HTTP port and native `port` had no HTTP result. In seven additional full-range discovery pairs, `port` and RustScan both found the exact open set and took 0.765 s and 0.817 s at the median, with 3.11 MiB and 4.73 MiB peak RSS respectively.
+
+### Native HTTPS timing
+
+The HTTPS fixture compared two builds with the same cached rules and self-signed TLS listener. Nine paired runs checked the same header through the complete native CLI. The earlier implementation waited for an unsolicited greeting before starting TLS. The release build tries TLS immediately on upstream `sslports` and falls back to passive fingerprinting if the handshake fails.
+
+| HTTPS-only native scan | Median wall | p95 wall | Median CPU | Median peak RSS |
+| --- | ---: | ---: | ---: | ---: |
+| Passive wait before TLS | 1.080 s | 1.096 s | 0.070 s | 33.33 MiB |
+| TLS first | 0.082 s | 0.089 s | 0.076 s | 33.44 MiB |
+
+### UDP-only cache overhead
+
+Nine paired CLI runs scanned one loopback UDP responder with `-sU -sV`. Both builds reported the same port state and completed coverage. The updated build skips the TCP fingerprint cache for UDP-only discovery.
+
+| UDP-only CLI scan | Median wall | p95 wall | Median CPU | Median peak RSS |
+| --- | ---: | ---: | ---: | ---: |
+| TCP rule cache loaded | 55.4 ms | 56.5 ms | 53.8 ms | 32.55 MiB |
+| TCP rule cache skipped | 3.1 ms | 3.8 ms | 1.9 ms | 2.89 MiB |
 
 ### Native passive fingerprint performance
 

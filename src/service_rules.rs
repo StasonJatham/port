@@ -39,8 +39,15 @@ pub(crate) struct RuleSet {
     index: Vec<meta::Regex>,
     excluded_tcp: Vec<u16>,
     http_ports: Vec<u16>,
+    https_ports: Vec<u16>,
     passive_wait: Option<Duration>,
     tcpwrapped_wait: Option<Duration>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum HttpTransport {
+    Plain,
+    Tls,
 }
 
 impl PartialEq for RuleSet {
@@ -107,6 +114,10 @@ struct Metadata {
 }
 
 impl Options {
+    pub(crate) fn needs_service_rules(&self) -> bool {
+        self.version && !self.tcp.is_empty()
+    }
+
     pub fn service_match_cache() -> Option<PathBuf> {
         let variable = |name| {
             std::env::var_os(name)
@@ -262,9 +273,21 @@ impl RuleSet {
     }
 
     fn parse(source: String) -> io::Result<Self> {
-        let (passive, http_ports) = match source.split_once(HTTP_PROBE_HEADER) {
-            Some((passive, http)) => (passive, http_probe_ports(http)?),
-            None => (source.as_str(), Vec::new()),
+        let (passive, http_ports, https_ports) = match source.split_once(HTTP_PROBE_HEADER) {
+            Some((passive, http)) => {
+                let (plain, tls) = http
+                    .trim_end()
+                    .split_once('\n')
+                    .unwrap_or((http.trim_end(), ""));
+                let plain = http_probe_ports(plain, "ports ")?;
+                let tls = if tls.is_empty() {
+                    Vec::new()
+                } else {
+                    http_probe_ports(tls, "sslports ")?
+                };
+                (passive, plain, tls)
+            }
+            None => (source.as_str(), Vec::new(), Vec::new()),
         };
         let mut rules = Vec::new();
         let mut header_seen = false;
@@ -391,6 +414,7 @@ impl RuleSet {
             index,
             excluded_tcp,
             http_ports,
+            https_ports,
             passive_wait,
             tcpwrapped_wait,
         })
@@ -408,8 +432,14 @@ impl RuleSet {
         self.tcpwrapped_wait
     }
 
-    pub(crate) fn has_http_probe(&self, port: u16) -> bool {
-        self.http_ports.binary_search(&port).is_ok()
+    pub(crate) fn http_probe(&self, port: u16) -> Option<HttpTransport> {
+        if self.https_ports.binary_search(&port).is_ok() {
+            Some(HttpTransport::Tls)
+        } else if self.http_ports.binary_search(&port).is_ok() {
+            Some(HttpTransport::Plain)
+        } else {
+            None
+        }
     }
 
     pub(crate) fn identify_tcp(&self, greeting: &[u8]) -> Option<Service> {
@@ -432,10 +462,9 @@ impl RuleSet {
     }
 }
 
-fn http_probe_ports(section: &str) -> io::Result<Vec<u16>> {
-    let ports = section
-        .trim_end()
-        .strip_prefix("ports ")
+fn http_probe_ports(line: &str, prefix: &str) -> io::Result<Vec<u16>> {
+    let ports = line
+        .strip_prefix(prefix)
         .filter(|value| {
             !value.is_empty()
                 && value.len() <= MAX_LINE_BYTES

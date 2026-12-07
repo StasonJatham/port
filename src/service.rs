@@ -1,27 +1,61 @@
 use crate::report::{Confidence, Service, ServiceFingerprint};
-use crate::service_rules::{HTTP_REQUEST, RuleSet};
+use crate::service_rules::{HTTP_REQUEST, HttpTransport, RuleSet};
 use std::io;
 use std::net::SocketAddr;
 use std::time::Duration;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::time::{Instant, timeout};
 
+mod tls;
+
 const SERVICE_DEADLINE: Duration = Duration::from_secs(2);
+const TLS_HANDSHAKE_WAIT: Duration = Duration::from_millis(500);
 const GREETING_WAIT: Duration = Duration::from_millis(150);
 const GREETING_BYTES: u64 = 512;
 const MAX_HTTP_HEADER_BYTES: usize = 8192;
 
-pub(crate) async fn identify(address: SocketAddr, rules: &RuleSet) -> io::Result<Option<Service>> {
-    timeout(SERVICE_DEADLINE, match_greeting(address, rules))
-        .await
-        .unwrap_or(Ok(None))
+pub(crate) async fn identify(
+    address: SocketAddr,
+    target: &str,
+    rules: &RuleSet,
+) -> io::Result<Option<Service>> {
+    match timeout(SERVICE_DEADLINE, identify_service(address, target, rules)).await {
+        Ok(Err(error)) if socket_exhausted(&error) => Err(error),
+        Ok(Ok(service)) => Ok(service),
+        _ => Ok(None),
+    }
 }
 
-async fn match_greeting(address: SocketAddr, rules: &RuleSet) -> io::Result<Option<Service>> {
-    let Some(mut stream) = open(address).await? else {
+async fn identify_service(
+    address: SocketAddr,
+    target: &str,
+    rules: &RuleSet,
+) -> io::Result<Option<Service>> {
+    let Some(stream) = open(address).await? else {
         return Ok(None);
     };
+    match rules.http_probe(address.port()) {
+        Some(HttpTransport::Tls) => {
+            match timeout(TLS_HANDSHAKE_WAIT, tls::connect(stream, target)).await {
+                Ok(Ok(mut stream)) => probe_http(&mut stream, "https").await,
+                Ok(Err(error)) if socket_exhausted(&error) => Err(error),
+                _ => match open(address).await? {
+                    Some(stream) => match_greeting(stream, rules, false).await,
+                    None => Ok(None),
+                },
+            }
+        }
+        Some(HttpTransport::Plain) => match_greeting(stream, rules, true).await,
+        None => match_greeting(stream, rules, false).await,
+    }
+}
+
+async fn match_greeting(
+    mut stream: TcpStream,
+    rules: &RuleSet,
+    plain_http: bool,
+) -> io::Result<Option<Service>> {
     let mut banner = Vec::new();
     let wait = rules.passive_wait().unwrap_or(GREETING_WAIT);
     let wrapped = rules
@@ -43,36 +77,32 @@ async fn match_greeting(address: SocketAddr, rules: &RuleSet) -> io::Result<Opti
         }));
     }
     if banner.is_empty() {
-        if result.is_err() && rules.has_http_probe(address.port()) {
-            return match probe_http(&mut stream).await {
-                Err(error) if !socket_exhausted(&error) => Ok(None),
-                result => result,
-            };
+        if result.is_err() && plain_http {
+            return probe_http(&mut stream, "http").await;
         }
         return Ok(None);
     }
     Ok(rules.identify_tcp(&banner))
 }
 
-async fn probe_http(stream: &mut TcpStream) -> io::Result<Option<Service>> {
+async fn probe_http(
+    stream: &mut (impl AsyncRead + AsyncWrite + Unpin),
+    service_name: &str,
+) -> io::Result<Option<Service>> {
     stream.write_all(HTTP_REQUEST).await?;
-    let mut buffer = vec![0; MAX_HTTP_HEADER_BYTES];
-    let mut length: usize = 0;
-    while length < buffer.len() {
-        let start = length.saturating_sub(3);
-        let received = stream.read(&mut buffer[length..]).await?;
-        if received == 0 {
+    stream.flush().await?;
+    let mut stream = stream.take(MAX_HTTP_HEADER_BYTES as u64);
+    let mut buffer = Vec::with_capacity(1024);
+    loop {
+        let start = buffer.len().saturating_sub(3);
+        if stream.read_buf(&mut buffer).await? == 0 {
             break;
         }
-        length += received;
-        if buffer[start..length]
-            .windows(4)
-            .any(|bytes| bytes == b"\r\n\r\n")
-        {
+        if buffer[start..].windows(4).any(|bytes| bytes == b"\r\n\r\n") {
             let mut headers = [httparse::EMPTY_HEADER; 64];
             let mut response = httparse::Response::new(&mut headers);
             if !response
-                .parse(&buffer[..length])
+                .parse(&buffer)
                 .is_ok_and(|status| status.is_complete())
             {
                 break;
@@ -87,7 +117,7 @@ async fn probe_http(stream: &mut TcpStream) -> io::Result<Option<Service>> {
                         .to_owned()
                 });
             return Ok(Some(Service {
-                name: "http".into(),
+                name: service_name.into(),
                 confidence: Confidence::Observed,
                 product: server.clone(),
                 version: None,
@@ -140,6 +170,35 @@ mod tests {
     use tokio::net::TcpListener;
 
     #[tokio::test]
+    async fn tls_port_can_still_identify_a_plaintext_greeting() {
+        use std::io::Write;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let mut file = tempfile::NamedTempFile::new().unwrap();
+        writeln!(
+            file,
+            "Probe TCP NULL q||\nmatch fixture m|^Fixture|\nProbe TCP GetRequest q|GET / HTTP/1.0\\r\\n\\r\\n|\nports 80\nsslports {}",
+            address.port()
+        )
+        .unwrap();
+        let rules = RuleSet::read(file.path()).unwrap();
+
+        let server = tokio::spawn(async move {
+            for _ in 0..2 {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                stream.write_all(b"Fixture greeting\r\n").await.unwrap();
+            }
+        });
+        let service = identify(address, "127.0.0.1", &rules)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(service.name, "fixture");
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
     async fn cached_http_probe_returns_the_server_header_on_the_native_connection() {
         use std::io::Write;
 
@@ -165,7 +224,10 @@ mod tests {
                 .unwrap();
             stream.write_all(b"\n\r\n").await.unwrap();
         });
-        let service = identify(address, &rules).await.unwrap().unwrap();
+        let service = identify(address, "127.0.0.1", &rules)
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(service.name, "http");
         assert_eq!(
             service.fingerprint.unwrap().http_server.as_deref(),
@@ -196,7 +258,10 @@ match example m|^\x00\xffhello\r\nVersion ([0-9.]+)$| v/$1/",
             stream.write_all(b"Version 1.23").await.unwrap();
             assert_eq!(stream.read(&mut [0]).await.unwrap(), 0);
         });
-        let service = identify(address, &rules).await.unwrap().unwrap();
+        let service = identify(address, "127.0.0.1", &rules)
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(service.confidence, Confidence::Observed);
         assert_eq!(service.version.as_deref(), Some("1.23"));
         server.await.unwrap();
@@ -237,7 +302,7 @@ match example m|^\x00\xffhello\r\nVersion ([0-9.]+)$| v/$1/",
                 }
                 assert_eq!(stream.read(&mut [0]).await.unwrap(), 0);
             });
-            let service = identify(address, &rules).await.unwrap();
+            let service = identify(address, "127.0.0.1", &rules).await.unwrap();
             assert_eq!(
                 service
                     .as_ref()

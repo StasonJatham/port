@@ -23,7 +23,7 @@ const MISSING_FINGERPRINTS: &str = "Service fingerprints are required. Run port 
 
 pub async fn resolve(input: &str, options: Options) -> Result<ScanRequest, String> {
     let mut request = resolve_target(input, options).await?;
-    if request.options.version && request.options.service_rules.is_none() {
+    if request.options.needs_service_rules() && request.options.service_rules.is_none() {
         let path = Options::service_match_cache().ok_or(MISSING_FINGERPRINTS)?;
         request.options.service_rules = Some(
             tokio::task::spawn_blocking(move || RuleSet::refresh(&path, None))
@@ -78,6 +78,9 @@ pub(crate) async fn resolve_target(input: &str, options: Options) -> Result<Scan
 }
 
 pub(crate) fn normalize_options(options: &mut Options) {
+    if options.tcp.is_empty() {
+        options.version = false;
+    }
     if options.all_service_ports && !options.has_service_exclusions() {
         options.all_service_ports = false;
     }
@@ -114,7 +117,7 @@ pub async fn run_with_closed(
     let start = Instant::now();
     let request = Arc::new(request);
     let result = async {
-        let rules = if request.options.version {
+        let rules = if request.options.needs_service_rules() {
             Some(
                 request
                     .options
@@ -370,6 +373,7 @@ async fn enrich(
     start: Instant,
     budget: usize,
 ) -> Result<(), String> {
+    let target = request.target.as_str();
     let open = {
         let report = state.lock().unwrap_or_else(|e| e.into_inner());
         report
@@ -387,7 +391,11 @@ async fn enrich(
     let mut probes = Box::pin(
         stream::iter(open)
             .map(|(index, address)| async move {
-                (index, address, service::identify(address, rules).await)
+                (
+                    index,
+                    address,
+                    service::identify(address, target, rules).await,
+                )
             })
             .buffer_unordered(budget.min(64)),
     );
@@ -416,6 +424,16 @@ mod tests {
     use super::*;
     use crate::report::Status;
     use tokio::net::TcpListener;
+
+    #[test]
+    fn udp_only_inventory_normalizes_unused_service_detection() {
+        let expected = Options::parse(&["-sU".into(), "-p".into(), "53".into()]).unwrap();
+        let mut options =
+            Options::parse(&["-sU".into(), "-sV".into(), "-p".into(), "53".into()]).unwrap();
+        assert!(!options.needs_service_rules());
+        normalize_options(&mut options);
+        assert_eq!(options, expected);
+    }
 
     #[cfg(target_os = "macos")]
     #[tokio::test]
