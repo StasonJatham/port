@@ -163,12 +163,13 @@ fn import_nmap(args: &[OsString]) -> io::Result<()> {
         [path, flag] if flag == "--json" && path != "--json" => (path, true),
         _ => return Err(invalid(USAGE)),
     };
-    let out = io::stdout().lock();
+    let mut out = io::BufWriter::new(io::stdout().lock());
     if path == "-" {
-        nmap_report::write(io::stdin().lock(), out, json)
+        nmap_report::write(io::stdin().lock(), &mut out, json)?;
     } else {
-        nmap_report::write(std::fs::File::open(path)?, out, json)
+        nmap_report::write(std::fs::File::open(path)?, &mut out, json)?;
     }
+    out.flush()
 }
 
 fn update_cache(args: &[OsString]) -> io::Result<()> {

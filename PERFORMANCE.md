@@ -1,0 +1,67 @@
+# Performance audit
+
+## Scope and findings
+
+The audit traced CLI and HTTP requests through target validation, the shared scan engine, service rules, catalog leases, diagnostics, and report rendering. The measured changes are in offline Nmap XML import. TCP and UDP behavior, the REST contract, and the release build profile use the existing paths.
+
+| Area | Finding |
+| --- | --- |
+| CLI and reporting | The importer made thousands of writes for one JSON document. An 8 KiB stdout buffer groups writes and flushes before success. JSON serialization now visits child nodes directly and sorts up to eight attributes on the stack. Larger sets use the existing ordered map. |
+| Saved OS matching | The baseline Mac sample showed repeated catalog field comparisons and ordered map operations. The 16-subject baseline repeated the full catalog pass per IPv4 subject. |
+| Scan engine and inventory | Socket budgets, deadlines, cancellation, and uncertain results remain part of the shared execution path. Catalog readers hold one generation through matching. The audit used only offline data and loopback fixtures. |
+| HTTP and terminal | The loopback API validates targets before work, bounds its cache and in-flight work, and separates blocking fingerprint work from the async runtime. Terminal output and scan JSON use separate output paths. |
+
+## Correctness
+
+The importer retains its 16 MiB, 500,000-node and nesting limits, DTD restrictions, and report validation. The benchmark checks JSON output byte for byte against the baseline. The regression test covers omitted `args`, XML comments and CDATA, mixed text, attribute ordering and duplicate local attribute names through both attribute paths. The implementation uses Rust's standard library and adds no dependencies or unsafe Rust.
+
+## Saved OS matching baseline
+
+Each row contains 15 offline release runs. The 95th and 99th percentiles both select the slowest run at this sample size. Allocation and I/O counts come from a separate instrumented run.
+
+| Subjects | p50 / p95 / p99 ms | Subjects/s | CPU ms | Peak RSS MiB | Allocations | Requested MiB | Reads / stdout writes |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 168.603 / 292.723 / 292.723 | 5.93 | 131.297 | 10.188 | 103,123 | 49.27 | 27 / 2 |
+| 4 | 649.061 / 984.083 / 984.083 | 6.16 | 517.799 | 10.328 | 440,685 | 158.46 | 48 / 4 |
+| 16 | 1,462.624 / 2,451.804 / 2,451.804 | 10.94 | 1,457.222 | 10.578 | 1,738,122 | 574.64 | 131 / 16 |
+
+## Optimization trials
+
+The paired release runs used Rust 1.96 on Apple M4. Buffering alone reduced median large-import time by 40.6% and CPU time by 43.8%. Its throughput rose from 175,367 to 295,341 ports/s. The serialization changes were then measured against that buffered path in separate trials.
+
+| Ports | p50 ms | p95 ms | p99 ms | CPU ms | Peak RSS MiB |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 32 | 5.461 → 5.464 | 6.344 → 6.758 | 6.585 → 12.350 | 3.091 → 3.087 | 2.719 → 2.750 |
+| 1,024 | 10.808 → 8.476 | 11.416 → 9.517 | 11.787 → 10.346 | 8.031 → 5.736 | 5.219 → 5.266 |
+| 8,192 | 46.713 → 27.737 | 47.586 → 29.458 | 49.477 → 33.818 | 42.260 → 23.730 | 24.547 → 24.812 |
+
+| Change | 8,192-port p50 before → after | Evidence |
+| --- | ---: | --- |
+| Buffer stdout | 46.713 → 27.737 ms | Stdout writes fell from 5,384 to 673. |
+| Stream child elements | 31.787 → 30.573 ms | Allocation calls fell from 163,971 to 106,613 with output buffering in both builds. |
+| Sort short attribute lists on the stack | 31.413 → 28.269 ms | Allocation calls fell from 106,613 to 113 with the preceding changes in both builds. |
+| Traverse nesting levels recursively | 33.329 → 33.728 ms | Median CPU was effectively flat and tail latency rose. The candidate was removed. |
+
+Each trial alternated the two builds in the comparison. The first three used 31 runs per build and the depth trial used 51. Compare timings within each trial because host load varied between trials. A baseline stack sample put XML name and content parsing at the top, with element serialization, ordered map collection and vector construction also visible. Peak RSS moved modestly, consistent with keeping the parsed XML document resident.
+
+On the 8,192-port report, the original importer made 163,970 allocation calls and requested 93,274,207 bytes. The combined retained variant made 113 allocation calls and requested 60,906,400 bytes. It sent the same JSON in 673 stdout writes instead of 5,384. These are counts of operations and cumulative allocation requests. Peak process RSS stayed near 24.6 MiB.
+
+## Reproduce the benchmark
+
+Run on macOS with Rust, Python 3 and a C compiler. Use two release builds of the same workspace and copy their binaries before switching revisions. Keep the Cargo lockfile and target settings for each revision. The pre-change revision for this audit is `3d560b8`.
+
+```bash
+audit_dir=$(mktemp -d)
+git worktree add --detach "$audit_dir/baseline" 3d560b8
+cargo build --locked --release --manifest-path "$audit_dir/baseline/Cargo.toml" --target-dir "$audit_dir/base-target"
+cargo build --locked --release --target-dir "$audit_dir/current-target"
+cc -std=c11 -O2 -dynamiclib tools/perf_counters.c -o "$audit_dir/counters.dylib"
+python3 tools/benchmark_offline.py \
+  --baseline "$audit_dir/base-target/release/port" \
+  --candidate "$audit_dir/current-target/release/port" \
+  --counters "$audit_dir/counters.dylib" --runs 51
+```
+
+The importer cases scale a captured loopback HTTP report with service and NSE evidence to 32, 1,024 and 8,192 ports. `--report` accepts another saved XML report. The output comparison requires byte-for-byte identical JSON and the expected record count on every run. Throughput divides the record count by median elapsed time. The runner alternates warmed binaries, captures stdout through a pipe, calculates nearest-rank percentiles, and reports the largest process RSS seen across runs. CPU includes user and system time. A separate instrumented process counts allocation calls, cumulative bytes requested, and selected libc reads and writes.
+
+Add `--database /path/to/nmap-os-db` to include offline saved OS matching with the same runner. The audit used the 6,108-reference catalog at Nmap revision `049fc8a3ff9c36a6830f2edcc17f87bee7e9ae35` with SHA-256 `133f6c908a404e6cd5cf221bee4b82a91fe50bac19a47a1cbda4cb32d4a061e9`. Use two `--subject` arguments to substitute the published Linux and Windows fingerprints used in the audit. The remaining subjects come from concrete values derived from the same catalog. [Published OS fixtures](docs/BENCHMARKS.md#v060-verification)

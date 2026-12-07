@@ -1,5 +1,7 @@
 # Benchmark methods and results
 
+The [performance audit](../PERFORMANCE.md) records offline report import and saved OS matching measurements with reproducible fixtures, byte-for-byte output checks, allocation counts and I/O counts.
+
 ## Inventory and cache lifecycle verification
 
 CLI and REST runs returned the same two upstream NSE results on a local HTTP fixture, including duplicate headers in response order. Two distinct loopback jobs ran concurrently within the shared socket budget. Cancelling one job left the other running, and equivalent requests reused the same job ID.

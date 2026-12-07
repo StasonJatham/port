@@ -1,0 +1,5 @@
+<?xml version='1.0' encoding='utf-8'?>
+<nmaprun><host><ports><port protocol="tcp" portid="1024"><state state="open" reason="syn-ack" reason_ttl="0" /><service name="http" product="Python http.server" version="3.5 - 3.10" method="probed" conf="10"><cpe>cpe:/a:python:python:3</cpe></service><script id="http-server-header" output="PortFixture/2.4"><elem>PortFixture/2.4</elem>
+</script><script id="http-title" output="Port Import Fixture"><elem key="title">Port Import Fixture</elem>
+</script></port>
+</ports></host></nmaprun>
