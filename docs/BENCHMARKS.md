@@ -36,16 +36,60 @@ A two-worker prototype split the range across two processes with 256 sockets eac
 
 ## macOS performance research
 
-A macOS prototype used bounded `kqueue` workers and batched event registration. The current executable uses the shared portable scanner on every target. The timings above are historical results from the stated commits. Performance testing focuses on macOS ARM. [XNU socket readiness source](https://github.com/apple-oss-distributions/xnu/blob/main/bsd/kern/uipc_socket.c#L6707)
+A macOS prototype used bounded `kqueue` workers and batched event registration. The timings above are historical results from the stated commits. Performance testing focuses on macOS ARM. [XNU socket readiness source](https://github.com/apple-oss-distributions/xnu/blob/main/bsd/kern/uipc_socket.c#L6707)
 
 `futures-buffered` did not improve speed in the initial complete trials. Compio and Monoio also use platform polling on macOS. Linux's `io_uring` is a separate platform technique. [Buffered futures benchmarks](https://docs.rs/futures-buffered/0.2.14/futures_buffered/struct.BufferUnordered.html), [Compio](https://docs.rs/crate/compio/0.19.2), [Monoio](https://github.com/monoio-rs/monoio), [liburing connect](https://man7.org/linux/man-pages/man3/io_uring_prep_connect.3.html)
 
-The portable build completed all 65,535 probes in three paced macOS ARM trials. Both tools matched the reference open-port set in every trial.
+The earlier portable Tokio build completed all 65,535 probes in three paced macOS ARM trials. Both tools matched the reference open-port set in every trial.
 
 | Scanner | Median wall | Median CPU | Median peak RSS |
 |---|---:|---:|---:|
 | RustScan 2.4.1, `b46f982` | 0.811 s | 0.782 s | 4.7 MiB |
 | `port`, portable build | 0.818 s | 0.795 s | 7.3 MiB |
+
+## Portable Mio TCP discovery
+
+The comparison uses the full release at `1c9fc7c`, RustScan 2.4.1 at `b46f982`, and the earlier full release at `aaa463f`. An Apple M4 with macOS 27.2.1 ran the tools in rotating order with TCP connect, a 500 ms deadline, and a 512-socket budget. Each full-range run was followed by a two-second pause. Both tools matched the independent loopback reference in every trial. `port` also verified the requested, attempted, and completed counts.
+
+| Workload | Scanner | Median wall | Median CPU | Median peak RSS |
+| --- | --- | ---: | ---: | ---: |
+| Launch through `--version` | Earlier `port` | 3.76 ms | 2.62 ms | 6.02 MiB |
+| | RustScan | 2.68 ms | 1.62 ms | 2.56 MiB |
+| | Mio `port` | 2.89 ms | 1.80 ms | 1.95 MiB |
+| 32 TCP ports | Earlier `port` | 4.79 ms | 3.37 ms | 6.42 MiB |
+| | RustScan | 3.79 ms | 2.45 ms | 3.27 MiB |
+| | Mio `port` | 3.87 ms | 2.57 ms | 2.69 MiB |
+| 4,096 TCP ports | Earlier `port` | 63.95 ms | 61.67 ms | 7.05 MiB |
+| | RustScan | 63.04 ms | 60.17 ms | 4.47 MiB |
+| | Mio `port` | 58.86 ms | 55.08 ms | 2.75 MiB |
+
+The table uses 31 runs per executable per workload. RustScan had small median wall and CPU leads at launch and on the 32-port workload. For the 4,096-port workload, `port` led on all three medians and RustScan led at p95 (77 ms versus 107 ms). The three slowest `port` runs each spent 42–62 ms off CPU. The measurement combines socket waits and host scheduling time. The headless benchmark disables interactive rendering and service probes. It includes each tool's output formatting, with JSON for `port` and greppable output for RustScan. A separate 31-pair control on `port` measured 3.93 ms median with JSON and 4.07 ms with native text for 32 ports. Both modes reported the same coverage and open set.
+
+An earlier nine-round full-range series found 0.744 s wall, 0.723 s CPU, and 2.88 MiB peak RSS for the Mio candidate. RustScan recorded 0.823 s wall, 0.802 s CPU, and 4.73 MiB peak RSS. The original `port` recorded 0.823 s wall, 0.800 s CPU, and 7.22 MiB peak RSS. The slowest run in that series was 0.973 s for the candidate and 0.908 s for RustScan.
+
+The final release repeated the full 65,535-port workload in 21 paired rounds. Percentiles use nearest rank, so p95 is the second-slowest sample and p99 is the slowest.
+
+| Scanner | Median wall | p95 wall | p99 wall | Median CPU | Median peak RSS |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `port` | 0.765 s | 0.813 s | 0.865 s | 0.746 s | 2.88 MiB |
+| RustScan | 0.849 s | 0.896 s | 0.947 s | 0.831 s | 4.73 MiB |
+
+`port` used about 10% less wall and CPU time at the median and 39% less peak RSS. It used less wall time and memory in all 21 pairs and less CPU time in 20. The full-range median rates were about 85,700 ports/s for `port` and 77,200 ports/s for RustScan. All 42 runs matched the reference open set.
+
+### Why the results changed
+
+- **Startup memory.** Earlier builds initialized Apple system frameworks used for TLS before the scan started. A linker-only build brought `--version` to about 2.27 MiB RSS, versus 6.02 MiB before. In a separate seven-round comparison, the linker-only build used 3.5 MiB full-scan RSS. The full executable still calls the same native TLS code when a service check needs it. The build probes linker support and falls back to ordinary linking when the hint is unavailable. [Apple dyld dependency attributes](https://github.com/apple-oss-distributions/dyld/blob/main/other-tools/dyld_info.cpp)
+- **Socket scheduling.** RustScan services batches of Tokio futures with an explicit work limit per turn. The earlier `port` used Tokio TCP futures with a buffered stream, per-socket timeouts, and reporting checks. The new implementation uses Tokio for orchestration and a single portable Mio readiness poller for TCP. It reuses bounded socket slots and drives progress with one shared wait, while keeping per-socket deadlines and checking connection errors. Short scans get one nonblocking pass on the calling thread, and the worker takes over when sockets still need to wait. [RustScan scheduler](https://github.com/bee-san/RustScan/blob/b46f982b9ba5cee8feb79cfca2208f1809f31fd8/src/scanner/mod.rs#L208) · [Mio TCP connection checks](https://docs.rs/mio/1.2.5/mio/net/struct.TcpStream.html)
+- **Remaining kernel cost.** Separate 1 ms samples found `connect()` in 428 of 676 samples on the original `port` thread, 421 of 727 on the new `port` TCP worker, and roughly 435 of 729 on RustScan's main thread. The lower user-space cost helps the full run, and the kernel connection call still dominates all three profiles.
+
+### Repeat the paired comparison
+
+```sh
+cargo build --workspace --release --locked
+python3 benchmarks/compare_rustscan.py --rustscan /path/to/rustscan --output target/compare-rustscan.json
+```
+
+Add `--baseline` with a prior `port` executable to include it in the rotation. Use `--workload full --samples 21` for repeated full-range pairs. The harness warms each executable with `--version`, captures process CPU and RSS using `wait4`, and keeps raw timing samples in the JSON file.
 
 ## Reproduce locally
 

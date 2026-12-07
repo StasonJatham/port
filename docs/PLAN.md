@@ -24,7 +24,7 @@ Masscan separates raw packet transmission from response processing and uses its 
 
 ## Architecture
 
-Use one Cargo crate with a library for validating requests, running a scan, and producing typed findings. `src/main.rs` owns argument parsing and cancellation. `src/scan.rs` owns discovery and state classification, `src/service.rs` owns identification, and `src/report.rs` owns the report contract. Add `src/tui.rs` and `src/api.rs` at their milestones. Use Tokio for socket I/O, Serde for JSON, Ratatui with Crossterm for the interactive UI, and Axum for HTTP.
+Use one Cargo crate with a library for validating requests, running a scan, and producing typed findings. `src/main.rs` owns argument parsing and cancellation. `src/scan.rs` owns discovery and state classification, `src/service.rs` owns identification, and `src/report.rs` owns the report contract. Add `src/tui.rs` and `src/api.rs` at their milestones. Use Mio for TCP discovery, Tokio for orchestration and the remaining socket I/O, Serde for JSON, Ratatui with Crossterm for the interactive UI, and Axum for HTTP.
 
 Validate one explicit hostname or IP per request. A hostname can resolve to several addresses. Validate and pin the selected addresses before probing and attach the responding address to each result. Reuse typed scan options and port validation across both entry points. Run connect-based discovery unprivileged with per-operation deadlines and a bounded socket budget that leaves capacity for the process to function. Track completed and unattempted ports so errors and cancellation preserve coverage information.
 

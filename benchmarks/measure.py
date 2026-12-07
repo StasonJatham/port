@@ -74,18 +74,22 @@ def reference(ports):
 
 
 def wait(process):
-    deadline = time.perf_counter() + 30
-    while True:
-        pid, status, usage = os.wait4(process.pid, os.WNOHANG)
-        if pid:
-            process.returncode = os.waitstatus_to_exitcode(status)
-            return usage
-        if time.perf_counter() >= deadline:
-            process.kill()
-            _, status, _ = os.wait4(process.pid, 0)
-            process.returncode = os.waitstatus_to_exitcode(status)
-            raise TimeoutError("benchmark subprocess exceeded 30 seconds")
-        time.sleep(0.001)
+    def expired(_signal, _frame):
+        raise TimeoutError("benchmark subprocess exceeded 30 seconds")
+
+    previous = signal.signal(signal.SIGALRM, expired)
+    try:
+        signal.alarm(30)
+        _, status, usage = os.wait4(process.pid, 0)
+        process.returncode = os.waitstatus_to_exitcode(status)
+        return usage
+    except TimeoutError:
+        process.kill()
+        process.wait()
+        raise
+    finally:
+        signal.alarm(0)
+        signal.signal(signal.SIGALRM, previous)
 
 
 def resources(usage):
@@ -99,11 +103,15 @@ def resources(usage):
 
 
 def scan(binary, selection, text):
+    output_flags = ["--plain"] if text else ["--json", "--open"]
+    return timed_command([binary, *output_flags, "-sT", "-p", selection, HOST])
+
+
+def timed_command(command):
     with tempfile.TemporaryFile() as output, tempfile.TemporaryFile() as errors:
         start = time.perf_counter()
-        output_flags = ["--plain"] if text else ["--json", "--open"]
         with subprocess.Popen(
-            [binary, *output_flags, "-sT", "-p", selection, HOST],
+            command,
             stdin=subprocess.DEVNULL, stdout=output, stderr=errors,
         ) as process:
             usage = wait(process)

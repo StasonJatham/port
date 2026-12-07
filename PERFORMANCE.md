@@ -36,7 +36,7 @@ Revision `7813db9`, Apple M4, macOS 27.2.1, Rust 1.96.0. Latency uses wall time,
 
 API CPU and RSS cover the server lifetime, including startup, discovery, progress polls, 30 measured terminal polls, and shutdown. A terminal response was about 1.64 MB. Median input and output block counts were zero across all four workloads. Loopback traffic and cached I/O do not contribute to these file block counters. The kernel's cumulative socket memory-denial count stayed at 116 throughout.
 
-## Final release measurements
+## Audit release measurements at `c0ca0e0`
 
 | Workload | p50 | p95 | p99 | Ports/s at p50 | CPU | Peak RSS |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -79,6 +79,8 @@ The portable release uses Thin LTO and one codegen unit. The executable fell fro
 The original full-range profile recorded 436 of 729 main-thread samples inside Darwin's `connect()`. Socket creation and readiness registration also appeared in the profile. The shared portable TCP engine still pays kernel costs for each attempted connection. The previous [competitor study](docs/BENCHMARKS.md) found no throughput benefit from `futures-buffered` and inconclusive results from multiple workers under kernel socket pressure.
 
 The profiling and timing fixtures exercise loopback inventory. Routed hosts and filtered UDP ports have different response and timeout characteristics. Raw discovery throughput remained near the original baseline. The largest wall-time gains came from terminal rendering and repeated API polling.
+
+For the newer portable TCP scheduler and macOS startup memory measurements, see the [paired RustScan comparison](docs/BENCHMARKS.md#portable-mio-tcp-discovery).
 
 ## Verification
 
