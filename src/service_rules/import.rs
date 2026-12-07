@@ -1,6 +1,6 @@
 use super::{
-    MAX_FILE_BYTES, MAX_LINE_BYTES, MAX_PROBE_FILE_BYTES, MAX_RULES, Pattern, Rule, RuleSet,
-    invalid, passive_header, persist_rules,
+    HTTP_PROBE_HEADER, MAX_FILE_BYTES, MAX_LINE_BYTES, MAX_PROBE_FILE_BYTES, MAX_RULES, Pattern,
+    Rule, RuleSet, invalid, passive_header, persist_rules,
 };
 use crate::options::select;
 use std::io;
@@ -55,6 +55,7 @@ enum Section {
     Global,
     OtherProbe,
     Passive,
+    Http,
 }
 
 fn passive_rules(source: &str) -> io::Result<(String, usize, usize)> {
@@ -64,6 +65,7 @@ fn passive_rules(source: &str) -> io::Result<(String, usize, usize)> {
     let mut seen_exclude = false;
     let mut seen_total_wait = false;
     let mut seen_wrap_wait = false;
+    let mut http_ports = None;
     let mut imported = 0;
     let mut unsupported = 0;
     let validator = Pattern::validator();
@@ -86,6 +88,12 @@ fn passive_rules(source: &str) -> io::Result<(String, usize, usize)> {
                 section = Section::Passive;
                 append_line(&mut output, "Probe TCP NULL q||", number)?;
             }
+            "Probe" if value.starts_with("TCP GetRequest ") => {
+                if line != HTTP_PROBE_HEADER.trim() {
+                    return Err(invalid(format!("unsupported GetRequest at line {number}")));
+                }
+                section = Section::Http;
+            }
             "Probe" => section = Section::OtherProbe,
             "Exclude" => {
                 if seen_exclude
@@ -97,6 +105,13 @@ fn passive_rules(source: &str) -> io::Result<(String, usize, usize)> {
                 }
                 seen_exclude = true;
                 append_line(&mut output, line, number)?;
+            }
+            "ports" if matches!(section, Section::Http) => {
+                if http_ports.replace((number, line)).is_some() {
+                    return Err(invalid(format!(
+                        "duplicate GetRequest port list at line {number}"
+                    )));
+                }
             }
             _ if !matches!(section, Section::Passive) => {}
             "totalwaitms" | "tcpwrappedms" => {
@@ -130,6 +145,10 @@ fn passive_rules(source: &str) -> io::Result<(String, usize, usize)> {
     }
     if imported == 0 {
         return Err(invalid("TCP NULL section has no supported service rules"));
+    }
+    if let Some((number, ports)) = http_ports {
+        append_line(&mut output, HTTP_PROBE_HEADER.trim(), number)?;
+        append_line(&mut output, ports, number)?;
     }
     Ok((output, imported, unsupported))
 }
@@ -184,6 +203,21 @@ mod tests {
         let matched = rules.identify_tcp(b"Lantern 1.2").unwrap();
         assert_eq!(matched.version.as_deref(), Some("1.2"));
         assert!(rules.identify_tcp(b"Active response").is_none());
+    }
+
+    #[test]
+    fn imports_the_read_only_http_probe_and_its_upstream_ports() {
+        let source = "Probe TCP NULL q||\nmatch fixture m|^hello|\n\
+                      Probe TCP GetRequest q|GET / HTTP/1.0\\r\\n\\r\\n|\n\
+                      sslports 443\nports 80,8080-8081\n\
+                      Probe TCP Other q|test|\nports 99\n";
+        let (output, _, _) = passive_rules(source).unwrap();
+        let rules = RuleSet::parse(output).unwrap();
+        assert!(rules.has_http_probe(80));
+        assert!(rules.has_http_probe(8081));
+        assert!(!rules.has_http_probe(443));
+        assert!(!rules.has_http_probe(99));
+        assert!(passive_rules(&source.replace("GET /", "ANY /")).is_err());
     }
 
     #[test]

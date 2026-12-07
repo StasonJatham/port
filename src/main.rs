@@ -20,12 +20,12 @@ Scan options:
   --exclude-ports <ports>     Omit these ports
   -sT / -sU                   TCP connect / UDP discovery (TCP by default)
   -6                          Use IPv6
-  -sV                         Match passive fingerprints from the local cache
+  -sV                         Use cached fingerprints and read HTTP server headers
   --allports                  Override service match port exclusions
   -O                          Collect TCP fingerprints and service-derived OS hints
   --traceroute                Trace the route to the resolved target
-  -A                          Combine passive matching, OS diagnostics, and traceroute
-  --details                   Match passive service fingerprints
+  -A                          Combine service detection, OS diagnostics, and traceroute
+  --details                   Enable service detection
   --tcp-timeout <duration>    TCP deadline per attempt
   --udp-timeout <duration>    UDP deadline per attempt
   --max-retries <count>       Retry timed-out discovery probes

@@ -38,12 +38,16 @@ The Apple M4 fixture included an OpenSSH greeting, an HTTP service with a known 
 
 Native `port -sV` used the cached Nmap rules and wrote its own JSON. RustScan 2.4.1 launched Nmap 7.993 on the discovered ports. Nmap used TCP connect, skipped DNS and host discovery, and ran standard version detection with `http-server-header` and `http-title`. Wall time includes startup and report output. CPU includes child processes. Peak RSS is the largest process peak in each run, measured by macOS. [Nmap version detection](https://nmap.org/book/man-version-detection.html) · [HTTP Server header](https://nmap.org/nsedoc/scripts/http-server-header.html)
 
-Each of the nine pairs scanned 65,527 ports. Both tools found the exact open set, OpenSSH product and version, and a service CPE. Nmap also identified the HTTP service and returned the expected server header and page title. The timing comparison covers each tool's actual output. In seven additional full-range discovery pairs, `port` and RustScan both found the exact open set and took 0.765 s and 0.817 s at the median, with 3.11 MiB and 4.73 MiB peak RSS respectively.
+Each of the seven pairs scanned 65,527 ports. The HTTP fixture used a port listed under Nmap's `GetRequest` probe. Both tools found the exact open set, the OpenSSH product, version, and CPE, and the expected HTTP `Server` header. Nmap also returned the expected page title. The timing comparison covers each tool's actual output.
 
 | Scanner | Median wall | p95 wall | Median CPU | Median peak RSS |
 | --- | ---: | ---: | ---: | ---: |
-| Native `port -sV` | 2.243 s | 2.281 s | 0.808 s | 36.03 MiB |
-| RustScan with Nmap follow-up | 7.414 s | 7.449 s | 0.971 s | 179.98 MiB |
+| Native `port -sV` | 2.183 s | 2.205 s | 0.806 s | 35.78 MiB |
+| RustScan with Nmap follow-up | 7.346 s | 7.368 s | 0.987 s | 180.06 MiB |
+
+Seven paired 128-port runs checked the cost of adding native HTTP inventory. The release candidate with refreshed rules returned the header in 1.592 s median, using 0.087 s CPU and 35.47 MiB peak RSS. The preceding build with its passive cache took 1.593 s, used 0.087 s CPU and 35.73 MiB peak RSS, and found the same open ports and OpenSSH fingerprint.
+
+An earlier passive-only run measured 2.243 s for native `port` and 7.414 s for RustScan with Nmap. That fixture used an ephemeral HTTP port and native `port` had no HTTP result. In seven additional full-range discovery pairs, `port` and RustScan both found the exact open set and took 0.765 s and 0.817 s at the median, with 3.11 MiB and 4.73 MiB peak RSS respectively.
 
 ### Native passive fingerprint performance
 

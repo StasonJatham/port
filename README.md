@@ -36,19 +36,18 @@ port --details -p 22,80,443 -oJ inventory.json 127.0.0.1
 port -sT -sU -p T:8080,U:53 --json 127.0.0.1
 ```
 
-`--details` and `-sV` fetch supported passive Nmap fingerprints on first use and refresh them after seven days. The CLI and API share the cache. Use `port -update` to refresh it immediately. [Nmap data source](https://github.com/nmap/nmap/blob/master/nmap-service-probes) · [CLI reference and agent skill](.agents/skills/port/SKILL.md)
+`--details` and `-sV` match passive Nmap fingerprints and read plain HTTP `Server` headers on eligible open ports. The standalone Rust executable fetches the shared rules on first use and refreshes them after seven days. Run `port -update` for an immediate refresh, including when upgrading an existing cache to use HTTP inventory. [Nmap data source](https://github.com/nmap/nmap/blob/master/nmap-service-probes) · [CLI reference and agent skill](.agents/skills/port/SKILL.md)
 
 ### Nmap reports
 
-Run your installed Nmap to use its fingerprint databases and scripts. Import a saved report to view Nmap’s service versions, script output, OS matches, and routes in `port`.
+Import an existing Nmap XML report to view its service versions, script output, OS matches, and routes in `port`.
 
 ```sh
-nmap -sT -sV -p 8080 -oX scan.xml 127.0.0.1
 port import-nmap scan.xml
 port import-nmap --json scan.xml
 ```
 
-The installed Nmap release supplies the rule and script versions. `port` reads the saved file and outputs text or JSON. [Nmap XML format](https://nmap.org/book/output-formats-xml-output.html)
+`port` reads the saved file and outputs text or JSON. [Nmap XML format](https://nmap.org/book/output-formats-xml-output.html)
 
 ### API
 
@@ -75,7 +74,7 @@ These Apple M4 measurements cover discovery and service identification. [Methods
 
 ### Service versions and HTTP headers
 
-Native `port -sV` finished in 2.243 s and found the OpenSSH version and service CPE. RustScan with its Nmap follow-up finished in 7.414 s and also returned the HTTP server header and page title. Both found the exact open set across nine rounds of 65,527 loopback ports. [Service benchmark](docs/BENCHMARKS.md#tcp-inventory-with-service-versions-and-http-headers)
+Native `port -sV` finished in 2.183 s. RustScan with its Nmap follow-up finished in 7.346 s. Both found the exact open set, the OpenSSH version and CPE, and the HTTP `Server` header across seven rounds of 65,527 loopback ports. Nmap also returned the page title. [Service benchmark](docs/BENCHMARKS.md#tcp-inventory-with-service-versions-and-http-headers)
 
 ### Full-range loopback TCP
 

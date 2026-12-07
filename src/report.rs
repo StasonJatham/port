@@ -75,6 +75,8 @@ pub struct ServiceFingerprint {
     pub os: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub device: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub http_server: Option<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub cpes: Vec<String>,
 }

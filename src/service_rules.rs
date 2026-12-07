@@ -25,6 +25,8 @@ const MAX_INDEX_BYTES: usize = 4 * 1024 * 1024;
 const MAX_TEMPLATE_BYTES: usize = 128;
 const MAX_GREETING_BYTES: usize = 512;
 const MAX_PASSIVE_WAIT_MS: u32 = 1_000;
+const HTTP_PROBE_HEADER: &str = "\nProbe TCP GetRequest q|GET / HTTP/1.0\\r\\n\\r\\n|\n";
+pub(crate) const HTTP_REQUEST: &[u8] = b"GET / HTTP/1.0\r\n\r\n";
 const CACHE_AGE: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 const REFRESH_RETRY: Duration = Duration::from_secs(5 * 60);
 const SCAN_REFRESH_TIMEOUT: Duration = Duration::from_secs(5);
@@ -36,6 +38,7 @@ pub(crate) struct RuleSet {
     rules: Vec<Rule>,
     index: Vec<meta::Regex>,
     excluded_tcp: Vec<u16>,
+    http_ports: Vec<u16>,
     passive_wait: Option<Duration>,
     tcpwrapped_wait: Option<Duration>,
 }
@@ -259,12 +262,16 @@ impl RuleSet {
     }
 
     fn parse(source: String) -> io::Result<Self> {
+        let (passive, http_ports) = match source.split_once(HTTP_PROBE_HEADER) {
+            Some((passive, http)) => (passive, http_probe_ports(http)?),
+            None => (source.as_str(), Vec::new()),
+        };
         let mut rules = Vec::new();
         let mut header_seen = false;
         let mut excluded = None;
         let mut passive_wait = None;
         let mut tcpwrapped_wait = None;
-        for (index, line) in source.lines().enumerate() {
+        for (index, line) in passive.lines().enumerate() {
             let line = line.trim();
             if line.is_empty() || line.starts_with('#') {
                 continue;
@@ -383,6 +390,7 @@ impl RuleSet {
             rules,
             index,
             excluded_tcp,
+            http_ports,
             passive_wait,
             tcpwrapped_wait,
         })
@@ -398,6 +406,10 @@ impl RuleSet {
 
     pub(crate) fn tcpwrapped_wait(&self) -> Option<Duration> {
         self.tcpwrapped_wait
+    }
+
+    pub(crate) fn has_http_probe(&self, port: u16) -> bool {
+        self.http_ports.binary_search(&port).is_ok()
     }
 
     pub(crate) fn identify_tcp(&self, greeting: &[u8]) -> Option<Service> {
@@ -418,6 +430,23 @@ impl RuleSet {
                     .find_map(|id| rules[id.as_usize()].identify(greeting))
             })
     }
+}
+
+fn http_probe_ports(section: &str) -> io::Result<Vec<u16>> {
+    let ports = section
+        .trim_end()
+        .strip_prefix("ports ")
+        .filter(|value| {
+            !value.is_empty()
+                && value.len() <= MAX_LINE_BYTES
+                && value
+                    .bytes()
+                    .all(|byte| byte.is_ascii_digit() || matches!(byte, b'-' | b','))
+        })
+        .ok_or_else(|| invalid("invalid Nmap GetRequest port list"))?;
+    select(ports, true, false)
+        .map(|(tcp, _)| tcp)
+        .map_err(invalid)
 }
 
 impl Rule {
@@ -495,6 +524,7 @@ impl Rule {
             hostname: render(&self.metadata.hostname),
             os: render(&self.metadata.os),
             device: render(&self.metadata.device),
+            http_server: None,
             cpes: self
                 .metadata
                 .cpes

@@ -707,6 +707,7 @@ dependencies = [
  "axum",
  "crossterm",
  "futures-util",
+ "httparse",
  "libc",
  "mio",
  "ratatui",

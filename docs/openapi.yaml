@@ -5,7 +5,7 @@ info:
   description: |
     Local API for authorized inventory of a single allowlisted target.
     Bind to loopback and pin the validated addresses for the duration of a scan.
-    Version scans fetch passive TCP fingerprints on first use and refresh the local cache after seven days. Cache updates apply to new jobs.
+    Version scans fetch service rules on first use and refresh the local cache after seven days. Cache updates apply to new jobs.
 servers:
   - url: http://127.0.0.1:8080
     description: Example loopback listener
@@ -163,12 +163,12 @@ components:
           description: |
             Individual CLI tokens. Supported scan options include `-p`, `-p-`,
             `--exclude-ports`, `-sT`, `-sU`, `-6`, `-sV`, `--details`, and `--open`.
-            Version scans fetch and refresh passive fingerprints through a shared local cache. New jobs read the current rules.
+            Version scans use cached passive TCP fingerprints and check plain HTTP Server headers on eligible open ports.
             Port selections accept `*` and `?` in built-in service names and bracketed service ranges such as `[1-1024]`.
             `--allports` overrides exclusions from the service match rules.
             `--tcp-timeout`, `--udp-timeout`, `--max-retries`, and `--max-rate`
             control discovery. `-O` adds TCP fingerprints and service-derived OS hints, `--traceroute`
-            adds route diagnostics, and `-A` combines these with passive service matching.
+            adds route diagnostics, and `-A` combines these with service detection.
             `-n` and `-Pn` are accepted because reverse DNS and host discovery are already disabled.
             Use a separate array item for values. Omit flags to use scan defaults.
     ScanSnapshot:
@@ -270,12 +270,13 @@ components:
             evidence: {type: string}
             fingerprint:
               type: object
-              description: Optional metadata supplied by a passive service match rule.
+              description: Optional metadata supplied by service identification.
               properties:
                 info: {type: string}
                 hostname: {type: string}
                 os: {type: string, description: Service OS from the match. Host stack diagnostics are reported separately.}
                 device: {type: string}
+                http_server: {type: string, description: Server header from a validated plain HTTP response.}
                 cpes:
                   type: array
                   items: {type: string}

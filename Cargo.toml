@@ -11,6 +11,7 @@ publish = false
 axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio"] }
 crossterm = "0.29"
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
+httparse = "1"
 mio = { version = "1", features = ["net", "os-poll"] }
 ratatui = { version = "0.30.2", default-features = false, features = ["crossterm"] }
 regex = { version = "1", default-features = false, features = ["std", "perf"] }
