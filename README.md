@@ -36,7 +36,9 @@ port --details -p 22,80,443 -oJ inventory.json 127.0.0.1
 port -sT -sU -sV -p T:8080,U:53 --json 127.0.0.1
 ```
 
-`--details` and `-sV` match passive TCP fingerprints, identify HTTP and HTTPS products using the upstream `GetRequest` rules, and report web headers and page titles. UDP version detection uses the upstream DNS version probe on its supported ports. The standalone Rust executable fetches these rules on first use and refreshes them after seven days. Run `port -update` to refresh an older cache. [Nmap data source](https://github.com/nmap/nmap/blob/master/nmap-service-probes) · [CLI reference and agent skill](.agents/skills/port/SKILL.md)
+`--details` and `-sV` match passive TCP fingerprints, identify HTTP and HTTPS products, and report web headers and page titles. UDP inventory uses upstream DNS, NTP, SIP, and CoAP probes on their supported ports. The response and upstream rule determine which version or product fields appear. The standalone Rust executable fetches rules on first use and refreshes them after seven days. Run `port -update` to refresh an older cache. [Nmap probe data](https://github.com/nmap/nmap/blob/master/nmap-service-probes)
+
+Use `-F` for the 100 highest-frequency ports per protocol, `--top-ports <count>` to choose the count, or `--port-ratio <ratio>` to set a frequency threshold. Both ranked options can restrict their selections with `-p` and `--exclude-ports`. Ranked scans use the cached Nmap port frequencies. [Nmap port frequencies](https://github.com/nmap/nmap/blob/master/nmap-services) · [CLI reference and agent skill](.agents/skills/port/SKILL.md)
 
 Use `--reason` to include classification reasons in the text report. The implemented version probes are tied to their registered ports at every Nmap intensity level.
 
@@ -96,7 +98,7 @@ Both scanners spent most of the full-range run waiting for probe deadlines. The 
 
 ![Routed TCP benchmark comparing port and RustScan across 4,096 and 65,535 ports.](assets/benchmark-routed.png)
 
-Across 21 UDP loopback scans, `port`, RustScan, and Naabu all found the same four responders. `port` and RustScan finished near 0.62 s at the median. [UDP results and Naabu warm-up notes](docs/BENCHMARKS.md#udp-loopback-comparison)
+Across 21 UDP loopback scans, `port`, RustScan, and Naabu all found the same four responders. `port` and RustScan finished near 0.62 s at the median. Separate SIP and CoAP scans confirmed both fixtures in 11.5 ms at the median. [UDP discovery results](docs/BENCHMARKS.md#udp-loopback-comparison) · [SIP and CoAP inventory](docs/BENCHMARKS.md#udp-sip-and-coap-inventory)
 
 ## Sources and License
 

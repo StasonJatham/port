@@ -6,14 +6,16 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 use tokio::sync::OnceCell;
 
 mod http;
 mod import;
 mod pattern;
+pub(crate) mod ports;
 mod template;
+pub(crate) mod udp;
 
 use template::Template;
 
@@ -21,7 +23,7 @@ const MAX_FILE_BYTES: usize = 2 * 1024 * 1024;
 const MAX_PROBE_FILE_BYTES: usize = 8 * 1024 * 1024;
 const MAX_RULES: usize = 4096;
 const MAX_HTTP_RULES: usize = 8192;
-const MAX_DNS_RULES: usize = 256;
+const MAX_UDP_RULES: usize = 256;
 const MAX_UNINDEXED_RULES: usize = 64;
 const INDEX_BATCH_RULES: usize = 256;
 const MAX_LINE_BYTES: usize = 4096;
@@ -32,10 +34,6 @@ const MAX_GREETING_BYTES: usize = 512;
 const MAX_PASSIVE_WAIT_MS: u32 = 1_000;
 const HTTP_PROBE_HEADER: &str = "\nProbe TCP GetRequest q|GET / HTTP/1.0\\r\\n\\r\\n|\n";
 pub(crate) const HTTP_REQUEST: &[u8] = b"GET / HTTP/1.0\r\n\r\n";
-const DNS_PROBE_HEADER: &str = "\nProbe UDP DNSVersionBindReq q|\\0\\x06\\x01\\0\\0\\x01\\0\\0\\0\\0\\0\\0\\x07version\\x04bind\\0\\0\\x10\\0\\x03|\n";
-pub(crate) const DNS_REQUEST: &[u8] =
-    b"\0\x06\x01\0\0\x01\0\0\0\0\0\0\x07version\x04bind\0\0\x10\0\x03";
-const DNS_INVENTORY_PORTS: &[u16] = &[53, 1967, 2967, 26198];
 const CACHE_AGE: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 const REFRESH_RETRY: Duration = Duration::from_secs(5 * 60);
 const SCAN_REFRESH_TIMEOUT: Duration = Duration::from_secs(5);
@@ -46,8 +44,9 @@ pub(crate) struct RuleSet {
     source: String,
     passive: Option<Matcher>,
     http_rules: Option<HttpRules>,
-    dns_rules: Option<DnsRules>,
+    udp_rules: Vec<udp::Rules>,
     excluded_tcp: Vec<u16>,
+    excluded_udp: Vec<u16>,
     http_ports: Vec<u16>,
     https_ports: Vec<u16>,
     passive_wait: Option<Duration>,
@@ -64,13 +63,6 @@ struct Matcher {
 struct HttpRules {
     source: Range<usize>,
     matcher: OnceCell<Option<http::HttpMatcher>>,
-}
-
-#[derive(Debug)]
-struct DnsRules {
-    ports: Vec<u16>,
-    source: Range<usize>,
-    matcher: OnceLock<Option<Matcher>>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -146,10 +138,12 @@ impl Options {
     pub(crate) fn needs_service_rules(&self) -> bool {
         self.version
             && (!self.tcp.is_empty()
-                || self
-                    .udp
-                    .iter()
-                    .any(|port| DNS_INVENTORY_PORTS.contains(port)))
+                || udp::PROBES.iter().any(|probe| {
+                    probe
+                        .ports
+                        .iter()
+                        .any(|port| self.udp.binary_search(port).is_ok())
+                }))
     }
 
     pub fn service_match_cache() -> Option<PathBuf> {
@@ -184,9 +178,16 @@ impl Options {
     }
 
     pub(crate) fn has_service_exclusions(&self) -> bool {
-        self.service_rules
-            .as_ref()
-            .is_some_and(|rules| self.tcp.iter().any(|&port| rules.excludes(port)))
+        self.service_rules.as_ref().is_some_and(|rules| {
+            rules
+                .excluded_tcp
+                .iter()
+                .any(|port| self.tcp.binary_search(port).is_ok())
+                || rules
+                    .excluded_udp
+                    .iter()
+                    .any(|port| self.udp.binary_search(port).is_ok())
+        })
     }
 
     pub fn update_fingerprints() -> io::Result<(usize, usize)> {
@@ -195,6 +196,10 @@ impl Options {
         let lock = refresh_lock(&cache)?;
         mark_attempt(&lock)?;
         import::update(&cache, UPDATE_TIMEOUT, false).map(|(_, counts)| counts)
+    }
+
+    pub fn update_port_frequencies() -> io::Result<()> {
+        ports::update()
     }
 }
 
@@ -257,6 +262,30 @@ fn read_source(path: &Path, limit: usize, limit_message: &str) -> io::Result<Str
     Ok(source)
 }
 
+fn refresh_data<T>(
+    path: &Path,
+    cached: impl Fn() -> io::Result<T>,
+    download: impl FnOnce() -> io::Result<T>,
+) -> io::Result<T> {
+    if cache_recent(path) {
+        return cached();
+    }
+    let updated = (|| {
+        let lock = refresh_lock(path)?;
+        let attempt = lock.metadata()?;
+        if cache_recent(path) || (attempt.len() > 0 && is_recent(&attempt, REFRESH_RETRY)) {
+            return Ok(None);
+        }
+        mark_attempt(&lock)?;
+        download().map(Some)
+    })();
+    match updated {
+        Ok(Some(data)) => Ok(data),
+        Ok(None) => cached(),
+        Err(error) => cached().or(Err(error)),
+    }
+}
+
 impl RuleSet {
     #[cfg(test)]
     pub(crate) fn read(path: &Path) -> io::Result<Self> {
@@ -283,24 +312,11 @@ impl RuleSet {
         prepare_tcp: bool,
         download: impl FnOnce(&Path) -> io::Result<Self>,
     ) -> io::Result<Arc<Self>> {
-        if cache_recent(path) {
-            return Self::cached(path, previous, prepare_tcp);
-        }
-
-        let updated = (|| {
-            let lock = refresh_lock(path)?;
-            let attempt = lock.metadata()?;
-            if cache_recent(path) || (attempt.len() > 0 && is_recent(&attempt, REFRESH_RETRY)) {
-                return Ok(None);
-            }
-            mark_attempt(&lock)?;
-            download(path).map(Some)
-        })();
-        match updated {
-            Ok(Some(rules)) => Ok(Arc::new(rules)),
-            Ok(None) => Self::cached(path, previous, prepare_tcp),
-            Err(error) => Self::cached(path, previous, prepare_tcp).or(Err(error)),
-        }
+        refresh_data(
+            path,
+            || Self::cached(path, previous, prepare_tcp),
+            || download(path).map(Arc::new),
+        )
     }
 
     fn cached(
@@ -323,23 +339,7 @@ impl RuleSet {
     }
 
     fn parse_for(source: String, prepare_tcp: bool) -> io::Result<Self> {
-        let (tcp, dns_rules) = match source.split_once(DNS_PROBE_HEADER) {
-            Some((tcp, dns)) => {
-                let (ports, rules) = dns.split_once('\n').unwrap_or((dns, ""));
-                let ports = probe_ports(ports, "ports ")?;
-                validate_match_lines(rules, MAX_DNS_RULES, dns_match_line)?;
-                let range = source.len() - rules.len()..source.len();
-                (
-                    tcp,
-                    Some(DnsRules {
-                        ports,
-                        source: range,
-                        matcher: OnceLock::new(),
-                    }),
-                )
-            }
-            None => (source.as_str(), None),
-        };
+        let (tcp, udp_rules) = udp::parse(&source)?;
         let (passive, http_ports, https_ports, http_rules) = match tcp.split_once(HTTP_PROBE_HEADER)
         {
             Some((passive, http)) => {
@@ -438,13 +438,14 @@ impl RuleSet {
         if rule_count == 0 {
             return Err(invalid("service match file has no rules"));
         }
-        let (excluded_tcp, _) = excluded.unwrap_or_default();
+        let (excluded_tcp, excluded_udp) = excluded.unwrap_or_default();
         Ok(Self {
             source,
             passive: prepare_tcp.then(|| Matcher::build(rules)).transpose()?,
             http_rules,
-            dns_rules,
+            udp_rules,
             excluded_tcp,
+            excluded_udp,
             http_ports,
             https_ports,
             passive_wait,
@@ -480,40 +481,13 @@ impl RuleSet {
             .identify(&greeting[..greeting.len().min(MAX_GREETING_BYTES)])
     }
 
-    pub(crate) fn dns_probe(&self, port: u16) -> bool {
-        DNS_INVENTORY_PORTS.contains(&port)
-            && self
-                .dns_rules
-                .as_ref()
-                .is_some_and(|dns| dns.ports.binary_search(&port).is_ok())
-    }
-
-    pub(crate) fn identify_dns(&self, response: &[u8]) -> Option<Service> {
-        let dns = self.dns_rules.as_ref()?;
-        if response.len() < DNS_REQUEST.len()
-            || response[..2] != DNS_REQUEST[..2]
-            || response[2] & 0xf8 != 0x80
-            || response[4..6] != [0, 1]
-            || !response[12..DNS_REQUEST.len()].eq_ignore_ascii_case(&DNS_REQUEST[12..])
-        {
+    pub(crate) fn udp_probe(&self, port: u16, all_ports: bool) -> Option<udp::Inventory<'_>> {
+        if !all_ports && self.excluded_udp.binary_search(&port).is_ok() {
             return None;
         }
-        let matcher = dns
-            .matcher
-            .get_or_init(|| Matcher::parse(&self.source[dns.source.clone()]).ok());
-        matcher
-            .as_ref()
-            .and_then(|matcher| matcher.identify(response))
-            .or_else(|| {
-                Some(Service {
-                    name: "domain".into(),
-                    confidence: Confidence::Observed,
-                    product: None,
-                    version: None,
-                    evidence: Some("DNS version query response".into()),
-                    fingerprint: None,
-                })
-            })
+        self.udp_rules
+            .iter()
+            .find_map(|rules| rules.inventory(port, &self.source))
     }
 
     pub(crate) async fn identify_http(self: &Arc<Self>, response: &[u8]) -> Option<Service> {
@@ -535,7 +509,11 @@ impl RuleSet {
     }
 }
 
-fn validate_match_lines(source: &str, max: usize, allowed: fn(&str) -> bool) -> io::Result<()> {
+fn validate_match_lines(
+    source: &str,
+    max: usize,
+    allowed: impl Fn(&str) -> bool,
+) -> io::Result<()> {
     for (index, line) in source.lines().enumerate() {
         if index >= max || line.len() > MAX_LINE_BYTES || !allowed(line) {
             return Err(invalid("invalid Nmap active match rule"));
@@ -548,12 +526,6 @@ fn http_match_line(line: &str) -> bool {
     let mut fields = line.split_whitespace();
     matches!(fields.next(), Some("match" | "softmatch"))
         && matches!(fields.next(), Some("http" | "http-proxy"))
-}
-
-fn dns_match_line(line: &str) -> bool {
-    let mut fields = line.split_whitespace();
-    matches!(fields.next(), Some("match" | "softmatch"))
-        && matches!(fields.next(), Some("domain" | "dns"))
 }
 
 impl Matcher {

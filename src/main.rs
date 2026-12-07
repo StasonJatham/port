@@ -17,10 +17,14 @@ Usage:
 
 Scan options:
   -p <ports>, -p-             Port numbers, ranges, names, name wildcards, or all ports
+  -F                          Scan the 100 most common ports per protocol
+  --top-ports <count>          Scan the most common ports per protocol
+  --port-ratio <ratio>         Scan ports at or above a frequency between 0 and 1
+  -r                          Scan in ascending port order, the default
   --exclude-ports <ports>     Omit these ports
   -sT / -sU                   TCP connect / UDP discovery (TCP by default)
   -6                          Use IPv6
-  -sV                         Use cached TCP, HTTP, HTTPS, and DNS fingerprints
+  -sV                         Use cached TCP, HTTP, HTTPS, DNS, NTP, SIP, and CoAP rules
   --version-intensity <0-9>   Nmap intensity (registered probes run at every level)
   --version-light / --version-all   Set version intensity to 2 / 9
   --allports                  Override service match port exclusions
@@ -120,7 +124,10 @@ fn update_cache(args: &[OsString]) -> io::Result<()> {
         _ => return Err(invalid(USAGE)),
     }
     let (imported, unsupported) = options::Options::update_fingerprints()?;
-    println!("Updated {imported} passive fingerprints ({unsupported} unsupported).");
+    options::Options::update_port_frequencies()?;
+    println!(
+        "Updated service probes and port frequencies. Imported {imported} passive fingerprints ({unsupported} unsupported)."
+    );
     Ok(())
 }
 

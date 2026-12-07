@@ -10,6 +10,16 @@ Nmap uses `-T4` and skips host discovery, DNS, and retries. Naabu uses connect m
 
 ## Portable Mio TCP discovery
 
+### v0.3.0 verification
+
+Nine rotating rounds on Apple M4 scanned all 65,535 TCP ports with a 512-socket budget, a 500 ms timeout, and one attempt per port. All 27 runs matched the independent loopback open set, and both `port` builds reported complete coverage.
+
+| Scanner | Median wall | p95 wall | Median CPU | Median peak RSS |
+| --- | ---: | ---: | ---: | ---: |
+| `port` v0.3.0 | 0.765 s | 0.930 s | 0.736 s | 3.25 MiB |
+| `port` at `66fa144` | 0.754 s | 1.098 s | 0.737 s | 3.23 MiB |
+| RustScan 2.4.1 | 0.811 s | 0.917 s | 0.798 s | 4.73 MiB |
+
 ### Web and DNS inventory build
 
 Five rotating rounds on Apple M4 scanned all 65,535 TCP ports with a 512-socket budget, a 500 ms timeout, and one attempt per port. All runs matched the independent loopback open set. Both `port` builds reported complete coverage. Discovery ran with service identification disabled.
@@ -72,6 +82,28 @@ Five paired runs on Apple M4 scanned 65,527 TCP ports after excluding unrelated 
 Prefiltering web rules by required literals reduced median peak RSS from 65.78 to 54.66 MiB compared with compiling the full web rule index. In nine paired scans of the HTTPS listener alone, the additional web metadata raised median wall time from 64.4 to 109.1 ms, CPU from 61.3 to 105.6 ms, and peak RSS from 33.48 to 51.33 MiB versus the published `v0.2.0` binary. These runs restarted the CLI with the rules already on disk.
 
 Nine paired UDP DNS scans used a fixture that replied to the DNS version request. The new build reported `open` with the fixture's BIND version and CPE in 11.5 ms median wall time, with 8.6 ms CPU and 6.78 MiB peak RSS. The published `v0.2.0` sent an empty datagram and reported `open|filtered` after 130.6 ms median wall time, using 4.3 ms CPU and 2.92 MiB peak RSS. This comparison measures a confirmed finding versus a probe timeout.
+
+## UDP SIP and CoAP inventory
+
+Nine paired CLI runs on Apple M4 scanned two loopback responders with a 120 ms deadline and the rule cache already on disk. The fixtures replied only to the upstream SIP OPTIONS and CoAP requests. The new build confirmed both ports in every run and returned the fixture's Ekiga version and a CoAP service hint. The previous build sent empty datagrams and reported both ports as `open|filtered`. The REST API returned the same service results.
+
+| UDP scan | Median wall | p95 wall | Median CPU | Median peak RSS |
+| --- | ---: | ---: | ---: | ---: |
+| Upstream SIP and CoAP probes | 11.5 ms | 15.9 ms | 8.8 ms | 6.84 MiB |
+| Empty datagrams at `66fa144` | 130.6 ms | 134.6 ms | 4.6 ms | 3.02 MiB |
+
+The paired measurements compare confirmed service inventory with timeouts. NTP response matching and rejection of unrelated replies were verified separately in tests.
+
+## Ranked port selection
+
+Nine paired Apple M4 CLI runs scanned the same 12 loopback TCP ports with a warmed on-disk cache. `--top-ports 12 --exclude-ports 22` selected the same 12 endpoints as their numeric list. Both paths reported complete coverage and identical port states. The API reused the same job ID for the two selections.
+
+A separate loopback comparison against Nmap 7.993 with the same service frequencies matched all selected TCP ports for `-F`, `--top-ports 12 --exclude-ports 22`, and `--port-ratio 0.1 -p 1-1024`.
+
+| Port selection | Median wall | p95 wall | Median CPU | Median peak RSS |
+| --- | ---: | ---: | ---: | ---: |
+| Explicit `-p` | 3.2 ms | 3.4 ms | 2.0 ms | 3.03 MiB |
+| `--top-ports` | 5.4 ms | 6.3 ms | 4.2 ms | 5.22 MiB |
 
 ## TCP inventory with HTTP and HTTPS headers
 

@@ -1,7 +1,7 @@
 use super::{
-    DNS_PROBE_HEADER, HTTP_PROBE_HEADER, MAX_DNS_RULES, MAX_FILE_BYTES, MAX_HTTP_RULES,
-    MAX_LINE_BYTES, MAX_PROBE_FILE_BYTES, MAX_RULES, Pattern, Rule, RuleSet, dns_match_line,
-    http_match_line, invalid, passive_header, persist_rules,
+    HTTP_PROBE_HEADER, MAX_FILE_BYTES, MAX_HTTP_RULES, MAX_LINE_BYTES, MAX_PROBE_FILE_BYTES,
+    MAX_RULES, MAX_UDP_RULES, Pattern, Rule, RuleSet, http_match_line, invalid, passive_header,
+    persist_rules, udp::PROBES,
 };
 use crate::options::select;
 use std::io;
@@ -18,6 +18,11 @@ pub(super) fn update(
     timeout: Duration,
     prepare_tcp: bool,
 ) -> io::Result<(RuleSet, (usize, usize))> {
+    let source = download(SERVICE_PROBES_URL, MAX_PROBE_FILE_BYTES, timeout)?;
+    install(&source, cache, prepare_tcp)
+}
+
+pub(super) fn download(url: &str, limit: usize, timeout: Duration) -> io::Result<String> {
     #[allow(deprecated)]
     let provider = rustls::crypto::ring::default_provider();
     let tls = TlsConfig::builder()
@@ -29,24 +34,20 @@ pub(super) fn update(
         .tls_config(tls)
         .build()
         .new_agent();
-    let mut response = agent
-        .get(SERVICE_PROBES_URL)
-        .call()
-        .map_err(download_error)?;
+    let mut response = agent.get(url).call().map_err(download_error)?;
     if response.status() != 200 {
         return Err(download_error(response.status()));
     }
-    let source = response
+    response
         .body_mut()
         .with_config()
-        .limit(MAX_PROBE_FILE_BYTES as u64)
+        .limit(limit as u64)
         .read_to_string()
-        .map_err(download_error)?;
-    install(&source, cache, prepare_tcp)
+        .map_err(download_error)
 }
 
 fn download_error(error: impl std::fmt::Display) -> io::Error {
-    io::Error::other(format!("could not download Nmap fingerprints: {error}"))
+    io::Error::other(format!("could not download Nmap data: {error}"))
 }
 
 pub(super) fn install(
@@ -65,7 +66,14 @@ enum Section {
     OtherProbe,
     Passive,
     Http,
-    Dns,
+    Udp(usize),
+}
+
+#[derive(Default)]
+struct UdpSection<'a> {
+    header: Option<&'a str>,
+    ports: Option<(usize, &'a str)>,
+    matches: Vec<(usize, &'a str)>,
 }
 
 fn passive_rules(source: &str) -> io::Result<(String, usize, usize)> {
@@ -78,8 +86,7 @@ fn passive_rules(source: &str) -> io::Result<(String, usize, usize)> {
     let mut http_ports = None;
     let mut https_ports = None;
     let mut http_matches = Vec::new();
-    let mut dns_ports = None;
-    let mut dns_matches = Vec::new();
+    let mut udp_sections: [_; PROBES.len()] = std::array::from_fn(|_| UdpSection::default());
     let mut imported = 0;
     let mut unsupported = 0;
     let validator = Pattern::validator();
@@ -108,13 +115,19 @@ fn passive_rules(source: &str) -> io::Result<(String, usize, usize)> {
                 }
                 section = Section::Http;
             }
-            "Probe" if value.starts_with("UDP DNSVersionBindReq ") => {
-                if line != DNS_PROBE_HEADER.trim() {
-                    return Err(invalid(format!(
-                        "unsupported DNSVersionBindReq at line {number}"
-                    )));
+            "Probe" if let Some(value) = value.strip_prefix("UDP ") => {
+                let name = value.split_whitespace().next();
+                section = Section::OtherProbe;
+                if let Some(index) = PROBES.iter().position(|probe| name == Some(probe.name)) {
+                    if value != PROBES[index].header
+                        || udp_sections[index].header.replace(line).is_some()
+                    {
+                        return Err(invalid(format!(
+                            "unsupported or duplicate UDP inventory probe at line {number}"
+                        )));
+                    }
+                    section = Section::Udp(index);
                 }
-                section = Section::Dns;
             }
             "Probe" => section = Section::OtherProbe,
             "Exclude" => {
@@ -152,24 +165,25 @@ fn passive_rules(source: &str) -> io::Result<(String, usize, usize)> {
                 }
                 http_matches.push((number, line));
             }
-            "ports" if matches!(section, Section::Dns) => {
-                if dns_ports.replace((number, line)).is_some() {
+            "ports" if let Section::Udp(index) = section => {
+                if udp_sections[index].ports.replace((number, line)).is_some() {
                     return Err(invalid(format!(
-                        "duplicate DNSVersionBindReq port list at line {number}"
+                        "duplicate UDP inventory port list at line {number}"
                     )));
                 }
             }
             "match" | "softmatch"
-                if matches!(section, Section::Dns)
-                    && dns_match_line(line)
+                if let Section::Udp(index) = section
+                    && PROBES[index].allows_match(line)
                     && supported(line, &validator) =>
             {
-                if dns_matches.len() == MAX_DNS_RULES {
+                let matches = &mut udp_sections[index].matches;
+                if matches.len() == MAX_UDP_RULES {
                     return Err(invalid(format!(
-                        "DNSVersionBindReq import exceeds {MAX_DNS_RULES} rules"
+                        "UDP inventory probe import exceeds {MAX_UDP_RULES} rules"
                     )));
                 }
-                dns_matches.push((number, line));
+                matches.push((number, line));
             }
             _ if !matches!(section, Section::Passive) => {}
             "totalwaitms" | "tcpwrappedms" => {
@@ -210,11 +224,13 @@ fn passive_rules(source: &str) -> io::Result<(String, usize, usize)> {
             append_line(&mut output, rule, number)?;
         }
     }
-    if let Some((number, ports)) = dns_ports {
-        append_line(&mut output, DNS_PROBE_HEADER.trim(), number)?;
-        append_line(&mut output, ports, number)?;
-        for (number, rule) in dns_matches {
-            append_line(&mut output, rule, number)?;
+    for section in udp_sections {
+        if let (Some(header), Some((number, ports))) = (section.header, section.ports) {
+            append_line(&mut output, header, number)?;
+            append_line(&mut output, ports, number)?;
+            for (number, rule) in section.matches {
+                append_line(&mut output, rule, number)?;
+            }
         }
     }
     Ok((output, imported, unsupported))

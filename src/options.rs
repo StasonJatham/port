@@ -1,3 +1,5 @@
+use crate::service_rules::ports::{Rank, Selection};
+use std::io;
 use std::num::NonZeroU32;
 use std::time::Duration;
 
@@ -22,6 +24,7 @@ pub struct Options {
     pub max_retries: u8,
     pub max_rate: Option<NonZeroU32>,
     pub(crate) service_rules: Option<std::sync::Arc<crate::service_rules::RuleSet>>,
+    ranked_ports: Option<Selection>,
 }
 
 impl Options {
@@ -35,6 +38,8 @@ impl Options {
         let mut traceroute = false;
         let mut open_only = false;
         let mut ports = None;
+        let mut fast = false;
+        let mut rank = None;
         let mut exclude = None;
         let mut tcp_timeout = None;
         let mut udp_timeout = None;
@@ -67,7 +72,7 @@ impl Options {
                     }
                 }
                 "--allports" => all_service_ports = true,
-                "-n" | "-Pn" => {}
+                "-n" | "-Pn" | "-r" => {}
                 "--open" => open_only = true,
                 "--details" => version = true,
                 "-O" => {
@@ -81,6 +86,26 @@ impl Options {
                     traceroute = true;
                 }
                 "-p" => set_once(&mut ports, required()?, name)?,
+                "-F" => fast = true,
+                "--top-ports" => {
+                    let count = number::<u16>(required()?, name)?;
+                    if count == 0 {
+                        return Err("--top-ports needs a count between 1 and 65535".into());
+                    }
+                    set_once(&mut rank, Rank::Count(count), "--top-ports / --port-ratio")?;
+                }
+                "--port-ratio" => {
+                    let ratio = required()?
+                        .parse::<f64>()
+                        .ok()
+                        .filter(|&value| value > 0.0 && value < 1.0)
+                        .ok_or("--port-ratio needs a ratio above 0 and below 1")?;
+                    set_once(
+                        &mut rank,
+                        Rank::Ratio(ratio.to_bits()),
+                        "--top-ports / --port-ratio",
+                    )?;
+                }
                 "--exclude-ports" => set_once(&mut exclude, required()?, name)?,
                 "--tcp-timeout" => set_once(&mut tcp_timeout, duration(required()?, name)?, name)?,
                 "--udp-timeout" => set_once(&mut udp_timeout, duration(required()?, name)?, name)?,
@@ -95,20 +120,44 @@ impl Options {
         if !udp {
             tcp = true;
         }
+        if fast && ports.is_some() {
+            return Err(
+                "-F cannot be combined with -p. Use --top-ports to rank an explicit range.".into(),
+            );
+        }
+        let rank = rank.or(fast.then_some(Rank::Count(100)));
+        let restricted = ports.is_some();
+        let excluded = exclude
+            .map(|exclude| select(exclude, tcp, udp))
+            .transpose()?
+            .unwrap_or_default();
 
-        let mut tcp_ports = if tcp { TCP_COMMON.to_vec() } else { Vec::new() };
-        let mut udp_ports = if udp { UDP_COMMON.to_vec() } else { Vec::new() };
-        if let Some(ports) = ports {
-            (tcp_ports, udp_ports) = select(ports, tcp, udp)?;
-        }
-        if let Some(exclude) = exclude {
-            let (exclude_tcp, exclude_udp) = select(exclude, tcp, udp)?;
-            tcp_ports.retain(|p| exclude_tcp.binary_search(p).is_err());
-            udp_ports.retain(|p| exclude_udp.binary_search(p).is_err());
-        }
-        if tcp_ports.is_empty() && udp_ports.is_empty() {
-            return Err("no ports selected for the requested protocols".into());
-        }
+        let (mut tcp_ports, mut udp_ports) = if let Some(ports) = ports {
+            select(ports, tcp, udp)?
+        } else if rank.is_none() {
+            (
+                if tcp { TCP_COMMON.to_vec() } else { Vec::new() },
+                if udp { UDP_COMMON.to_vec() } else { Vec::new() },
+            )
+        } else {
+            (Vec::new(), Vec::new())
+        };
+        let ranked_ports = if let Some(rank) = rank {
+            Some(Selection {
+                rank,
+                tcp,
+                udp,
+                restricted,
+                excluded,
+            })
+        } else {
+            tcp_ports.retain(|p| excluded.0.binary_search(p).is_err());
+            udp_ports.retain(|p| excluded.1.binary_search(p).is_err());
+            if tcp_ports.is_empty() && udp_ports.is_empty() {
+                return Err("no ports selected for the requested protocols".into());
+            }
+            None
+        };
 
         Ok(Self {
             tcp: tcp_ports,
@@ -124,7 +173,18 @@ impl Options {
             max_retries: max_retries.unwrap_or_default(),
             max_rate,
             service_rules: None,
+            ranked_ports,
         })
+    }
+
+    pub(crate) async fn resolve_ranked_ports(&mut self) -> io::Result<()> {
+        if let Some(selection) = self.ranked_ports.take() {
+            let allowed = (std::mem::take(&mut self.tcp), std::mem::take(&mut self.udp));
+            (self.tcp, self.udp) = tokio::task::spawn_blocking(move || selection.resolve(allowed))
+                .await
+                .map_err(io::Error::other)??;
+        }
+        Ok(())
     }
 }
 
@@ -138,6 +198,8 @@ pub fn takes_value(flag: &str) -> bool {
             | "--max-retries"
             | "--max-rate"
             | "--version-intensity"
+            | "--top-ports"
+            | "--port-ratio"
     )
 }
 
