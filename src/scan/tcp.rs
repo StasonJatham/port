@@ -9,13 +9,18 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio_util::sync::CancellationToken;
 
-const DEADLINE: Duration = Duration::from_millis(500);
 const INLINE_LIMIT: usize = 64;
 const WAKE: Token = Token(usize::MAX);
 
+#[derive(Clone, Copy)]
+struct Attempt {
+    address: SocketAddr,
+    retries_left: u8,
+}
+
 struct Connection {
     stream: TcpStream,
-    address: SocketAddr,
+    attempt: Attempt,
     deadline: Instant,
 }
 
@@ -66,6 +71,7 @@ struct Inventory {
     events: Events,
     slots: Vec<Option<Connection>>,
     free: Vec<usize>,
+    retries: Vec<Attempt>,
     next_report: Instant,
 }
 
@@ -79,6 +85,7 @@ impl Inventory {
             events: Events::with_capacity(capacity),
             slots: (0..capacity).map(|_| None).collect(),
             free: (0..capacity).collect(),
+            retries: Vec::new(),
             next_report: Instant::now() + REPORT_INTERVAL,
         })
     }
@@ -100,20 +107,42 @@ impl Inventory {
             let Some(&slot) = self.free.last() else {
                 break;
             };
-            let Some(index) = self.endpoints.next() else {
+            if !self.has_endpoints() {
                 break;
+            }
+            if let Some(pacing) = &mut progress.pacing {
+                let now = Instant::now();
+                if now < pacing.next {
+                    break;
+                }
+                pacing.next = now + pacing.spacing;
+            }
+            let attempt = if let Some(attempt) = self.retries.pop() {
+                attempt
+            } else {
+                let Some(index) = self.endpoints.next() else {
+                    break;
+                };
+                progress.attempted += 1;
+                Attempt {
+                    address: SocketAddr::new(
+                        self.request.addresses[index / ports.len()],
+                        ports[index % ports.len()],
+                    ),
+                    retries_left: self.request.options.max_retries,
+                }
             };
-            let address = SocketAddr::new(
-                self.request.addresses[index / ports.len()],
-                ports[index % ports.len()],
-            );
-            progress.attempted += 1;
-            match connect(self.poll.registry(), slot, address) {
+            match connect(
+                self.poll.registry(),
+                slot,
+                attempt,
+                self.request.options.tcp_timeout,
+            ) {
                 Ok(connection) => {
                     self.slots[slot] = Some(connection);
                     self.free.pop();
                 }
-                Err(error) => record(progress, address, classify_error(error))?,
+                Err(error) => record(progress, &mut self.retries, attempt, Err(error))?,
             }
         }
         let now = Instant::now();
@@ -121,10 +150,15 @@ impl Inventory {
             progress.publish();
             self.next_report = now + REPORT_INTERVAL;
         }
-        if self.free.len() == self.slots.len() {
-            return Ok(self.endpoints.is_empty());
+        if self.free.len() == self.slots.len() && !self.has_endpoints() {
+            return Ok(true);
         }
         let timeout = if wait {
+            let next_attempt = if self.has_endpoints() && !self.free.is_empty() {
+                progress.pacing.as_ref().map_or(now, |pacing| pacing.next)
+            } else {
+                self.next_report
+            };
             self.slots
                 .iter()
                 .flatten()
@@ -132,6 +166,7 @@ impl Inventory {
                 .min()
                 .unwrap_or(self.next_report)
                 .min(self.next_report)
+                .min(next_attempt)
                 .saturating_duration_since(now)
         } else {
             Duration::ZERO
@@ -151,11 +186,11 @@ impl Inventory {
             let Some(connection) = &self.slots[index] else {
                 continue;
             };
-            let address = connection.address;
+            let attempt = connection.attempt;
             match connection.outcome() {
                 Ok(None) => continue,
-                Ok(Some(outcome)) => record(progress, address, Ok(outcome))?,
-                Err(error) => record(progress, address, classify_error(error))?,
+                Ok(Some(outcome)) => record(progress, &mut self.retries, attempt, Ok(outcome))?,
+                Err(error) => record(progress, &mut self.retries, attempt, Err(error))?,
             }
             self.slots[index] = None;
             self.free.push(index);
@@ -165,36 +200,63 @@ impl Inventory {
             if let Some(connection) = slot
                 && now >= connection.deadline
             {
-                progress.record(
-                    connection.address,
-                    Protocol::Tcp,
-                    (PortState::Inconclusive, "connection timed out"),
-                );
+                record(
+                    progress,
+                    &mut self.retries,
+                    connection.attempt,
+                    Ok((PortState::Inconclusive, "connection timed out")),
+                )?;
                 *slot = None;
                 self.free.push(index);
             }
         }
-        Ok(self.endpoints.is_empty() && self.free.len() == self.slots.len())
+        Ok(!self.has_endpoints() && self.free.len() == self.slots.len())
+    }
+
+    fn has_endpoints(&self) -> bool {
+        !self.endpoints.is_empty() || !self.retries.is_empty()
     }
 }
 
 fn record(
     progress: &mut Discovery,
-    address: SocketAddr,
+    retries: &mut Vec<Attempt>,
+    mut attempt: Attempt,
     result: io::Result<Outcome>,
 ) -> Result<(), String> {
+    let address = attempt.address;
+    let result = match result {
+        Err(error) if error.kind() == ErrorKind::TimedOut => {
+            Ok((PortState::Inconclusive, "connection timed out"))
+        }
+        Err(error) => classify_error(error),
+        outcome => outcome,
+    };
     let outcome = result.map_err(|error| format!("tcp probe for {address} failed: {error}"))?;
-    progress.record(address, Protocol::Tcp, outcome);
+    if attempt.retries_left > 0 && outcome == (PortState::Inconclusive, "connection timed out") {
+        attempt.retries_left -= 1;
+        retries.push(attempt);
+    } else {
+        progress.record(address, Protocol::Tcp, outcome, None);
+    }
     Ok(())
 }
 
-fn connect(registry: &Registry, slot: usize, address: SocketAddr) -> io::Result<Connection> {
-    let deadline = Instant::now() + DEADLINE;
+fn connect(
+    registry: &Registry,
+    slot: usize,
+    attempt: Attempt,
+    timeout: Duration,
+) -> io::Result<Connection> {
+    let deadline = Instant::now().checked_add(timeout).ok_or_else(|| {
+        io::Error::new(ErrorKind::InvalidInput, "TCP timeout overflows the clock")
+    })?;
+    let address = attempt.address;
     let mut stream = retry_connect(address, TcpStream::connect(address))?;
     registry.register(&mut stream, Token(slot), Interest::WRITABLE)?;
     Ok(Connection {
         stream,
-        address,
+        attempt,
         deadline,
     })
 }
@@ -217,7 +279,7 @@ impl Connection {
             return Err(error);
         }
         match self.stream.peer_addr() {
-            Ok(_) if self.stream.local_addr()? == self.address => {
+            Ok(_) if self.stream.local_addr()? == self.attempt.address => {
                 Ok(Some((PortState::Inconclusive, "TCP self-connection")))
             }
             Ok(_) => Ok(Some((PortState::Open, "connected"))),

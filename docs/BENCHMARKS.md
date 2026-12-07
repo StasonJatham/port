@@ -106,6 +106,17 @@ These runs measured the route from the same Mac to an anonymous public IPv4 endp
 
 The 4,096-port findings matched in all three pairs. Full-range findings matched in two of three pairs. A separate full-range diagnostic classified 61 ports as closed and 65,474 as inconclusive after their deadlines expired. Both full-range wall times were close to the roughly 64 seconds required for 128 waves of 500 ms timeouts.
 
+## UDP loopback comparison
+
+Seven alternating pairs compared `port` and RustScan 2.4.1 on the same macOS ARM host. A fixture bound 128 UDP ports on loopback. Four returned a datagram and 124 stayed silent. Both scanners used 64 in-flight probes, a 300 ms deadline, and one attempt per port. All 14 runs reported exactly the four responding ports, and `port` recorded complete coverage.
+
+| Scanner | Median wall | p95 wall | Median CPU | Median peak RSS |
+| --- | ---: | ---: | ---: | ---: |
+| `port` | 0.618 s | 0.852 s | 0.0137 s | 2.97 MiB |
+| RustScan | 0.620 s | 0.622 s | 0.0143 s | 6.84 MiB |
+
+Two waves of silent probes account for about 600 ms of each run. With seven samples, p95 is the slowest observed run. Nmap's UDP scan required elevated privileges on this host.
+
 ## Reproduce locally
 
 Start the four loopback listeners and run the standalone executables with their working directories free of scan configuration overrides. The Naabu run used an empty YAML configuration file. Rotate the command order between rounds and compare the reported open ports to the independent reference.

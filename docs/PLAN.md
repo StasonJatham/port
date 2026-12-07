@@ -34,12 +34,13 @@ Emit confirmed discoveries as they arrive. Enrich them with a separate bounded b
 
 | Flag or capability | Planned behavior |
 | --- | --- |
-| `-p`, `-p-`, `--exclude-ports` | Numeric ports and ranges, including open-ended ranges and `T:` / `U:` selectors. `-p-` covers 1–65,535. Port 0, service globs, and named ranges produce explicit diagnostics in the first release. |
+| `-p`, `-p-`, `--exclude-ports` | Numeric ports, common service names, ranges, and `T:` / `U:` selectors. `-p-` covers 1–65,535. Service-name globs remain outside the supported subset. |
 | `-sT`, `-sU` | TCP connect and UDP. TCP is the default when no scan type is given. Use both flags to scan both transports. |
 | `-n`, `-6`, `-Pn`, `--open` | Skip reverse DNS, select IPv6, accept explicit targets without host discovery, and show confirmed open ports only, respectively. |
-| `-sV` | Opt into read-only service identification including protocol greetings, HTTP response headers, TLS certificate metadata, and version evidence supported by a response. |
-| `-sC`, `--script <name>` | Run an independently authored default inventory check set or select named checks from the same registry. This differs from Nmap's NSE selection and execution semantics. |
-| `-O`, `-A` | Recognize the flags and return an explicit unsupported diagnostic. Nmap's `-A` includes OS detection, versions, default scripts, and traceroute. Provide `--details` for `port`'s version detection and inventory checks. |
+| `-sV` | Opt into read-only TCP identification and protocol-aware DNS and NTP probes on UDP ports 53 and 123. Service and version labels come from observed responses where available. |
+| `-sC`, `--script <name>` | Select built-in read-only checks. `default` and `safe` select the default set. |
+| `-O`, `--traceroute`, `-A` | Report OS hints from observed service data, run a bounded numeric route trace using the system utility, or run both alongside version and default checks. |
+| `--tcp-timeout`, `--udp-timeout`, `--max-retries`, `--max-rate` | Set per-attempt discovery deadlines, retry timed-out probes, and pace TCP and UDP discovery with one shared rate limit. Coverage still counts each endpoint once. |
 | `-oN <file>`, `-oJ <file>`, `--json` | Write native text or JSON report files, or JSON to stdout. `-oJ` is specific to `port`. |
 
 Use an independently authored common-port list as the default. Keep the list documented and repeatable. Keep output to native text and JSON. [Nmap port syntax](https://nmap.org/book/man-port-specification.html), [version detection](https://nmap.org/book/man-version-detection.html), [script semantics](https://nmap.org/book/man-nse.html), [OS detection](https://nmap.org/book/man-os-detection.html), [`-A` behavior](https://nmap.org/book/man-misc-options.html)
@@ -47,6 +48,19 @@ Use an independently authored common-port list as the default. Keep the list doc
 ### Nmap fingerprint data
 
 Nmap service fingerprints (`nmap-service-probes`) and network-stack OS fingerprints (`nmap-os-db`) are separate datasets with separate matching behavior. Nmap's license explicitly addresses reading or including its data and purpose-built execution and parsing. Review permissions for the exact revision and proposed use before integrating either dataset or an Nmap adapter. If service rule use is approved, establish a documented supported subset against independently authored fixtures and validate individual probes against the read-only inventory scope. Record unsupported directives, rule versions, and match differences before claiming compatibility. [Nmap Public Source License](https://nmap.org/npsl/npsl-annotated.html), [service probe format](https://nmap.org/book/vscan-fileformat.html)
+
+### Service match rules
+
+The CLI accepts separately maintained, independently licensed match files with `--service-matches <file>`. Rules apply to complete passive TCP greeting lines. A hard match provides observed service metadata and a soft match is a hint when built-in detection has no result. The API accepts the built-in checks through its existing flag tokens.
+
+```text
+match example m|^Example/([0-9.]+)| p/Example/ v/$1/
+softmatch example m|^Example|
+```
+
+The file uses Rust byte regexes with optional `i` and `s` flags. The optional `p` and `v` fields expand numbered captures into product and version fields. This is a match-only subset. The input file cannot supply network payloads or run code.
+
+Keep the file outside the repository and update it from its licensed source. Each CLI invocation reads the current file, so updates take effect on the next scan. Build and packaging remain independent of rule downloads. Built-in checks are maintained with the application.
 
 ## Delivery milestones
 
@@ -84,4 +98,4 @@ Nmap service fingerprints (`nmap-service-probes`) and network-stack OS fingerpri
 - [ ] Compare discovery to RustScan, Naabu, Nmap, and Masscan on the same fixtures, recording each tool's version, scan method, timeout, and coverage. Report time to first open port, time to all known open ports, total time, CPU time, and peak RSS. Measure service enrichment and interactive rendering separately.
 - [ ] Require zero missed known listeners and zero falsely confirmed open ports in the reference fixtures before comparing timings. Treat Masscan as the single-target TCP discovery speed reference. Publish performance claims only for measured results with comparable coverage and clearly stated test conditions.
 
-The [benchmark report](BENCHMARKS.md) records the macOS loopback and routed TCP comparisons. Comparative UDP benchmarks, a live Masscan run, and native Windows and Linux runtime tests remain open.
+The [benchmark report](BENCHMARKS.md) records the macOS loopback and routed comparisons. A live Masscan run requires packet-capture access. Native Windows and Linux runtime tests remain open.

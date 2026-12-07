@@ -96,6 +96,37 @@ pub struct ReportError {
 }
 
 #[derive(Clone, Debug, Serialize)]
+pub struct HostDiagnostic {
+    pub address: IpAddr,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub os: Option<OsHint>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub route: Option<TraceRoute>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct OsHint {
+    pub family: String,
+    pub evidence: String,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct TraceRoute {
+    pub hops: Vec<TraceHop>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub notice: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct TraceHop {
+    pub number: u8,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub address: Option<IpAddr>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rtt_ms: Option<f64>,
+}
+
+#[derive(Clone, Debug, Serialize)]
 pub struct ScanReport {
     pub schema_version: u8,
     pub target: String,
@@ -104,6 +135,8 @@ pub struct ScanReport {
     pub elapsed_ms: u64,
     pub coverage: Coverage,
     pub findings: Vec<Finding>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub host_diagnostics: Vec<HostDiagnostic>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<ReportError>,
 }
@@ -122,6 +155,7 @@ impl ScanReport {
                 ..Coverage::default()
             },
             findings: Vec::new(),
+            host_diagnostics: Vec::new(),
             error: None,
         }
     }
@@ -194,6 +228,34 @@ impl ScanReport {
                 row.address.to_string(),
                 row.state.label()
             )?;
+        }
+        for diagnostic in &self.host_diagnostics {
+            if let Some(os) = &diagnostic.os {
+                writeln!(
+                    out,
+                    "OS hint for {}  {} ({})",
+                    diagnostic.address,
+                    display_safe(&os.family),
+                    display_safe(&os.evidence),
+                )?;
+            }
+            if let Some(route) = &diagnostic.route {
+                writeln!(out, "Trace to {}", diagnostic.address)?;
+                for hop in &route.hops {
+                    if let Some(address) = hop.address {
+                        write!(out, "  {:>2}  {address}", hop.number)?;
+                        if let Some(rtt) = hop.rtt_ms {
+                            write!(out, "  {rtt:.3} ms")?;
+                        }
+                        writeln!(out)?;
+                    } else {
+                        writeln!(out, "  {:>2}  *", hop.number)?;
+                    }
+                }
+                if let Some(notice) = &route.notice {
+                    writeln!(out, "  {}", display_safe(notice))?;
+                }
+            }
         }
         writeln!(
             out,

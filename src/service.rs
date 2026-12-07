@@ -1,5 +1,6 @@
 use crate::options::Check;
 use crate::report::{Confidence, Service};
+use crate::service_rules::RuleSet;
 use sha2::{Digest, Sha256};
 use std::io;
 use std::net::{IpAddr, SocketAddr};
@@ -12,6 +13,11 @@ use tokio::net::TcpStream;
 use tokio::time::timeout;
 use tokio_native_tls::{TlsConnector, TlsStream, native_tls};
 
+mod tcp;
+mod udp;
+
+pub(crate) use udp::{probe_udp, supports_udp_probe};
+
 const SERVICE_DEADLINE: Duration = Duration::from_secs(2);
 const GREETING_WAIT: Duration = Duration::from_millis(150);
 const GREETING_BYTES: u64 = 512;
@@ -22,6 +28,7 @@ pub(crate) async fn identify(
     host: &str,
     version: bool,
     checks: &[Check],
+    rules: Option<&RuleSet>,
 ) -> io::Result<Option<Service>> {
     let headers = version || checks.contains(&Check::HttpHeaders);
     let greetings = version || checks.contains(&Check::SshGreeting);
@@ -47,23 +54,35 @@ pub(crate) async fn identify(
             return Ok(None);
         };
         let mut stream = BufReader::new(stream);
+        if version && tcp::has_check(address.port()) {
+            return Ok(tcp::identify(stream, address.port()).await.ok().flatten());
+        }
+        let mut hint = None;
         if greetings {
             let mut line = Vec::new();
             let mut limited = (&mut stream).take(GREETING_BYTES);
             let _ = timeout(GREETING_WAIT, limited.read_until(b'\n', &mut line)).await;
-            if line.ends_with(b"\n")
-                && let Some(service) = parse_greeting(&line, version)
-            {
-                return Ok(Some(service));
+            if line.ends_with(b"\n") {
+                hint = rules.and_then(|rules| rules.identify_tcp(&line));
+                if hint
+                    .as_ref()
+                    .is_some_and(|service| service.confidence == Confidence::Observed)
+                {
+                    return Ok(hint);
+                }
+                if let Some(service) = parse_greeting(&line, version) {
+                    return Ok(Some(service));
+                }
             }
         }
         if http {
             return Ok(read_http(stream, address, &host, "http")
                 .await
                 .ok()
-                .flatten());
+                .flatten()
+                .or(hint));
         }
-        Ok(None)
+        Ok(hint)
     })
     .await
     .unwrap_or(Ok(None))
@@ -129,10 +148,16 @@ fn clean(bytes: &[u8]) -> String {
 }
 
 fn parse_greeting(line: &[u8], version_scan: bool) -> Option<Service> {
+    let ssh_banner = line.starts_with(b"SSH-");
+    let mail_or_file = line.starts_with(b"220 ") || line.starts_with(b"220-");
+    if version_scan && let Some(service) = tcp::parse_banner(line) {
+        return Some(service);
+    }
     let line = clean(line);
-    if let Some((protocol, software)) = line
-        .strip_prefix("SSH-")
-        .and_then(|line| line.split_once('-'))
+    if ssh_banner
+        && let Some((protocol, software)) = line
+            .strip_prefix("SSH-")
+            .and_then(|line| line.split_once('-'))
     {
         let software = software.split_whitespace().next()?;
         if matches!(protocol, "2.0" | "1.99" | "1.5") {
@@ -141,19 +166,8 @@ fn parse_greeting(line: &[u8], version_scan: bool) -> Option<Service> {
             return Some(service);
         }
     }
-    if version_scan && (line.starts_with("220 ") || line.starts_with("220-")) {
-        let name = line
-            .split(|c: char| !c.is_ascii_alphanumeric())
-            .find_map(|token| {
-                if token.eq_ignore_ascii_case("smtp") || token.eq_ignore_ascii_case("esmtp") {
-                    Some("smtp")
-                } else if token.eq_ignore_ascii_case("ftp") {
-                    Some("ftp")
-                } else {
-                    None
-                }
-            })?;
-        return Some(observed(name, line));
+    if version_scan && mail_or_file {
+        return tcp::mail_banner(line);
     }
     None
 }

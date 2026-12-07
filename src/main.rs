@@ -14,14 +14,22 @@ Usage:
   port serve --allow <ip> [--allow <ip> ...] [--bind <loopback:port>]
 
 Scan options:
-  -p <ports>, -p-             Numeric ports, ranges, or all ports
+  -p <ports>, -p-             Numeric or named ports, ranges, or all ports
   --exclude-ports <ports>     Omit these ports
   -sT / -sU                   TCP connect / UDP discovery (TCP by default)
   -6                          Use IPv6
   -sV                         Identify services and versions
+  --service-matches <file>    Load passive TCP banner match rules
   -sC                         Run default read-only inventory checks
-  --script <names>            Select http-headers or ssh-greeting
+  --script <names>            Select built-in read-only inventory checks
+  -O                          Report OS hints from observed service evidence
+  --traceroute                Trace the route to the resolved target
+  -A                          Combine service checks, OS hints, and traceroute
   --details                   Identify services and run default checks
+  --tcp-timeout <duration>    TCP deadline per attempt
+  --udp-timeout <duration>    UDP deadline per attempt
+  --max-retries <count>       Retry timed-out discovery probes
+  --max-rate <probes/s>       Limit discovery starts per second
   --open                      Include only confirmed open ports
   --plain                     Disable the live terminal view
   --json                      Print a JSON report to stdout
@@ -115,12 +123,13 @@ async fn scan_command(args: &[OsString]) -> io::Result<ExitCode> {
             .json_file
             .as_ref()
             .is_some_and(|p| p.as_os_str() == "-");
-    let request = scan::resolve(
-        &command.target,
-        options::Options::parse(&command.flags).map_err(invalid)?,
-    )
-    .await
-    .map_err(invalid)?;
+    let mut options = options::Options::parse(&command.flags).map_err(invalid)?;
+    if let Some(path) = command.service_matches.as_deref() {
+        options.load_service_matches(path)?;
+    }
+    let request = scan::resolve(&command.target, options)
+        .await
+        .map_err(invalid)?;
     let state = Arc::new(Mutex::new(ScanReport::new(&request)));
     let cancel = CancellationToken::new();
     let sigint = tokio::spawn({
@@ -180,6 +189,7 @@ struct ScanCommand {
     json: bool,
     text_file: Option<PathBuf>,
     json_file: Option<PathBuf>,
+    service_matches: Option<PathBuf>,
 }
 
 impl ScanCommand {
@@ -191,6 +201,7 @@ impl ScanCommand {
             json: false,
             text_file: None,
             json_file: None,
+            service_matches: None,
         };
         let mut args = args.iter();
         while let Some(arg) = args.next() {
@@ -198,14 +209,14 @@ impl ScanCommand {
             match arg {
                 "--json" => command.json = true,
                 "--plain" => command.plain = true,
-                "-oN" | "-oJ" => {
+                "-oN" | "-oJ" | "--service-matches" => {
                     let path = args
                         .next()
                         .ok_or_else(|| invalid(format!("{arg} needs a path")))?;
-                    let slot = if arg == "-oJ" {
-                        &mut command.json_file
-                    } else {
-                        &mut command.text_file
+                    let slot = match arg {
+                        "-oJ" => &mut command.json_file,
+                        "--service-matches" => &mut command.service_matches,
+                        _ => &mut command.text_file,
                     };
                     if slot.is_some() {
                         return Err(invalid(format!("{arg} can only be specified once")));

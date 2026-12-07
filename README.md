@@ -4,6 +4,8 @@
 
 `port` is a Rust TCP and UDP port scanner for authorized inventory of a single host. Run it unprivileged from the terminal or through a loopback HTTP API.
 
+Scan only systems you own or have explicit permission to test.
+
 ## Run
 
 ```sh
@@ -11,13 +13,20 @@ cargo build --release --locked
 target/release/port -sT -p- --open 127.0.0.1
 target/release/port -sT -sU -p T:8080,U:53 --json 127.0.0.1
 target/release/port -sV -sC -p 8080,8443 -oJ inventory.json 127.0.0.1
+target/release/port -A -p http,https --tcp-timeout 750ms --max-rate 100 127.0.0.1
 ```
 
 With no port list, TCP checks 34 common ports and UDP checks 12 common ports. `-p-` selects 1 through 65,535 for each chosen protocol. `-oN` writes native text and `-oJ` writes JSON. Native text omits closed ports from the table. Use `--open` to limit either format to confirmed open ports.
 
 Interactive scans show the pixel-art logo. Longer scans open a live dashboard with coverage, elapsed time, probe counts, and recent findings. The layout adapts when you resize the terminal. At completion, the full report prints in normal terminal scrollback. Use `--plain` for plain text or set `NO_COLOR` for a monochrome dashboard.
 
-`-sV` identifies recognized service greetings, HTTP response headers on conventional ports, and TLS peer fingerprints. `-sC` enables the read-only `http-headers` and `ssh-greeting` checks. Select either check with `--script`. `--details` combines identification and the default checks. Nmap's `-A` and `-O` return an unsupported diagnostic.
+`-sV` identifies SSH, SMTP, FTP, and VNC greetings, HTTP response headers and TLS peer fingerprints on selected ports, and supported MySQL, MariaDB, Redis, and Memcached services. For UDP it uses protocol-aware DNS and NTP probes on their standard ports. `-sC`, `--script default`, and `--script safe` select the built-in read-only `http-headers` and `ssh-greeting` checks. Use `--details` to combine identification and the default checks.
+
+`-O` reports OS hints inferred from service evidence. `--traceroute` uses the operating system's route utility when available. `-A` combines these diagnostics with service identification and the default read-only checks.
+
+Use `--tcp-timeout` and `--udp-timeout` to set the deadline per attempt. Values default to milliseconds and accept the suffixes `ms`, `s`, and `m`. `--max-retries` retries timed-out discovery probes. `--max-rate` limits discovery starts per second across TCP and UDP. The default deadlines remain 500 ms for TCP and 300 ms for UDP.
+
+The CLI option `--service-matches <file>` loads independently maintained passive TCP greeting rules using `match` and `softmatch` lines. It reads the file on each invocation, so an update takes effect on the next scan without a rebuild. [Match-rule syntax and update workflow](docs/PLAN.md#service-match-rules)
 
 UDP reports a nonempty reply as open and a connection refusal as closed when the OS delivers it. Silence and empty replies are reported as `open|filtered`. The latter also avoids counting the scanner's own empty datagrams on loopback.
 
@@ -42,7 +51,7 @@ Poll `GET /v1/scans/{id}` for status, coverage, and current findings. Use `DELET
 
 ## Benchmarks
 
-These are TCP connect scans on an Apple M4 with macOS 27.2.1. Values are medians. Wall time includes process startup and output formatting. [Methodology and reproduction commands](docs/BENCHMARKS.md)
+These benchmarks ran on an Apple M4 with macOS 27.2.1. Values are medians. Wall time includes process startup and output formatting. [Methodology and reproduction commands](docs/BENCHMARKS.md)
 
 ### Current full-range loopback
 
@@ -81,16 +90,23 @@ Three paired runs per workload used the same anonymous IPv4 endpoint, a 500 ms d
 | 65,535 | `port` | 64.254 s | 3.790 s | 2.86 MiB |
 | 65,535 | RustScan 2.4.1 | 64.339 s | 3.536 s | 4.73 MiB |
 
+### UDP loopback comparison
+
+Both scanners found the same four responders in seven paired scans across 128 UDP ports. [UDP methodology and tail latency](docs/BENCHMARKS.md#udp-loopback-comparison)
+
+| Scanner | Wall time | CPU time | Peak RSS |
+| --- | ---: | ---: | ---: |
+| `port` | 0.618 s | 0.0137 s | 2.97 MiB |
+| RustScan 2.4.1 | 0.620 s | 0.0143 s | 6.84 MiB |
+
 ## What’s still missing
 
 | Area | Remaining work |
 | --- | --- |
-| TCP service fingerprinting | Broader service identification and compatibility with Nmap's service fingerprint rules. The current checks cover recognized greetings, HTTP headers on selected ports, and TLS fingerprints. |
-| UDP service identification | Protocol-aware UDP probes and version detection. UDP discovery currently sends empty datagrams and uses port-based service hints. |
-| Script compatibility | Nmap NSE compatibility. `-sC` and `--script` select the built-in `http-headers` and `ssh-greeting` checks. |
-| Nmap flags | OS fingerprinting (`-O`), traceroute, full `-A` behavior, and named port selections such as `-p http`. |
-| Scan controls | User-configurable deadlines, retry counts, and rate limits. |
-| Validation | Live Masscan and comparative UDP benchmarks, plus runtime testing on Windows and Linux. |
+| Service fingerprinting | Full Nmap probe database and rule compatibility. Passive match rules and the built-in probes cover a subset of services. |
+| Script compatibility | Full NSE script execution is outside the read-only inventory scope. The supported selectors run built-in checks. |
+| OS detection | Native TCP/IP stack fingerprints and Nmap's OS database. The current diagnostics report service-derived OS hints. |
+| Validation | Live Masscan measurements and runtime testing on Windows and Linux. |
 
 The current scope is unprivileged discovery of one target per scan, with text and JSON output. The loopback API runs one active job at a time and retains completed results in memory for up to 60 seconds. [Project plan and compatibility details](docs/PLAN.md)
 

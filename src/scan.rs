@@ -1,5 +1,5 @@
 use crate::options::Options;
-use crate::report::{Finding, PortState, Protocol, ScanReport, hint};
+use crate::report::{Finding, PortState, Protocol, ScanReport, Service, hint};
 use crate::service;
 use futures_util::{StreamExt, stream};
 use std::io;
@@ -8,12 +8,11 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::net::{UdpSocket, lookup_host};
-use tokio::time::{interval, timeout};
+use tokio::time::{interval, sleep_until, timeout};
 use tokio_util::sync::CancellationToken;
 
 mod tcp;
 
-const UDP_DEADLINE: Duration = Duration::from_millis(300);
 const REPORT_INTERVAL: Duration = Duration::from_millis(75);
 
 pub use crate::request::ScanRequest;
@@ -100,6 +99,9 @@ pub async fn run_with_closed(
         {
             enrich(&request, &state, &cancel, start, budget).await?;
         }
+        if !cancel.is_cancelled() && (request.options.os || request.options.traceroute) {
+            crate::diagnostics::collect(&request, &state, &cancel).await;
+        }
         Ok(())
     }
     .await;
@@ -123,6 +125,10 @@ async fn discover(
         pending: Vec::with_capacity(64),
         attempted: 0,
         completed: 0,
+        pacing: request.options.max_rate.map(|rate| Pacer {
+            next: start,
+            spacing: Duration::from_nanos(1_000_000_000_u64.div_ceil(u64::from(rate.get()))),
+        }),
     };
     if !request.options.tcp.is_empty() && !cancel.is_cancelled() {
         progress = tcp::discover(Arc::clone(request), progress, cancel, budget).await?;
@@ -133,6 +139,8 @@ async fn discover(
 
     let attempted = AtomicUsize::new(progress.attempted);
     let ports = &request.options.udp;
+    let options = &request.options;
+    let pacing = progress.pacing.take().map(tokio::sync::Mutex::new);
     let endpoints = (0..request.addresses.len() * ports.len()).map(|index| {
         SocketAddr::new(
             request.addresses[index / ports.len()],
@@ -143,14 +151,12 @@ async fn discover(
         stream::iter(endpoints)
             .map(|address| {
                 let attempted = &attempted;
+                let pacing = pacing.as_ref();
                 async move {
-                    attempted.fetch_add(1, Ordering::Relaxed);
-                    let result = match timeout(UDP_DEADLINE, udp_response(address)).await {
-                        Ok(Ok(())) => Ok((PortState::Open, "datagram received")),
-                        Ok(Err(err)) => classify_error(err),
-                        Err(_) => Ok((PortState::OpenFiltered, "no matching reply")),
-                    };
-                    (address, result)
+                    (
+                        address,
+                        udp_probe(address, options, attempted, pacing).await,
+                    )
                 }
             })
             .buffer_unordered(budget.min(64)),
@@ -172,7 +178,7 @@ async fn discover(
         };
         progress.attempted = attempted.load(Ordering::Relaxed);
         match outcome {
-            Ok(outcome) => progress.record(address, Protocol::Udp, outcome),
+            Ok((outcome, service)) => progress.record(address, Protocol::Udp, outcome, service),
             Err(err) => {
                 progress.publish();
                 return Err(format!("udp probe for {address} failed: {err}"));
@@ -186,6 +192,11 @@ async fn discover(
 
 type Outcome = (PortState, &'static str);
 
+struct Pacer {
+    next: Instant,
+    spacing: Duration,
+}
+
 struct Discovery {
     state: Arc<Mutex<ScanReport>>,
     start: Instant,
@@ -194,10 +205,17 @@ struct Discovery {
     pending: Vec<Finding>,
     attempted: usize,
     completed: usize,
+    pacing: Option<Pacer>,
 }
 
 impl Discovery {
-    fn record(&mut self, address: SocketAddr, protocol: Protocol, (state, reason): Outcome) {
+    fn record(
+        &mut self,
+        address: SocketAddr,
+        protocol: Protocol,
+        (state, reason): Outcome,
+        identified: Option<Service>,
+    ) {
         self.completed += 1;
         let open = state == PortState::Open;
         if open || (!self.open_only && (self.keep_closed || state != PortState::Closed)) {
@@ -207,11 +225,9 @@ impl Discovery {
                 port: address.port(),
                 state,
                 reason,
-                service: if open {
-                    hint(protocol, address.port())
-                } else {
-                    None
-                },
+                service: open
+                    .then(|| identified.or_else(|| hint(protocol, address.port())))
+                    .flatten(),
             });
         }
         if open || self.pending.len() >= 64 {
@@ -242,7 +258,53 @@ fn classify_error(result: io::Error) -> io::Result<Outcome> {
     }
 }
 
-async fn udp_response(address: SocketAddr) -> io::Result<()> {
+async fn udp_probe(
+    address: SocketAddr,
+    options: &Options,
+    attempted: &AtomicUsize,
+    pacing: Option<&tokio::sync::Mutex<Pacer>>,
+) -> io::Result<(Outcome, Option<Service>)> {
+    let mut retries = options.max_retries;
+    loop {
+        if let Some(pacing) = pacing {
+            let mut pacing = pacing.lock().await;
+            if pacing.next > Instant::now() {
+                sleep_until(pacing.next.into()).await;
+            }
+            pacing.next = Instant::now() + pacing.spacing;
+        }
+        if retries == options.max_retries {
+            attempted.fetch_add(1, Ordering::Relaxed);
+        }
+        match timeout(options.udp_timeout, udp_response(address, options.version)).await {
+            Ok(Ok(service)) => {
+                let reason = if service.is_some() {
+                    "protocol reply received"
+                } else {
+                    "datagram received"
+                };
+                return Ok(((PortState::Open, reason), service));
+            }
+            Ok(Err(error)) if retries > 0 && error.kind() == io::ErrorKind::TimedOut => {}
+            Ok(Err(error)) => {
+                return classify_error(udp_error(error)).map(|outcome| (outcome, None));
+            }
+            Err(_) if retries > 0 => {}
+            Err(_) => return Ok(((PortState::OpenFiltered, "no matching reply"), None)),
+        }
+        retries -= 1;
+    }
+}
+
+fn udp_error(error: io::Error) -> io::Error {
+    #[cfg(windows)]
+    if error.raw_os_error() == Some(windows_sys::Win32::Networking::WinSock::WSAECONNRESET) {
+        return io::ErrorKind::ConnectionRefused.into();
+    }
+    error
+}
+
+async fn udp_response(address: SocketAddr, version: bool) -> io::Result<Option<Service>> {
     let source = if address.is_ipv6() {
         IpAddr::V6(Ipv6Addr::UNSPECIFIED)
     } else {
@@ -250,22 +312,22 @@ async fn udp_response(address: SocketAddr) -> io::Result<()> {
     };
     let socket = UdpSocket::bind(SocketAddr::new(source, 0)).await?;
     socket.connect(address).await?;
+    if version && service::supports_udp_probe(address.port()) {
+        return service::probe_udp(&socket, address.port()).await.map(Some);
+    }
     socket.send(&[]).await?;
     let mut response = [0; 1];
     loop {
         match socket.recv(&mut response).await {
             Ok(0) => {}
-            Ok(_) => return Ok(()),
+            Ok(_) => return Ok(None),
             #[cfg(windows)]
-            Err(err) => {
-                use windows_sys::Win32::Networking::WinSock::{WSAECONNRESET, WSAEMSGSIZE};
-                return match err.raw_os_error() {
-                    Some(WSAEMSGSIZE) => Ok(()),
-                    Some(WSAECONNRESET) => Err(io::ErrorKind::ConnectionRefused.into()),
-                    _ => Err(err),
-                };
+            Err(err)
+                if err.raw_os_error()
+                    == Some(windows_sys::Win32::Networking::WinSock::WSAEMSGSIZE) =>
+            {
+                return Ok(None);
             }
-            #[cfg(not(windows))]
             Err(err) => return Err(err),
         }
     }
@@ -299,6 +361,7 @@ async fn enrich(
                         &request.target,
                         request.options.version,
                         &request.options.checks,
+                        request.options.service_rules.as_deref(),
                     )
                     .await,
                 )
@@ -412,5 +475,81 @@ mod tests {
             ),
             (Status::Cancelled, 0, 65535)
         );
+    }
+
+    #[tokio::test]
+    async fn udp_retries_respect_pacing_and_count_one_endpoint() {
+        let listener = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port().to_string();
+        let responder = tokio::spawn(async move {
+            listener.recv_from(&mut [0]).await.unwrap();
+            let first = Instant::now();
+            let (_, sender) = listener.recv_from(&mut [0]).await.unwrap();
+            let separation = first.elapsed();
+            listener.send_to(b"fixture", sender).await.unwrap();
+            separation
+        });
+        let request = resolve(
+            "127.0.0.1",
+            Options::parse(&[
+                "-sU".into(),
+                "-p".into(),
+                port,
+                "--udp-timeout=40ms".into(),
+                "--max-retries=1".into(),
+                "--max-rate=10".into(),
+            ])
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+        let report = Arc::new(Mutex::new(ScanReport::new(&request)));
+        run(request, Arc::clone(&report), CancellationToken::new()).await;
+        let spacing = timeout(Duration::from_secs(1), responder)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(spacing >= Duration::from_millis(75));
+        let report = report.lock().unwrap();
+        assert_eq!(report.status, Status::Completed);
+        assert_eq!(report.coverage.attempted, 1);
+        assert_eq!(report.coverage.completed, 1);
+        assert_eq!(report.findings[0].state, PortState::Open);
+    }
+
+    #[tokio::test]
+    async fn tcp_pacing_continues_after_inline_discovery() {
+        let a = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let b = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let a_port = a.local_addr().unwrap().port();
+        let b_port = b.local_addr().unwrap().port();
+        let (first, second) = if a_port < b_port { (a, b) } else { (b, a) };
+        let request = resolve(
+            "127.0.0.1",
+            Options::parse(&[
+                "-p".into(),
+                format!("{a_port},{b_port}"),
+                "--max-rate=10".into(),
+            ])
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+        let report = Arc::new(Mutex::new(ScanReport::new(&request)));
+        let scan = tokio::spawn(run(request, Arc::clone(&report), CancellationToken::new()));
+        let (_, spacing) = timeout(Duration::from_secs(2), async {
+            tokio::join!(scan, async {
+                first.accept().await.unwrap();
+                let first = Instant::now();
+                second.accept().await.unwrap();
+                first.elapsed()
+            })
+        })
+        .await
+        .unwrap();
+        assert!(spacing >= Duration::from_millis(75));
+        let report = report.lock().unwrap();
+        assert_eq!(report.status, Status::Completed);
+        assert_eq!(report.coverage.completed, 2);
     }
 }

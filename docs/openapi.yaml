@@ -156,9 +156,12 @@ components:
             type: string
           default: []
           description: |
-            Individual CLI tokens. Supported scan options are `-p`, `-p-`,
+            Individual CLI tokens. Supported scan options include `-p`, `-p-`,
             `--exclude-ports`, `-sT`, `-sU`, `-6`, `-sV`, `-sC`,
-            `--script` for named inventory checks, `--details`, and `--open`.
+            `--script` for built-in inventory checks, `--details`, and `--open`.
+            `--tcp-timeout`, `--udp-timeout`, `--max-retries`, and `--max-rate`
+            control discovery. `-O` adds service-derived OS hints, `--traceroute`
+            adds route diagnostics, and `-A` combines these with service checks.
             `-n` and `-Pn` are accepted because reverse DNS and host discovery are already disabled.
             Use a separate array item for values. Omit flags to use scan defaults.
     ScanSnapshot:
@@ -197,8 +200,39 @@ components:
           description: Findings available when this snapshot was taken.
           items:
             $ref: '#/components/schemas/Finding'
+        host_diagnostics:
+          type: array
+          description: Optional OS hints and route diagnostics for the pinned addresses.
+          items:
+            $ref: '#/components/schemas/HostDiagnostic'
         error:
           $ref: '#/components/schemas/Error'
+    HostDiagnostic:
+      type: object
+      required: [address]
+      properties:
+        address: {type: string}
+        os:
+          type: object
+          description: An inference from observed service data, with unknown as the fallback.
+          required: [family, evidence]
+          properties:
+            family: {type: string}
+            evidence: {type: string}
+        route:
+          type: object
+          required: [hops]
+          properties:
+            notice: {type: string}
+            hops:
+              type: array
+              items:
+                type: object
+                required: [number]
+                properties:
+                  number: {type: integer, minimum: 1}
+                  address: {type: string}
+                  rtt_ms: {type: number, minimum: 0}
     Finding:
       type: object
       required: [address, protocol, port, state, reason]

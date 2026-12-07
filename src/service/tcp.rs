@@ -1,0 +1,284 @@
+use super::{GREETING_WAIT, clean, observed};
+use crate::report::Service;
+use std::io;
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::net::TcpStream;
+use tokio::time::timeout;
+
+const REDIS_PING: &[u8] = b"*1\r\n$4\r\nPING\r\n";
+const REDIS_SERVER_INFO: &[u8] = b"*2\r\n$4\r\nINFO\r\n$6\r\nserver\r\n";
+
+pub(super) fn has_check(port: u16) -> bool {
+    matches!(port, 3306 | 3307 | 6379 | 11211)
+}
+
+pub(super) async fn identify(
+    mut stream: BufReader<TcpStream>,
+    port: u16,
+) -> io::Result<Option<Service>> {
+    match port {
+        3306 | 3307 => mysql(&mut stream).await,
+        6379 => redis(&mut stream).await,
+        11211 => memcached(&mut stream).await,
+        _ => Ok(None),
+    }
+}
+
+pub(super) fn parse_banner(line: &[u8]) -> Option<Service> {
+    let version = line.strip_prefix(b"RFB ")?.strip_suffix(b"\n")?;
+    let [major @ .., b'.', a, b, c] = version else {
+        return None;
+    };
+    if major.len() != 3 || !major.iter().chain([a, b, c]).all(u8::is_ascii_digit) {
+        return None;
+    }
+    let major = str::from_utf8(major).ok()?.parse::<u16>().ok()?;
+    let minor = str::from_utf8(&[*a, *b, *c]).ok()?.parse::<u16>().ok()?;
+    let mut service = observed("vnc", format!("RFB protocol {major}.{minor}"));
+    service.version = Some(format!("{major}.{minor}"));
+    Some(service)
+}
+
+fn version(value: &[u8]) -> Option<&str> {
+    if value.len() > 96
+        || !value.first().is_some_and(u8::is_ascii_digit)
+        || !value
+            .iter()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-' | b'+' | b'_'))
+    {
+        return None;
+    }
+    str::from_utf8(value).ok()
+}
+
+pub(super) fn mail_banner(line: String) -> Option<Service> {
+    const PRODUCTS: &[(&str, &str)] = &[
+        ("smtp", "Postfix"),
+        ("smtp", "Exim"),
+        ("smtp", "Sendmail"),
+        ("ftp", "vsFTPd"),
+        ("ftp", "ProFTPD"),
+        ("ftp", "Pure-FTPd"),
+    ];
+    let service = mail_protocol(line.get(4..)?)?;
+    let mut words = line
+        .split_whitespace()
+        .map(|word| word.trim_matches(['(', ')', '[', ']']));
+    let mut product = None;
+    let mut release = None;
+    while let Some(word) = words.next() {
+        if let Some((_, name)) = PRODUCTS
+            .iter()
+            .find(|(protocol, name)| *protocol == service && word.eq_ignore_ascii_case(name))
+        {
+            product = Some((*name).into());
+            release = words
+                .next()
+                .and_then(|next| version(next.as_bytes()))
+                .map(str::to_owned);
+            break;
+        }
+    }
+    let mut service = observed(service, line);
+    service.product = product;
+    service.version = release;
+    Some(service)
+}
+
+fn mail_protocol(line: &str) -> Option<&'static str> {
+    line.split_whitespace()
+        .map(|word| word.trim_matches(['(', ')', '[', ']', ',', ':', '.']))
+        .find_map(|token| {
+            if ["SMTP", "ESMTP", "Postfix", "Exim", "Sendmail"]
+                .iter()
+                .any(|name| token.eq_ignore_ascii_case(name))
+            {
+                Some("smtp")
+            } else if ["FTP", "vsFTPd", "ProFTPD", "Pure-FTPd"]
+                .iter()
+                .any(|name| token.eq_ignore_ascii_case(name))
+            {
+                Some("ftp")
+            } else {
+                None
+            }
+        })
+}
+
+async fn mysql(stream: &mut BufReader<TcpStream>) -> io::Result<Option<Service>> {
+    let mut header = [0; 4];
+    stream.read_exact(&mut header).await?;
+    let size = u32::from_le_bytes([header[0], header[1], header[2], 0]) as usize;
+    if header[3] != 0 || !(17..=512).contains(&size) {
+        return Ok(None);
+    }
+    let mut body = [0; 512];
+    stream.read_exact(&mut body[..size]).await?;
+    Ok(mysql_banner(&body[..size]))
+}
+
+fn mysql_banner(body: &[u8]) -> Option<Service> {
+    let rest = body.strip_prefix(&[10])?;
+    let end = rest.iter().position(|&byte| byte == 0)?;
+    let fields = rest.get(end + 1..)?;
+    if fields.len() < 15 || fields[12] != 0 {
+        return None;
+    }
+    let reported = version(&rest[..end])?;
+    let mut service = observed(
+        "mysql",
+        format!("MySQL protocol 10 greeting, server version {reported}"),
+    );
+    if let Some((release, _)) = reported.split_once("-MariaDB") {
+        service.product = Some("MariaDB".into());
+        service.version = Some(release.strip_prefix("5.5.5-").unwrap_or(release).into());
+    } else {
+        service.version = Some(reported.into());
+    }
+    Some(service)
+}
+
+async fn response_line(stream: &mut BufReader<TcpStream>) -> io::Result<Vec<u8>> {
+    let mut line = Vec::new();
+    stream.take(128).read_until(b'\n', &mut line).await?;
+    Ok(line)
+}
+
+async fn redis(stream: &mut BufReader<TcpStream>) -> io::Result<Option<Service>> {
+    stream.write_all(REDIS_PING).await?;
+    let line = response_line(stream).await?;
+    if line.starts_with(b"-NOAUTH ") && line.ends_with(b"\r\n") {
+        return Ok(Some(observed(
+            "redis",
+            "Redis protocol requires authentication".into(),
+        )));
+    }
+    if line != b"+PONG\r\n" {
+        return Ok(None);
+    }
+
+    let mut service = observed("redis", "Redis protocol PING returned PONG".into());
+    if let Ok(Ok(Some((field, value)))) = timeout(GREETING_WAIT, redis_version(stream)).await {
+        service.evidence = Some(format!("{field}:{value}"));
+        service.version = Some(value);
+        if field == "valkey_version" {
+            service.product = Some("Valkey".into());
+        }
+    }
+    Ok(Some(service))
+}
+
+async fn redis_version(
+    stream: &mut BufReader<TcpStream>,
+) -> io::Result<Option<(&'static str, String)>> {
+    stream.write_all(REDIS_SERVER_INFO).await?;
+    let header = response_line(stream).await?;
+    let size = header
+        .strip_prefix(b"$")
+        .and_then(|header| header.strip_suffix(b"\r\n"))
+        .and_then(|size| str::from_utf8(size).ok())
+        .and_then(|size| size.parse::<usize>().ok())
+        .filter(|&size| size <= 4096);
+    let Some(size) = size else {
+        return Ok(None);
+    };
+    let mut body = vec![0; size + 2];
+    stream.read_exact(&mut body).await?;
+    if !body.ends_with(b"\r\n") {
+        return Ok(None);
+    }
+    for field in ["valkey_version", "redis_version"] {
+        if let Some(value) = body[..size]
+            .split(|&byte| byte == b'\n')
+            .filter_map(|line| line.strip_prefix(field.as_bytes()))
+            .filter_map(|line| line.strip_prefix(b":")?.strip_suffix(b"\r"))
+            .find_map(version)
+        {
+            return Ok(Some((field, value.into())));
+        }
+    }
+    Ok(None)
+}
+
+async fn memcached(stream: &mut BufReader<TcpStream>) -> io::Result<Option<Service>> {
+    stream.write_all(b"version\r\n").await?;
+    let line = response_line(stream).await?;
+    let Some(value) = line
+        .strip_prefix(b"VERSION ")
+        .and_then(|line| line.strip_suffix(b"\r\n"))
+        .and_then(version)
+    else {
+        return Ok(None);
+    };
+    let mut service = observed("memcached", clean(&line));
+    service.version = Some(value.into());
+    Ok(Some(service))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::net::TcpListener;
+
+    #[test]
+    fn greetings_distinguish_protocol_and_product_version() {
+        let vnc = parse_banner(b"RFB 003.008\n").unwrap();
+        assert_eq!(
+            (vnc.name.as_str(), vnc.version.as_deref()),
+            ("vnc", Some("3.8"))
+        );
+        assert!(parse_banner(b"RFB 003.A08\n").is_none());
+        let banner = b"\x0a5.5.5-10.11.6-MariaDB\0\x01\0\0\0abcdefgh\0\0\0";
+        let mysql = mysql_banner(banner).unwrap();
+        assert_eq!(
+            (
+                mysql.name.as_str(),
+                mysql.product.as_deref(),
+                mysql.version.as_deref()
+            ),
+            ("mysql", Some("MariaDB"), Some("10.11.6"))
+        );
+        assert!(mysql_banner(&banner[..banner.len() - 1]).is_none());
+        let service = mail_banner("220 smtp.example ESMTP Postfix".into()).unwrap();
+        assert_eq!(
+            (
+                service.name.as_str(),
+                service.product.as_deref(),
+                service.version.as_deref()
+            ),
+            ("smtp", Some("Postfix"), None)
+        );
+        assert!(mail_banner("220 smtp.example service ready".into()).is_none());
+    }
+
+    #[tokio::test]
+    async fn redis_queries_only_ping_and_server_version() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = async {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut query = vec![0; REDIS_PING.len()];
+            stream.read_exact(&mut query).await.unwrap();
+            assert_eq!(query, REDIS_PING);
+            stream.write_all(b"+PONG\r\n").await.unwrap();
+            query.resize(REDIS_SERVER_INFO.len(), 0);
+            stream.read_exact(&mut query).await.unwrap();
+            assert_eq!(query, REDIS_SERVER_INFO);
+            let body = b"# Server\r\nredis_version:7.2.0\r\n";
+            let header = format!("${}\r\n", body.len());
+            stream.write_all(header.as_bytes()).await.unwrap();
+            stream.write_all(body).await.unwrap();
+            stream.write_all(b"\r\n").await.unwrap();
+        };
+        let client = async {
+            let stream = TcpStream::connect(address).await.unwrap();
+            redis(&mut BufReader::new(stream)).await.unwrap().unwrap()
+        };
+        let ((), service) = timeout(std::time::Duration::from_secs(1), async {
+            tokio::join!(server, client)
+        })
+        .await
+        .unwrap();
+        assert_eq!(service.version.as_deref(), Some("7.2.0"));
+    }
+}
