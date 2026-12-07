@@ -2,12 +2,13 @@ use std::{
     collections::VecDeque,
     io,
     net::{IpAddr, SocketAddr},
-    sync::{Arc, Mutex, MutexGuard, PoisonError},
+    sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError},
     time::{Duration, Instant},
 };
 
 use axum::{
     Json, Router,
+    body::Bytes,
     extract::{DefaultBodyLimit, Path, Request, State, rejection::JsonRejection},
     http::{HeaderValue, StatusCode, header, uri::Authority},
     middleware::{self, Next},
@@ -39,9 +40,9 @@ struct Submission {
 }
 
 #[derive(Serialize)]
-struct Snapshot {
+struct Snapshot<'a> {
     id: String,
-    report: ScanReport,
+    report: &'a ScanReport,
 }
 
 #[derive(Debug)]
@@ -57,15 +58,47 @@ struct Job {
     id: Uuid,
     request: ScanRequest,
     report: Arc<Mutex<ScanReport>>,
+    terminal: OnceLock<Bytes>,
     cancel: CancellationToken,
 }
 
 impl Job {
-    fn snapshot(&self) -> Snapshot {
+    fn snapshot<'a>(&self, report: &'a ScanReport) -> Snapshot<'a> {
         Snapshot {
             id: self.id.to_string(),
-            report: lock(&self.report).clone(),
+            report,
         }
+    }
+
+    fn response(&self, status: StatusCode) -> Response {
+        fn cached(status: StatusCode, body: &Bytes) -> Response {
+            (
+                status,
+                [(header::CONTENT_TYPE, "application/json")],
+                body.clone(),
+            )
+                .into_response()
+        }
+
+        if let Some(body) = self.terminal.get() {
+            return cached(status, body);
+        }
+        let report = lock(&self.report);
+        match self.terminal.get() {
+            Some(body) => cached(status, body),
+            None => (status, Json(self.snapshot(&report))).into_response(),
+        }
+    }
+
+    fn freeze(&self) -> usize {
+        let mut report = lock(&self.report);
+        let findings = report.findings.len();
+        if let Ok(body) = serde_json::to_vec(&self.snapshot(&report))
+            && self.terminal.set(Bytes::from(body)).is_ok()
+        {
+            report.findings = Vec::new();
+        }
+        findings
     }
 }
 
@@ -116,6 +149,7 @@ impl Jobs {
         let job = Arc::new(Job {
             id: Uuid::new_v4(),
             report: Mutex::new(ScanReport::new(&request)).into(),
+            terminal: OnceLock::new(),
             request,
             cancel: shutdown.child_token(),
         });
@@ -132,11 +166,10 @@ impl Jobs {
             .cloned()
     }
 
-    fn finish(&mut self) {
+    fn finish(&mut self, findings: usize) {
         if let Some(job) = self.active.take() {
             let now = Instant::now();
             self.prune(now);
-            let findings = lock(&job.report).findings.len();
             while !self.terminal.is_empty()
                 && (self.terminal.len() == MAX_TERMINAL_JOBS
                     || self.retained_findings + findings > RETAINED_FINDING_BUDGET)
@@ -229,7 +262,7 @@ async fn same_origin(
 async fn submit(
     State(api): State<Arc<Api>>,
     payload: Result<Json<Submission>, JsonRejection>,
-) -> Result<(StatusCode, Json<Snapshot>), ApiError> {
+) -> Result<Response, ApiError> {
     let Json(body) = payload.map_err(|error| {
         let status = if error.status() == StatusCode::PAYLOAD_TOO_LARGE {
             StatusCode::PAYLOAD_TOO_LARGE
@@ -265,10 +298,11 @@ async fn submit(
                 task.cancel.clone(),
             )
             .await;
-            lock(&api.jobs).finish();
+            let findings = task.freeze();
+            lock(&api.jobs).finish(findings);
         });
     }
-    Ok((status, Json(job.snapshot())))
+    Ok(job.response(status))
 }
 
 fn find_job(api: &Api, id: &str) -> Result<Arc<Job>, ApiError> {
@@ -278,11 +312,8 @@ fn find_job(api: &Api, id: &str) -> Result<Arc<Job>, ApiError> {
         .ok_or_else(|| ApiError(StatusCode::NOT_FOUND, "Unknown or expired scan ID".into()))
 }
 
-async fn poll(
-    State(api): State<Arc<Api>>,
-    Path(id): Path<String>,
-) -> Result<Json<Snapshot>, ApiError> {
-    Ok(Json(find_job(&api, &id)?.snapshot()))
+async fn poll(State(api): State<Arc<Api>>, Path(id): Path<String>) -> Result<Response, ApiError> {
+    Ok(find_job(&api, &id)?.response(StatusCode::OK))
 }
 
 async fn cancel(
@@ -342,7 +373,7 @@ mod tests {
         let mut jobs = Jobs::default();
         let shutdown = CancellationToken::new();
         let (first, _) = jobs.reserve(request.clone(), &shutdown).unwrap();
-        jobs.finish();
+        jobs.finish(first.freeze());
         let (retained, _) = jobs.reserve(request.clone(), &shutdown).unwrap();
         assert_eq!(first.id, retained.id);
         jobs.prune(Instant::now() + RETENTION);
