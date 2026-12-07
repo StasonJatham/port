@@ -419,6 +419,7 @@ pub(crate) fn hint(protocol: Protocol, port: u16) -> Option<Service> {
         (Protocol::Tcp, 3306) => "mysql",
         (_, 5060) => "sip",
         (Protocol::Tcp, 5432) => "postgresql",
+        (Protocol::Tcp, 5672) => "amqp",
         (_, 5683) => "coap",
         (Protocol::Tcp, 5900) => "vnc",
         (Protocol::Tcp, 6379) => "redis",

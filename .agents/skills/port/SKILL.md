@@ -28,9 +28,9 @@ port --details -p http,https -oJ inventory.json 127.0.0.1
 
 | Need | Flags and behavior |
 | --- | --- |
-| Select ports | `-p` accepts numbers, common service names, and ranges. A `T:` or `U:` selector applies to the following ports until a new selector. `-p-` checks 1–65,535 on the selected protocols. `--exclude-ports` omits a selection. The defaults are 34 TCP and 12 UDP ports. |
+| Select ports | `-p` accepts numbers, ranges, and common service names. Quote wildcards such as `-p 'http*'` to match built-in names with `*` or `?`. A `T:` or `U:` selector applies until the next selector. `-p-` checks 1–65,535 on the selected protocols. `--exclude-ports` uses the same selection syntax. The defaults are 34 TCP and 12 UDP ports. |
 | Select transport | `-sT` uses unprivileged TCP connect and is the default. `-sU` selects UDP. Pass both to scan both protocols. `-6` selects IPv6. `-n` and `-Pn` are accepted since reverse DNS and host discovery are already disabled. |
-| Identify services | `-sV` enables service identification and version evidence. TCP checks include SSH, POP3, IMAP, rsync, and VNC greetings, HTTP headers and TLS peer fingerprints on selected ports, MySQL, MariaDB, Redis, and Memcached. UDP checks cover DNS on 53, NTP on 123, QUIC on 443, SIP on 5060, and CoAP on 5683. `--allports` overrides service exclusions in the loaded rule file. |
+| Identify services | `-sV` enables service identification and version evidence. TCP checks include common passive greetings, HTTP headers and TLS peer fingerprints, SMB, MySQL, MariaDB, PostgreSQL, AMQP, Redis, and Memcached. UDP checks cover DNS on 53, NTP on 123, QUIC on 443, SIP on 5060, and CoAP on 5683. `--allports` overrides service exclusions in the loaded rule file. |
 | Run inventory checks | Use `-sC` for the default read-only checks. `--script` accepts comma-separated `banner`, `http-title`, `http-server-header`, `ssl-cert`, `http-headers`, `ssh-greeting`, `default`, and `safe` selectors. `--details` combines service identification with the default checks. |
 | Add host context | `-O` reports a service-derived OS hint and, where available, a kernel TCP fingerprint from one established connection per address. The fingerprint includes the port, send MSS, timestamps, and negotiated SACK and window scale where available. `--traceroute` uses the operating system's route utility. `-A` combines service identification, default checks, OS diagnostics, and traceroute. |
 | Control scan timing | `--tcp-timeout` and `--udp-timeout` take a duration in `ms`, `s`, or `m`, with bare numbers in milliseconds. Defaults are 500 ms TCP and 300 ms UDP per attempt. `--max-retries` retries timed-out discovery probes. `--max-rate` caps discovery starts per second across both protocols. |
@@ -39,6 +39,8 @@ port --details -p http,https -oJ inventory.json 127.0.0.1
 For automation, check the exit code and `status` and compare `coverage.completed` with `coverage.total`. Preserve the address, protocol, and reason when reporting a finding. TCP timeouts are inconclusive. UDP silence can be `open|filtered`. Only a finding with `state: open` confirms an open port. A service with `confidence: hint` carries less evidence than `observed`.
 
 Rsync, VNC, and CoAP report protocol versions. QUIC lists advertised versions in `service.evidence`. Implicit TLS POP3 and IMAP greetings are read after the native TLS handshake verifies the peer.
+
+SMB reports the selected dialect and signing mode on TCP/445. The PostgreSQL check on TCP/5432 identifies the wire protocol from its startup response. On TCP/5672, the AMQP check reports broker product and version when the initial `Connection.Start` advertises them. These checks stop before authentication. [SMB negotiation](https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-smb2/77f696b8-9aa0-4ed1-abb2-c097c0ccb05a) · [PostgreSQL wire format](https://www.postgresql.org/docs/16/protocol-message-formats.html) · [AMQP 0-9-1 specification](https://www.rabbitmq.com/resources/specs/amqp0-9-1.pdf)
 
 ### Built-in inventory checks
 

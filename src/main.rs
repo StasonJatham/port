@@ -15,7 +15,7 @@ Usage:
   port update <service-matches-file>
 
 Scan options:
-  -p <ports>, -p-             Numeric or named ports, ranges, or all ports
+  -p <ports>, -p-             Port numbers, ranges, names, name wildcards, or all ports
   --exclude-ports <ports>     Omit these ports
   -sT / -sU                   TCP connect / UDP discovery (TCP by default)
   -6                          Use IPv6

@@ -27,6 +27,18 @@ pub(super) async fn identify(
     }
 }
 
+pub(super) async fn negotiate(
+    stream: &mut BufReader<TcpStream>,
+    port: u16,
+) -> io::Result<Option<Service>> {
+    match port {
+        445 => super::smb::identify(stream).await,
+        5432 => super::postgres::identify(stream).await,
+        5672 => super::amqp::identify(stream).await,
+        _ => Ok(None),
+    }
+}
+
 pub(super) fn parse_banner(line: &[u8]) -> Option<Service> {
     if let [b'R', b'F', b'B', b' ', a, b, c, b'.', d, e, f, b'\n'] = line {
         let major = protocol_number(&[*a, *b, *c])?;

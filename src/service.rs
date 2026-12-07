@@ -13,8 +13,11 @@ use tokio::net::TcpStream;
 use tokio::time::{Instant, timeout};
 use tokio_native_tls::{TlsConnector, TlsStream, native_tls};
 
+mod amqp;
 mod certificate;
 mod http_title;
+mod postgres;
+mod smb;
 mod tcp;
 mod udp;
 
@@ -86,7 +89,7 @@ pub(crate) async fn identify(
         let mut http_prefix: &[u8] = &[];
         if greetings {
             let mut limited = (&mut stream).take(GREETING_BYTES);
-            let line = if rules.is_some() || grab_banner {
+            let (line, deadline_expired) = if rules.is_some() || grab_banner {
                 let wait = rules
                     .and_then(RuleSet::passive_wait)
                     .unwrap_or(GREETING_WAIT);
@@ -122,10 +125,10 @@ pub(crate) async fn identify(
                     .map_or(banner.len(), |index| index + 1);
                 let (line, remaining) = banner.split_at(line_end);
                 http_prefix = remaining;
-                line
+                (line, read.is_err())
             } else {
-                let _ = timeout(GREETING_WAIT, limited.read_until(b'\n', &mut banner)).await;
-                &banner
+                let read = timeout(GREETING_WAIT, limited.read_until(b'\n', &mut banner)).await;
+                (banner.as_slice(), read.is_err())
             };
             if line.ends_with(b"\n")
                 && let Some(service) = parse_greeting(line, version, address.port())
@@ -135,6 +138,13 @@ pub(crate) async fn identify(
                 }
                 if hint.is_none() {
                     hint = Some(service);
+                }
+            }
+            if version && deadline_expired && banner.is_empty() {
+                match tcp::negotiate(&mut stream, address.port()).await {
+                    Ok(Some(service)) => return Ok(Some(service)),
+                    Err(error) if socket_exhausted(&error) => return Err(error),
+                    _ => {}
                 }
             }
         }

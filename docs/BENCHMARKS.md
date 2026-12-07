@@ -83,6 +83,8 @@ Masscan 1.3.9-integration passed its self-test. A one-port run on `lo0` failed w
 
 ## Performance history
 
+The SMB, PostgreSQL, AMQP, and port wildcard build was compared with `e27cb03` on full-range loopback TCP discovery. Service identification was disabled. The new build's median wall time was 0.759 s versus 0.723 s in the first five pairs and 0.726 s versus 0.745 s in the nine-pair rerun. In the rerun its median paired difference was 14 ms slower and peak RSS was 3.20 MiB versus 3.23 MiB. All 28 runs completed the entire range and matched the reference open set.
+
 Five alternating pairs compared the CoAP, rsync, and `tcpwrappedms` build with `4accb52` on full-range loopback TCP discovery. Median wall time was 0.737 s versus 0.748 s, median CPU time was 0.719 s versus 0.727 s, and median peak RSS was 3.23 MiB versus 3.17 MiB. All ten runs completed 65,535 probes and matched the reference open set. Service identification was disabled.
 
 Five alternating pairs compared the mail, QUIC, and service-exclusion build with `1f0ae3b` on full-range loopback TCP discovery. Median wall time was 0.737 s versus 0.758 s, median CPU time was 0.724 s versus 0.705 s, and both used 3.17 MiB median peak RSS. All ten runs completed 65,535 probes and matched the reference open set. Service identification was disabled.

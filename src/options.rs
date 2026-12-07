@@ -216,6 +216,8 @@ fn duration(input: &str, flag: &str) -> Result<Duration, String> {
 pub(crate) fn select(value: &str, tcp: bool, udp: bool) -> Result<(Vec<u16>, Vec<u16>), String> {
     let mut tcp_ports = Vec::new();
     let mut udp_ports = Vec::new();
+    let mut tcp_names = [false; NAMED_PORTS.len()];
+    let mut udp_names = [false; NAMED_PORTS.len()];
     let (mut use_tcp, mut use_udp) = (tcp, udp);
     for token in value.split(',') {
         let term = if let Some((qualifier, term)) = token.split_once(':') {
@@ -231,17 +233,33 @@ pub(crate) fn select(value: &str, tcp: bool, udp: bool) -> Result<(Vec<u16>, Vec
         } else {
             token
         };
-        if term.as_bytes().first().is_some_and(u8::is_ascii_alphabetic) {
-            let (tcp_port, udp_port) = named_port(term);
-            let tcp_port = tcp_port.filter(|_| use_tcp);
-            let udp_port = udp_port.filter(|_| use_udp);
-            if tcp_port.is_none() && udp_port.is_none() {
+        let wildcard = term.contains(['*', '?']);
+        if wildcard || term.as_bytes().first().is_some_and(u8::is_ascii_alphabetic) {
+            let mut matched = false;
+            for (index, &(names, _, transport)) in NAMED_PORTS.iter().enumerate() {
+                let tcp =
+                    use_tcp && matches!(transport, NamedTransport::Tcp | NamedTransport::Both);
+                let udp =
+                    use_udp && matches!(transport, NamedTransport::Udp | NamedTransport::Both);
+                if (tcp || udp)
+                    && names.iter().any(|name| {
+                        if wildcard {
+                            wildcard_matches(term, name)
+                        } else {
+                            term.eq_ignore_ascii_case(name)
+                        }
+                    })
+                {
+                    tcp_names[index] |= tcp;
+                    udp_names[index] |= udp;
+                    matched = true;
+                }
+            }
+            if !matched {
                 return Err(format!(
                     "unknown named port {term:?} for the selected protocols"
                 ));
             }
-            tcp_ports.extend(tcp_port.map(|port| (port, port)));
-            udp_ports.extend(udp_port.map(|port| (port, port)));
             continue;
         }
         let (first, last) = if let Some((first, last)) = term.split_once('-') {
@@ -267,66 +285,112 @@ pub(crate) fn select(value: &str, tcp: bool, udp: bool) -> Result<(Vec<u16>, Vec
             udp_ports.push((first, last));
         }
     }
+    for (index, &(_, port, _)) in NAMED_PORTS.iter().enumerate() {
+        tcp_ports.extend(tcp_names[index].then_some((port, port)));
+        udp_ports.extend(udp_names[index].then_some((port, port)));
+    }
     Ok((expand(tcp_ports), expand(udp_ports)))
 }
 
-fn named_port(name: &str) -> (Option<u16>, Option<u16>) {
-    let tcp = |port| (Some(port), None);
-    let udp = |port| (None, Some(port));
-    let both = |port| (Some(port), Some(port));
-    match name.to_ascii_lowercase().as_str() {
-        "ftp-data" => tcp(20),
-        "ftp" => tcp(21),
-        "ssh" => tcp(22),
-        "telnet" => tcp(23),
-        "smtp" => tcp(25),
-        "domain" | "dns" => both(53),
-        "bootps" | "dhcp" => udp(67),
-        "bootpc" => udp(68),
-        "tftp" => udp(69),
-        "http" => tcp(80),
-        "kerberos" => both(88),
-        "pop3" => tcp(110),
-        "sunrpc" | "rpcbind" => both(111),
-        "ntp" => udp(123),
-        "msrpc" => tcp(135),
-        "netbios-ns" => both(137),
-        "netbios-ssn" => tcp(139),
-        "imap" => tcp(143),
-        "snmp" => udp(161),
-        "snmptrap" => udp(162),
-        "ldap" => both(389),
-        "https" => both(443),
-        "microsoft-ds" | "smb" => tcp(445),
-        "smtps" | "submissions" => tcp(465),
-        "isakmp" | "ike" => udp(500),
-        "syslog" => udp(514),
-        "submission" => tcp(587),
-        "ldaps" => tcp(636),
-        "ipp" => tcp(631),
-        "rsync" => tcp(873),
-        "imaps" => tcp(993),
-        "pop3s" => tcp(995),
-        "ms-sql-s" | "mssql" => tcp(1433),
-        "oracle" => tcp(1521),
-        "ssdp" => udp(1900),
-        "nfs" => both(2049),
-        "docker" => tcp(2375),
-        "mysql" => tcp(3306),
-        "rdp" | "ms-wbt-server" => both(3389),
-        "ipsec-nat-t" => udp(4500),
-        "sip" => both(5060),
-        "mdns" => udp(5353),
-        "postgresql" => tcp(5432),
-        "amqp" => tcp(5672),
-        "coap" => both(5683),
-        "vnc" => tcp(5900),
-        "redis" => tcp(6379),
-        "http-alt" => tcp(8080),
-        "https-alt" => tcp(8443),
-        "mongodb" => tcp(27017),
-        _ => (None, None),
+#[derive(Clone, Copy)]
+enum NamedTransport {
+    Tcp,
+    Udp,
+    Both,
+}
+
+const NAMED_PORTS: &[(&[&str], u16, NamedTransport)] = {
+    use NamedTransport::{Both, Tcp, Udp};
+    &[
+        (&["ftp-data"], 20, Tcp),
+        (&["ftp"], 21, Tcp),
+        (&["ssh"], 22, Tcp),
+        (&["telnet"], 23, Tcp),
+        (&["smtp"], 25, Tcp),
+        (&["domain", "dns"], 53, Both),
+        (&["bootps", "dhcp"], 67, Udp),
+        (&["bootpc"], 68, Udp),
+        (&["tftp"], 69, Udp),
+        (&["http"], 80, Tcp),
+        (&["kerberos"], 88, Both),
+        (&["pop3"], 110, Tcp),
+        (&["sunrpc", "rpcbind"], 111, Both),
+        (&["ntp"], 123, Udp),
+        (&["msrpc"], 135, Tcp),
+        (&["netbios-ns"], 137, Both),
+        (&["netbios-ssn"], 139, Tcp),
+        (&["imap"], 143, Tcp),
+        (&["snmp"], 161, Udp),
+        (&["snmptrap"], 162, Udp),
+        (&["ldap"], 389, Both),
+        (&["https"], 443, Both),
+        (&["microsoft-ds", "smb"], 445, Tcp),
+        (&["smtps", "submissions"], 465, Tcp),
+        (&["isakmp", "ike"], 500, Udp),
+        (&["syslog"], 514, Udp),
+        (&["submission"], 587, Tcp),
+        (&["ldaps"], 636, Tcp),
+        (&["ipp"], 631, Tcp),
+        (&["rsync"], 873, Tcp),
+        (&["imaps"], 993, Tcp),
+        (&["pop3s"], 995, Tcp),
+        (&["ms-sql-s", "mssql"], 1433, Tcp),
+        (&["oracle"], 1521, Tcp),
+        (&["ssdp"], 1900, Udp),
+        (&["nfs"], 2049, Both),
+        (&["docker"], 2375, Tcp),
+        (&["mysql"], 3306, Tcp),
+        (&["rdp", "ms-wbt-server"], 3389, Both),
+        (&["ipsec-nat-t"], 4500, Udp),
+        (&["sip"], 5060, Both),
+        (&["mdns"], 5353, Udp),
+        (&["postgresql"], 5432, Tcp),
+        (&["amqp"], 5672, Tcp),
+        (&["coap"], 5683, Both),
+        (&["vnc"], 5900, Tcp),
+        (&["redis"], 6379, Tcp),
+        (&["http-alt"], 8080, Tcp),
+        (&["https-alt"], 8443, Tcp),
+        (&["mongodb"], 27017, Tcp),
+    ]
+};
+
+fn wildcard_matches(pattern: &str, name: &str) -> bool {
+    let mut parts = pattern.as_bytes().split(|&byte| byte == b'*');
+    let first = parts.next().unwrap_or_default();
+    let Some((prefix, remaining)) = name.as_bytes().split_at_checked(first.len()) else {
+        return false;
+    };
+    if !wildcard_part_matches(first, prefix) {
+        return false;
     }
+    let Some(last) = parts.next_back() else {
+        return remaining.is_empty();
+    };
+    let Some(middle_len) = remaining.len().checked_sub(last.len()) else {
+        return false;
+    };
+    let (mut middle, suffix) = remaining.split_at(middle_len);
+    if !wildcard_part_matches(last, suffix) {
+        return false;
+    }
+    for part in parts.filter(|part| !part.is_empty()) {
+        let Some(start) = middle
+            .windows(part.len())
+            .position(|candidate| wildcard_part_matches(part, candidate))
+        else {
+            return false;
+        };
+        middle = &middle[start + part.len()..];
+    }
+    true
+}
+
+fn wildcard_part_matches(pattern: &[u8], name: &[u8]) -> bool {
+    pattern
+        .iter()
+        .zip(name)
+        .all(|(pattern, name)| *pattern == b'?' || pattern.eq_ignore_ascii_case(name))
 }
 
 fn expand(mut ranges: Vec<(u16, u16)>) -> Vec<u16> {
@@ -364,6 +428,30 @@ mod tests {
         ];
         let options = Options::parse(&flags.map(str::to_owned)).unwrap();
         assert_eq!((options.tcp, options.udp), (vec![80, 81], vec![53]));
+    }
+
+    #[test]
+    fn service_wildcards_normalize_aliases_and_transport_selections() {
+        let flags = [
+            "-sT",
+            "-sU",
+            "-pT:HTTP*,http-alt,U:D?S,*tps",
+            "--exclude-ports=T:*s-a?t",
+        ];
+        let wildcard = Options::parse(&flags.map(str::to_owned)).unwrap();
+        let numeric = Options::parse(&[
+            "-sT".into(),
+            "-sU".into(),
+            "-pT:80,443,8080,U:53,67,443".into(),
+        ])
+        .unwrap();
+        assert_eq!(wildcard, numeric);
+        assert_eq!(
+            select("T:h*p**-a?t,U:?ns", true, true).unwrap(),
+            (vec![8080, 8443], vec![53])
+        );
+        assert!(select("U:ssh*", true, true).is_err());
+        assert!(select("http??", true, false).is_err());
     }
 
     #[test]

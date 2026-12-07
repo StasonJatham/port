@@ -160,6 +160,7 @@ components:
             Individual CLI tokens. Supported scan options include `-p`, `-p-`,
             `--exclude-ports`, `-sT`, `-sU`, `-6`, `-sV`, `-sC`,
             `--script` for built-in inventory checks, `--details`, and `--open`.
+            Port selections accept `*` and `?` in built-in service names.
             `--allports` overrides exclusions from startup service match rules.
             Explicit check names include `banner`, `http-title`, `http-server-header`, and `ssl-cert`.
             `--tcp-timeout`, `--udp-timeout`, `--max-retries`, and `--max-rate`
