@@ -36,11 +36,11 @@ port --details -p 22,80,443 -oJ inventory.json 127.0.0.1
 port -sT -sU -sV -p T:8080,U:53 --json 127.0.0.1
 ```
 
-`--details` and `-sV` match passive TCP fingerprints, identify HTTP and HTTPS products, and report web headers and page titles. UDP inventory uses upstream DNS, NTP, SIP, CoAP, rpcbind, XDMCP, and OpenAFS probes on their supported ports. The response and upstream rule determine which version or product fields appear. The standalone Rust executable fetches rules on first use and refreshes them after seven days. Run `port -update` to refresh an older cache. [Nmap probe data](https://github.com/nmap/nmap/blob/master/nmap-service-probes)
+`--details` and `-sV` match passive TCP fingerprints and use upstream HTTP, HTTPS, and Redis probes. For web services on nonstandard ports, pass `--http-ports` or `--https-ports` with the selected TCP ports. UDP inventory uses upstream DNS, NTP, SIP, CoAP, rpcbind, XDMCP, and OpenAFS probes on their supported ports. The executable fetches rules on first use and refreshes them after seven days. Run `port -update` to refresh an older cache. [Nmap probe data](https://github.com/nmap/nmap/blob/master/nmap-service-probes)
 
 Use `-F` for the 100 highest-frequency ports per protocol, `--top-ports <count>` to choose the count, or `--port-ratio <ratio>` to set a frequency threshold. `-p` and `--exclude-ports` accept service names, wildcard masks, and bracketed ranges from the cached Nmap service table. Quote selectors such as `'http*'` so your shell passes them to `port`. [Nmap service table](https://github.com/nmap/nmap/blob/master/nmap-services) · [CLI reference and agent skill](.agents/skills/port/SKILL.md)
 
-Use `--reason` to include classification reasons in the text report. `--scan-delay 50ms` spaces discovery attempts. `--host-timeout 2s` stops a running scan at its deadline and preserves partial results in a `failed` report. The implemented version probes are tied to their registered ports at every Nmap intensity level.
+Use `--reason` to include classification reasons in the text report. `--scan-delay 50ms` spaces discovery attempts. `--host-timeout 2s` stops a running scan at its deadline and preserves partial results in a `failed` report. `--traceroute` uses native ICMP. Linux reports a notice if the host denies unprivileged ICMP sockets. [Hoptrace permission behavior](https://docs.rs/hoptrace/0.1.0/hoptrace/#permissions)
 
 ### Nmap reports
 
@@ -107,3 +107,5 @@ Across 21 UDP loopback scans, `port`, RustScan, and Naabu all found the same fou
 Thank you to the maintainers and contributors of the scanners that informed the design and to the Ratatui team for the terminal UI library. [Nmap](https://github.com/nmap/nmap) · [Naabu](https://github.com/projectdiscovery/naabu) · [RustScan](https://github.com/bee-san/RustScan) · [Masscan](https://github.com/robertdavidgraham/masscan) · [Ratatui](https://ratatui.rs/)
 
 Nmap publishes separate license terms for its code, scripts, and fingerprint data. [Nmap Public Source License](https://nmap.org/npsl/npsl-annotated.html)
+
+PCRE2 provides a bounded interpreter for compatible upstream fingerprints outside Rust's linear regex engine. Hoptrace provides native ICMP tracing on macOS and Linux. [Third-party notices](THIRD_PARTY_NOTICES.md)

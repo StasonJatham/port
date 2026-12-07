@@ -1,7 +1,7 @@
 use super::{
     HTTP_PROBE_HEADER, MAX_FILE_BYTES, MAX_HTTP_RULES, MAX_LINE_BYTES, MAX_PROBE_FILE_BYTES,
-    MAX_RULES, MAX_UDP_RULES, Pattern, Rule, RuleSet, http_match_line, invalid, passive_header,
-    persist_rules, udp::PROBES,
+    MAX_REDIS_RULES, MAX_RULES, MAX_UDP_RULES, REDIS_PROBE_HEADER, Rule, RuleSet, http_match_line,
+    invalid, passive_header, persist_rules, redis_match_line, udp::PROBES,
 };
 use crate::options::select;
 use std::io;
@@ -66,11 +66,12 @@ enum Section {
     OtherProbe,
     Passive,
     Http,
+    Redis,
     Udp(usize),
 }
 
 #[derive(Default)]
-struct UdpSection<'a> {
+struct ProbeSection<'a> {
     header: Option<&'a str>,
     ports: Option<(usize, &'a str)>,
     matches: Vec<(usize, &'a str)>,
@@ -86,10 +87,11 @@ fn passive_rules(source: &str) -> io::Result<(String, usize, usize)> {
     let mut http_ports = None;
     let mut https_ports = None;
     let mut http_matches = Vec::new();
-    let mut udp_sections: [_; PROBES.len()] = std::array::from_fn(|_| UdpSection::default());
+    let mut redis = ProbeSection::default();
+    let mut udp_sections: [_; PROBES.len()] = std::array::from_fn(|_| ProbeSection::default());
     let mut imported = 0;
     let mut unsupported = 0;
-    let validator = Pattern::validator();
+    let validator = super::PatternValidator::new();
 
     for (index, line) in source.lines().enumerate() {
         let line = line.trim();
@@ -98,6 +100,9 @@ fn passive_rules(source: &str) -> io::Result<(String, usize, usize)> {
         }
         let number = index + 1;
         let (directive, value) = line.split_once(char::is_whitespace).unwrap_or((line, ""));
+        if directive == "Probe" {
+            validator.reset();
+        }
         match directive {
             "Probe" if passive_header(line) => {
                 if seen_passive {
@@ -114,6 +119,14 @@ fn passive_rules(source: &str) -> io::Result<(String, usize, usize)> {
                     return Err(invalid(format!("unsupported GetRequest at line {number}")));
                 }
                 section = Section::Http;
+            }
+            "Probe" if value.starts_with("TCP redis-server ") => {
+                if line != REDIS_PROBE_HEADER.trim() || redis.header.replace(line).is_some() {
+                    return Err(invalid(format!(
+                        "unsupported or duplicate Redis probe at line {number}"
+                    )));
+                }
+                section = Section::Redis;
             }
             "Probe" if let Some(value) = value.strip_prefix("UDP ") => {
                 let name = value.split_whitespace().next();
@@ -164,6 +177,25 @@ fn passive_rules(source: &str) -> io::Result<(String, usize, usize)> {
                     )));
                 }
                 http_matches.push((number, line));
+            }
+            "ports" if matches!(section, Section::Redis) => {
+                if redis.ports.replace((number, line)).is_some() {
+                    return Err(invalid(format!(
+                        "duplicate Redis port list at line {number}"
+                    )));
+                }
+            }
+            "match" | "softmatch"
+                if matches!(section, Section::Redis)
+                    && redis_match_line(line)
+                    && supported(line, &validator) =>
+            {
+                if redis.matches.len() == MAX_REDIS_RULES {
+                    return Err(invalid(format!(
+                        "Redis probe import exceeds {MAX_REDIS_RULES} rules"
+                    )));
+                }
+                redis.matches.push((number, line));
             }
             "ports" if let Section::Udp(index) = section => {
                 if udp_sections[index].ports.replace((number, line)).is_some() {
@@ -224,7 +256,7 @@ fn passive_rules(source: &str) -> io::Result<(String, usize, usize)> {
             append_line(&mut output, rule, number)?;
         }
     }
-    for section in udp_sections {
+    for section in std::iter::once(redis).chain(udp_sections) {
         if let (Some(header), Some((number, ports))) = (section.header, section.ports) {
             append_line(&mut output, header, number)?;
             append_line(&mut output, ports, number)?;
@@ -236,9 +268,9 @@ fn passive_rules(source: &str) -> io::Result<(String, usize, usize)> {
     Ok((output, imported, unsupported))
 }
 
-fn supported(line: &str, validator: &regex_automata::nfa::thompson::Compiler) -> bool {
+fn supported(line: &str, validator: &super::PatternValidator) -> bool {
     line.len() <= MAX_LINE_BYTES
-        && Rule::parse(line).is_ok_and(|rule| validator.build(rule.pattern.source()).is_ok())
+        && Rule::parse(line).is_ok_and(|rule| validator.supports(rule.pattern))
 }
 
 fn append_line(output: &mut String, line: &str, number: usize) -> io::Result<()> {
@@ -277,19 +309,24 @@ mod tests {
                       Probe TCP Example q|Read fixture|\n\
                       match outside m|^Another active response|\n";
         let (output, imported, unsupported) = passive_rules(source).unwrap();
-        assert_eq!((imported, unsupported), (2, 3));
+        assert_eq!((imported, unsupported), (3, 2));
         assert_eq!(
             output,
             "Exclude T:9161,U:9162\n\
              Probe TCP NULL q||\n\
              totalwaitms 35\n\
              softmatch lantern m|^Lantern|\n\
+             match fixture m|^Lantern (?=alpha)|\n\
              match lantern m|^Lantern ([0-9.]+)|i p/Lantern Agent/ v/$1/\n\
              tcpwrappedms 12\n"
         );
         let rules = RuleSet::parse(output).unwrap();
         let matched = rules.identify_tcp(b"Lantern 1.2").unwrap();
         assert_eq!(matched.version.as_deref(), Some("1.2"));
+        assert_eq!(
+            rules.identify_tcp(b"Lantern alpha").unwrap().name,
+            "fixture"
+        );
         assert!(rules.identify_tcp(b"Active response").is_none());
     }
 
@@ -311,10 +348,35 @@ mod tests {
     }
 
     #[test]
+    fn imports_the_exact_redis_probe_only_on_a_registered_inventory_port() {
+        let source = r"Probe TCP NULL q||
+match fixture m|^hello|
+Probe TCP redis-server q|*1\r\n$4\r\ninfo\r\n|
+ports 6379,6380,16379
+sslports 6380,16379
+match redis m|^Fixture|
+match outside m|^Fixture outside|
+";
+        let (output, _, _) = passive_rules(source).unwrap();
+        assert!(!output.contains("match outside"));
+        let rules = RuleSet::parse(output).unwrap();
+        assert!(rules.redis_probe(6379));
+        assert!(!rules.redis_probe(16379));
+        let (without_registered_port, _, _) =
+            passive_rules(&source.replace("6379,6380,16379", "6380,16379")).unwrap();
+        assert!(
+            !RuleSet::parse(without_registered_port)
+                .unwrap()
+                .redis_probe(6379)
+        );
+        assert!(passive_rules(&source.replace("info", "ping")).is_err());
+    }
+
+    #[test]
     fn rejects_missing_or_empty_sections_and_invalid_metadata() {
         for source in [
             "Probe TCP NULL q|fixture|\nmatch sample m|^Sample|\n",
-            "Probe TCP NULL q||\nmatch novel m|a(?=b)|\n",
+            "Probe TCP NULL q||\nmatch novel m|a(?=b|\n",
             "Probe TCP NULL q||\nProbe TCP NULL q!!\nmatch sample m|^Sample|\n",
             "Exclude invalid\nProbe TCP NULL q||\nmatch sample m|^Sample|\n",
             "Exclude T:91\nExclude U:92\nProbe TCP NULL q||\nmatch sample m|^Sample|\n",

@@ -1,4 +1,7 @@
-use crate::service_rules::ports::{self, Catalog, Rank, Selection};
+use crate::service_rules::{
+    HttpTransport,
+    ports::{self, Catalog, Rank, Selection},
+};
 use std::collections::BTreeSet;
 use std::io;
 use std::num::NonZeroU32;
@@ -17,6 +20,8 @@ pub struct Options {
     pub ipv6: bool,
     pub version: bool,
     pub(crate) all_service_ports: bool,
+    http_ports: Vec<u16>,
+    https_ports: Vec<u16>,
     pub os: bool,
     pub traceroute: bool,
     pub open_only: bool,
@@ -46,6 +51,8 @@ impl Options {
         let mut ipv6 = false;
         let mut version = false;
         let mut all_service_ports = false;
+        let mut http_ports = None;
+        let mut https_ports = None;
         let mut os = false;
         let mut traceroute = false;
         let mut open_only = false;
@@ -86,6 +93,12 @@ impl Options {
                     }
                 }
                 "--allports" => all_service_ports = true,
+                "--http-ports" => {
+                    set_once(&mut http_ports, select(required()?, true, false)?.0, name)?
+                }
+                "--https-ports" => {
+                    set_once(&mut https_ports, select(required()?, true, false)?.0, name)?
+                }
                 "-n" | "-Pn" | "-r" => {}
                 "--open" => open_only = true,
                 "--details" => version = true,
@@ -139,6 +152,22 @@ impl Options {
         }
         if !udp {
             tcp = true;
+        }
+        let http_ports = http_ports.unwrap_or_default();
+        let https_ports = https_ports.unwrap_or_default();
+        if !http_ports.is_empty() || !https_ports.is_empty() {
+            if !tcp {
+                return Err("HTTP service probes require a TCP scan".into());
+            }
+            if http_ports
+                .iter()
+                .any(|port| https_ports.binary_search(port).is_ok())
+            {
+                return Err(
+                    "each port can be assigned to either --http-ports or --https-ports".into(),
+                );
+            }
+            version = true;
         }
         if fast && ports.is_some() {
             return Err(
@@ -196,6 +225,8 @@ impl Options {
             ipv6,
             version,
             all_service_ports,
+            http_ports,
+            https_ports,
             os,
             traceroute,
             open_only,
@@ -223,7 +254,21 @@ impl Options {
                 .await
                 .map_err(io::Error::other)??;
         }
+        self.http_ports
+            .retain(|port| self.tcp.binary_search(port).is_ok());
+        self.https_ports
+            .retain(|port| self.tcp.binary_search(port).is_ok());
         Ok(())
+    }
+
+    pub(crate) fn explicit_http(&self, port: u16) -> Option<HttpTransport> {
+        if self.http_ports.binary_search(&port).is_ok() {
+            Some(HttpTransport::Plain)
+        } else if self.https_ports.binary_search(&port).is_ok() {
+            Some(HttpTransport::Tls)
+        } else {
+            None
+        }
     }
 }
 
@@ -299,6 +344,8 @@ pub fn takes_value(flag: &str) -> bool {
             | "--version-intensity"
             | "--top-ports"
             | "--port-ratio"
+            | "--http-ports"
+            | "--https-ports"
     )
 }
 

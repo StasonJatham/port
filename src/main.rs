@@ -28,8 +28,10 @@ Scan options:
   --version-intensity <0-9>   Nmap intensity (registered probes run at every level)
   --version-light / --version-all   Set version intensity to 2 / 9
   --allports                  Override service match port exclusions
+  --http-ports <ports>         Probe HTTP on these selected TCP ports
+  --https-ports <ports>        Probe HTTPS on these selected TCP ports
   -O                          Collect TCP fingerprints and service-derived OS hints
-  --traceroute                Trace the route to the resolved target
+  --traceroute                Trace the route to the resolved target using native ICMP
   -A                          Combine service detection, OS diagnostics, and traceroute
   --details                   Enable service detection
   --tcp-timeout <duration>    TCP deadline per attempt

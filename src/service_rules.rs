@@ -1,7 +1,9 @@
 use crate::options::{Options, select};
 use crate::report::{Confidence, Service, ServiceFingerprint};
 use regex::bytes::{Regex, RegexBuilder};
-use regex_automata::{Input, MatchKind, PatternSet, meta, nfa::thompson, util::syntax};
+use regex_automata::{Input, MatchKind, PatternID, PatternSet, meta, nfa::thompson, util::syntax};
+use regex_syntax::hir::Hir;
+use std::cell::Cell;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::ops::Range;
@@ -17,12 +19,13 @@ pub(crate) mod ports;
 mod template;
 pub(crate) mod udp;
 
-use template::Template;
+use template::{Captures, Template};
 
 const MAX_FILE_BYTES: usize = 2 * 1024 * 1024;
 const MAX_PROBE_FILE_BYTES: usize = 8 * 1024 * 1024;
 const MAX_RULES: usize = 4096;
 const MAX_HTTP_RULES: usize = 8192;
+const MAX_REDIS_RULES: usize = 16;
 const MAX_UDP_RULES: usize = 256;
 const MAX_UNINDEXED_RULES: usize = 64;
 const INDEX_BATCH_RULES: usize = 256;
@@ -31,9 +34,15 @@ const MAX_REGEX_BYTES: usize = 128 * 1024;
 const MAX_INDEX_BYTES: usize = 4 * 1024 * 1024;
 const MAX_TEMPLATE_BYTES: usize = 128;
 const MAX_GREETING_BYTES: usize = 512;
+const MAX_COMPATIBILITY_RULES: usize = 256;
+const MAX_COMPATIBILITY_SUBJECT_BYTES: usize = 4096;
+const PCRE_LIMITS: &str = "(*NO_JIT)(*LIMIT_HEAP=64)(*LIMIT_DEPTH=128)(*LIMIT_MATCH=10000)";
 const MAX_PASSIVE_WAIT_MS: u32 = 1_000;
 const HTTP_PROBE_HEADER: &str = "\nProbe TCP GetRequest q|GET / HTTP/1.0\\r\\n\\r\\n|\n";
 pub(crate) const HTTP_REQUEST: &[u8] = b"GET / HTTP/1.0\r\n\r\n";
+const REDIS_PROBE_HEADER: &str = "\nProbe TCP redis-server q|*1\\r\\n$4\\r\\ninfo\\r\\n|\n";
+const REDIS_PORT: u16 = 6379;
+pub(crate) const REDIS_REQUEST: &[u8] = b"*1\r\n$4\r\ninfo\r\n";
 const CACHE_AGE: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 const REFRESH_RETRY: Duration = Duration::from_secs(5 * 60);
 const SCAN_REFRESH_TIMEOUT: Duration = Duration::from_secs(5);
@@ -44,6 +53,7 @@ pub(crate) struct RuleSet {
     source: String,
     passive: Option<Matcher>,
     http_rules: Option<HttpRules>,
+    redis_rules: Option<Matcher>,
     udp_rules: Vec<udp::Rules>,
     excluded_tcp: Vec<u16>,
     excluded_udp: Vec<u16>,
@@ -56,7 +66,13 @@ pub(crate) struct RuleSet {
 #[derive(Debug)]
 struct Matcher {
     rules: Vec<Rule>,
-    index: Vec<meta::Regex>,
+    index: Vec<MatchBatch>,
+}
+
+#[derive(Debug)]
+struct MatchBatch {
+    linear: meta::Regex,
+    compatibility: Vec<PatternID>,
 }
 
 #[derive(Debug)]
@@ -91,6 +107,12 @@ struct Rule {
 enum Pattern {
     Source(String),
     Compiled(Regex),
+    Compatibility(pcre2::bytes::Regex),
+}
+
+struct PatternValidator {
+    linear: thompson::Compiler,
+    compatibility: Cell<usize>,
 }
 
 impl Pattern {
@@ -106,20 +128,67 @@ impl Pattern {
         compiler
     }
 
-    fn source(&self) -> &str {
-        match self {
-            Self::Source(pattern) => pattern,
-            Self::Compiled(pattern) => pattern.as_str(),
+    fn prepare(&mut self, remaining: &mut usize) -> io::Result<Option<Hir>> {
+        let Self::Source(source) = self else {
+            return Err(invalid("service match rule is already prepared"));
+        };
+        let syntax = syntax::Config::new().unicode(false).utf8(false);
+        let normalized = pattern::normalize(source);
+        if let Ok(hir) = syntax::parse_with(&normalized, &syntax)
+            && !pattern::uses_possessive_quantifier(&normalized)
+        {
+            return Ok(Some(hir));
         }
+        if *remaining == 0 {
+            return Err(invalid(
+                "service match exceeds the compatibility regex limit",
+            ));
+        }
+        if source.contains("(*") {
+            return Err(invalid("service match contains unsupported regex controls"));
+        }
+        let regex = pcre2::bytes::RegexBuilder::new()
+            .jit(false)
+            .utf(false)
+            .build(&format!("{PCRE_LIMITS}{source}"))
+            .map_err(|error| invalid(format!("invalid byte regex: {error}")))?;
+        *remaining -= 1;
+        *self = Self::Compatibility(regex);
+        Ok(None)
     }
 
     fn compile(source: &str) -> io::Result<Regex> {
-        RegexBuilder::new(source)
+        RegexBuilder::new(&pattern::normalize(source))
             .unicode(false)
             .size_limit(MAX_REGEX_BYTES)
             .dfa_size_limit(MAX_REGEX_BYTES)
             .build()
             .map_err(|error| invalid(format!("invalid byte regex: {error}")))
+    }
+}
+
+impl PatternValidator {
+    fn new() -> Self {
+        Self {
+            linear: Pattern::validator(),
+            compatibility: Cell::new(MAX_COMPATIBILITY_RULES),
+        }
+    }
+
+    fn reset(&self) {
+        self.compatibility.set(MAX_COMPATIBILITY_RULES);
+    }
+
+    fn supports(&self, mut pattern: Pattern) -> bool {
+        let mut remaining = self.compatibility.get();
+        match pattern.prepare(&mut remaining) {
+            Ok(Some(hir)) => self.linear.build_from_hir(&hir).is_ok(),
+            Ok(None) => {
+                self.compatibility.set(remaining);
+                true
+            }
+            Err(_) => false,
+        }
     }
 }
 
@@ -340,6 +409,18 @@ impl RuleSet {
 
     fn parse_for(source: String, prepare_tcp: bool) -> io::Result<Self> {
         let (tcp, udp_rules) = udp::parse(&source)?;
+        let (tcp, redis_rules) = match tcp.split_once(REDIS_PROBE_HEADER) {
+            Some((tcp, tail)) => {
+                let (ports, rules) = tail.split_once('\n').unwrap_or((tail, ""));
+                let ports = probe_ports(ports, "ports ")?;
+                validate_match_lines(rules, MAX_REDIS_RULES, redis_match_line)?;
+                let matcher = (prepare_tcp && ports.contains(&REDIS_PORT) && !rules.is_empty())
+                    .then(|| Matcher::parse(rules))
+                    .transpose()?;
+                (tcp, matcher)
+            }
+            None => (tcp, None),
+        };
         let (passive, http_ports, https_ports, http_rules) = match tcp.split_once(HTTP_PROBE_HEADER)
         {
             Some((passive, http)) => {
@@ -443,6 +524,7 @@ impl RuleSet {
             source,
             passive: prepare_tcp.then(|| Matcher::build(rules)).transpose()?,
             http_rules,
+            redis_rules,
             udp_rules,
             excluded_tcp,
             excluded_udp,
@@ -479,6 +561,16 @@ impl RuleSet {
         self.passive
             .as_ref()?
             .identify(&greeting[..greeting.len().min(MAX_GREETING_BYTES)])
+    }
+
+    pub(crate) fn redis_probe(&self, port: u16) -> bool {
+        port == REDIS_PORT && self.redis_rules.is_some()
+    }
+
+    pub(crate) fn identify_redis(&self, response: &[u8]) -> Option<Service> {
+        let mut service = self.redis_rules.as_ref()?.identify(response)?;
+        service.evidence = None;
+        Some(service)
     }
 
     pub(crate) fn udp_probe(&self, port: u16, all_ports: bool) -> Option<udp::Inventory<'_>> {
@@ -528,6 +620,11 @@ fn http_match_line(line: &str) -> bool {
         && matches!(fields.next(), Some("http" | "http-proxy"))
 }
 
+fn redis_match_line(line: &str) -> bool {
+    let mut fields = line.split_whitespace();
+    matches!(fields.next(), Some("match" | "softmatch")) && fields.next() == Some("redis")
+}
+
 impl Matcher {
     fn parse(source: &str) -> io::Result<Self> {
         let rules = source
@@ -540,9 +637,9 @@ impl Matcher {
 
     fn build(mut rules: Vec<(usize, Rule)>) -> io::Result<Self> {
         rules.sort_by_key(|(_, rule)| rule.soft);
+        let mut remaining = MAX_COMPATIBILITY_RULES;
         let index = if rules.len() > MAX_UNINDEXED_RULES {
             let validator = Pattern::validator();
-            let syntax = syntax::Config::new().unicode(false).utf8(false);
             let mut builder = meta::Regex::builder();
             builder.configure(
                 meta::Config::new()
@@ -556,36 +653,50 @@ impl Matcher {
                     .backtrack(false),
             );
             rules
-                .chunks(INDEX_BATCH_RULES)
+                .chunks_mut(INDEX_BATCH_RULES)
                 .map(|batch| {
+                    let mut compatibility = Vec::new();
                     let patterns = batch
-                        .iter()
-                        .map(|(line, rule)| {
-                            let expression = syntax::parse_with(rule.pattern.source(), &syntax)
-                                .map_err(|error| {
+                        .iter_mut()
+                        .enumerate()
+                        .map(|(id, (line, rule))| {
+                            let expression =
+                                rule.pattern.prepare(&mut remaining).map_err(|error| {
+                                    invalid(format!("service match line {line}: {error}"))
+                                })?;
+                            if let Some(expression) = expression {
+                                validator.build_from_hir(&expression).map_err(|error| {
                                     invalid(format!(
                                         "service match line {line}: invalid byte regex: {error}"
                                     ))
                                 })?;
-                            validator.build_from_hir(&expression).map_err(|error| {
-                                invalid(format!(
-                                    "service match line {line}: invalid byte regex: {error}"
-                                ))
-                            })?;
-                            Ok(expression)
+                                Ok(expression)
+                            } else {
+                                compatibility.push(PatternID::must(id));
+                                Ok(Hir::fail())
+                            }
                         })
                         .collect::<io::Result<Vec<_>>>()?;
-                    builder
-                        .build_many_from_hir(&patterns)
-                        .map_err(|error| invalid(format!("invalid service regex index: {error}")))
+                    let linear = builder.build_many_from_hir(&patterns).map_err(|error| {
+                        invalid(format!("invalid service regex index: {error}"))
+                    })?;
+                    Ok(MatchBatch {
+                        linear,
+                        compatibility,
+                    })
                 })
                 .collect::<io::Result<Vec<_>>>()?
         } else {
             for (line, rule) in &mut rules {
-                rule.pattern = Pattern::Compiled(
-                    Pattern::compile(rule.pattern.source())
-                        .map_err(|error| invalid(format!("service match line {line}: {error}")))?,
-                );
+                rule.pattern
+                    .prepare(&mut remaining)
+                    .map_err(|error| invalid(format!("service match line {line}: {error}")))?;
+                if let Pattern::Source(source) = &rule.pattern {
+                    rule.pattern =
+                        Pattern::Compiled(Pattern::compile(source).map_err(|error| {
+                            invalid(format!("service match line {line}: {error}"))
+                        })?);
+                }
             }
             Vec::new()
         };
@@ -602,9 +713,12 @@ impl Matcher {
         self.index
             .iter()
             .zip(self.rules.chunks(INDEX_BATCH_RULES))
-            .find_map(|(index, rules)| {
+            .find_map(|(batch, rules)| {
                 matches.clear();
-                index.which_overlapping_matches(&input, &mut matches);
+                batch.linear.which_overlapping_matches(&input, &mut matches);
+                for &id in &batch.compatibility {
+                    matches.insert(id);
+                }
                 matches
                     .iter()
                     .find_map(|id| rules[id.as_usize()].identify(greeting))
@@ -665,7 +779,6 @@ impl Rule {
             return Err(invalid("patterns accept only the i and s flags"));
         }
 
-        let expression = pattern::normalize(expression);
         let prefix = match (flags.contains('i'), flags.contains('s')) {
             (true, true) => "(?is)",
             (true, false) => "(?i)",
@@ -673,7 +786,7 @@ impl Rule {
             (false, false) => "",
         };
         let pattern = Pattern::Source(if prefix.is_empty() {
-            expression.into_owned()
+            expression.into()
         } else {
             format!("{prefix}{expression}")
         });
@@ -688,15 +801,18 @@ impl Rule {
     }
 
     fn identify(&self, greeting: &[u8]) -> Option<Service> {
-        let compiled;
-        let pattern = match &self.pattern {
+        let captures = match &self.pattern {
             Pattern::Source(source) => {
-                compiled = Pattern::compile(source).ok()?;
-                &compiled
+                Captures::Linear(Pattern::compile(source).ok()?.captures(greeting)?)
             }
-            Pattern::Compiled(pattern) => pattern,
+            Pattern::Compiled(pattern) => Captures::Linear(pattern.captures(greeting)?),
+            Pattern::Compatibility(pattern) => {
+                if greeting.len() > MAX_COMPATIBILITY_SUBJECT_BYTES {
+                    return None;
+                }
+                Captures::Compatibility(pattern.captures(greeting).ok()??)
+            }
         };
-        let captures = pattern.captures(greeting)?;
         let render = |field: &Option<Template>| field.as_ref()?.render(&captures, false);
         let fingerprint = ServiceFingerprint {
             info: render(&self.metadata.info),
@@ -895,6 +1011,10 @@ mod tests {
     fn indexed_rules_preserve_first_hard_match_and_capture_semantics() {
         let mut source = String::from(
             "softmatch hint m|^PROBE|i\n\
+             match extended m|^PCRE\\xff([0-9.]+)=\\1$| p/Extended/ v/$1/ cpe:/a:example:extended:$1/\n\
+             match linear m|^PCRE|\n\
+             match possessive m%^LOCK a++(?:a|b)$%\n\
+             match linearlock m|^LOCK aa+$|\n\
              match priority m|MARK\\0([0-9.]+)|ii p/First/ v/$1/\n",
         );
         for index in 0..INDEX_BATCH_RULES {
@@ -907,6 +1027,18 @@ mod tests {
         assert_eq!(priority.name, "priority");
         assert_eq!(priority.version.as_deref(), Some("22.4"));
         assert_eq!(priority.confidence, Confidence::Observed);
+        let extended = rules.identify_tcp(b"PCRE\xff2.4=2.4").unwrap();
+        assert_eq!(extended.version.as_deref(), Some("2.4"));
+        assert_eq!(
+            extended.fingerprint.unwrap().cpes,
+            ["cpe:/a:example:extended:2.4"]
+        );
+        assert_eq!(
+            rules.identify_tcp(b"PCRE\xff2.4=2.5").unwrap().name,
+            "linear"
+        );
+        assert_eq!(rules.identify_tcp(b"LOCK aa").unwrap().name, "linearlock");
+        assert_eq!(rules.identify_tcp(b"LOCK ab").unwrap().name, "possessive");
         assert_eq!(
             rules.identify_tcp(b"probe\nmarker").unwrap().name,
             "fallback"

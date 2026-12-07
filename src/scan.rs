@@ -453,7 +453,13 @@ async fn enrich(
                 (
                     index,
                     address,
-                    service::identify(address, target, rules).await,
+                    service::identify(
+                        address,
+                        target,
+                        rules,
+                        request.options.explicit_http(address.port()),
+                    )
+                    .await,
                 )
             })
             .buffer_unordered(budget.min(64)),

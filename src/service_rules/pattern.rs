@@ -1,3 +1,4 @@
+use regex_syntax::ast::{Ast, RepetitionKind, parse::Parser};
 use std::borrow::Cow;
 use std::fmt::Write as _;
 
@@ -72,6 +73,32 @@ fn inline_extended_mode(expression: &str) -> bool {
             })
             .any(|byte| byte == b'x')
     })
+}
+
+pub(super) fn uses_possessive_quantifier(expression: &str) -> bool {
+    let adjacent = ["++", "*+", "?+", "}+"]
+        .iter()
+        .any(|candidate| expression.contains(*candidate));
+    if !(adjacent || expression.contains('+') && inline_extended_mode(expression)) {
+        return false;
+    }
+    Parser::new()
+        .parse(expression)
+        .is_ok_and(|ast| has_possessive_node(&ast))
+}
+
+fn has_possessive_node(ast: &Ast) -> bool {
+    match ast {
+        Ast::Repetition(repeat) => {
+            (repeat.op.kind == RepetitionKind::OneOrMore
+                && matches!(repeat.ast.as_ref(), Ast::Repetition(_)))
+                || has_possessive_node(&repeat.ast)
+        }
+        Ast::Group(group) => has_possessive_node(&group.ast),
+        Ast::Alternation(alternation) => alternation.asts.iter().any(has_possessive_node),
+        Ast::Concat(concat) => concat.asts.iter().any(has_possessive_node),
+        _ => false,
+    }
 }
 
 fn append_byte(output: &mut String, byte: u8) {

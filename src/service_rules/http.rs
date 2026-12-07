@@ -1,7 +1,6 @@
-use super::{Rule, invalid};
+use super::{MAX_COMPATIBILITY_RULES, Rule, invalid};
 use crate::report::Service;
 use aho_corasick::{AhoCorasick, AhoCorasickKind};
-use regex_automata::util::syntax;
 use regex_syntax::hir::{Hir, HirKind};
 use std::collections::BTreeMap;
 use std::io;
@@ -15,15 +14,16 @@ pub(super) struct HttpMatcher {
 
 impl HttpMatcher {
     pub(super) fn parse(source: &str) -> io::Result<Self> {
-        let syntax = syntax::Config::new().unicode(false).utf8(false);
+        let mut remaining = MAX_COMPATIBILITY_RULES;
         let mut positions = BTreeMap::new();
         let mut literals = Vec::new();
         let mut rules = Vec::new();
         for line in source.lines() {
-            let rule = Rule::parse(line)?;
-            let hir = syntax::parse_with(rule.pattern.source(), &syntax)
-                .map_err(|error| invalid(error.to_string()))?;
-            let position = required_literal(&hir)
+            let mut rule = Rule::parse(line)?;
+            let hir = rule.pattern.prepare(&mut remaining)?;
+            let position = hir
+                .as_ref()
+                .and_then(required_literal)
                 .filter(|literal| literal.len() >= 4)
                 .map(|literal| {
                     if let Some(position) = positions.get(literal) {
@@ -82,7 +82,7 @@ mod tests {
     #[test]
     fn literal_filter_keeps_optional_branches_and_first_match() {
         let matcher = HttpMatcher::parse(
-            "match http m%^HTTP/(optional)?(?:alpha|bravo)[0-9]% p/First/\n\
+            "match http m%^HTTP/(optional)?(?:alpha|bravo)(?=[0-9])% p/First/\n\
              match http m|bravo[0-9]| p/Second/\n\
              softmatch http m|^HTTP/| p/Hint/\n",
         )

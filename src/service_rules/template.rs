@@ -1,7 +1,31 @@
-use regex::bytes::Captures;
 use std::io;
 
 const MAX_OUTPUT_BYTES: usize = 256;
+
+pub(super) enum Captures<'a> {
+    Linear(regex::bytes::Captures<'a>),
+    Compatibility(pcre2::bytes::Captures<'a>),
+}
+
+impl<'a> Captures<'a> {
+    fn get(&self, index: usize) -> &'a [u8] {
+        match self {
+            Self::Linear(captures) => captures.get(index).map_or(&[], |value| value.as_bytes()),
+            Self::Compatibility(captures) => {
+                captures.get(index).map_or(&[], |value| value.as_bytes())
+            }
+        }
+    }
+
+    fn name(&self, name: &str) -> &'a [u8] {
+        match self {
+            Self::Linear(captures) => captures.name(name).map_or(&[], |value| value.as_bytes()),
+            Self::Compatibility(captures) => {
+                captures.name(name).map_or(&[], |value| value.as_bytes())
+            }
+        }
+    }
+}
 
 #[derive(Debug)]
 pub(super) struct Template(Vec<Part>);
@@ -54,18 +78,13 @@ impl Template {
         for part in &self.0 {
             let complete = match part {
                 Part::Literal(text) => output.append(text.as_bytes(), false),
-                Part::Index(index) => output.append(captured(captures, *index), true),
-                Part::Name(name) => {
-                    let bytes = captures
-                        .name(name)
-                        .map_or(&[][..], |value| value.as_bytes());
-                    output.append(bytes, true)
-                }
+                Part::Index(index) => output.append(captures.get(*index), true),
+                Part::Name(name) => output.append(captures.name(name), true),
                 Part::Substitute { index, from, to } => {
-                    output.substitute(captured(captures, *index), from, to)
+                    output.substitute(captures.get(*index), from, to)
                 }
                 Part::Integer { index, big_endian } => {
-                    let value = unsigned(captured(captures, *index), *big_endian)?;
+                    let value = unsigned(captures.get(*index), *big_endian)?;
                     output.append(value.to_string().as_bytes(), true)
                 }
             };
@@ -200,10 +219,6 @@ fn read_escape(bytes: &mut impl Iterator<Item = u8>) -> Option<u8> {
     })
 }
 
-fn captured<'a>(captures: &Captures<'a>, index: usize) -> &'a [u8] {
-    captures.get(index).map_or(&[], |value| value.as_bytes())
-}
-
 fn unsigned(bytes: &[u8], big_endian: bool) -> Option<u64> {
     let mut padded = [0; 8];
     if bytes.is_empty() || bytes.len() > padded.len() {
@@ -291,7 +306,7 @@ mod tests {
             .build()
             .unwrap();
         let greeting = b"A\0B\0 1_2_3 \x01\x02 EX: %";
-        let captures = pattern.captures(greeting).unwrap();
+        let captures = Captures::Linear(pattern.captures(greeting).unwrap());
         let template =
             Template::parse(r#"$P(1) $SUBST(2,"\x5f",".") $I(3,">") $I(3,"<") ${text} $$ ${2}x"#)
                 .unwrap();

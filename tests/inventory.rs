@@ -1,5 +1,5 @@
 use serde_json::{Value, json};
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, UdpSocket};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
@@ -60,6 +60,11 @@ fn cli_and_api_inventory_use_the_same_results_and_support_cancellation() {
         format!(
             "fixture-web {tcp}/tcp 0.9\nfixture-other 1/tcp 0.8\nfixture-silent {udp}/udp 0.4\n"
         ),
+    )
+    .unwrap();
+    std::fs::write(
+        cache.path().join("service-matches"),
+        "match fixture m|^Fixture|\n",
     )
     .unwrap();
     let cli = Command::new(binary)
@@ -177,6 +182,48 @@ fn cli_and_api_inventory_use_the_same_results_and_support_cancellation() {
     );
     assert_eq!(status, 200);
     assert_eq!(named["id"], completed["id"]);
+
+    let web = TcpListener::bind("127.0.0.1:0").unwrap();
+    let web_port = web.local_addr().unwrap().port().to_string();
+    let responder = std::thread::spawn(move || {
+        for _ in 0..4 {
+            let (mut stream, _) = web.accept().unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            let mut probe = [0; 18];
+            if stream.read_exact(&mut probe).is_ok() {
+                assert_eq!(&probe, b"GET / HTTP/1.0\r\n\r\n");
+                stream.write_all(b"HTTP/1.0 200 OK\r\nServer: Fixture\r\nContent-Type: text/html\r\n\r\n<title>Test inventory</title>").unwrap();
+            }
+        }
+    });
+    let flags = ["--open", "-p", &web_port, "--http-ports", &web_port];
+    let output = Command::new(binary)
+        .args(["--json", "127.0.0.1"])
+        .args(flags)
+        .env("PORT_CACHE_DIR", cache.path())
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let service = &report["findings"][0]["service"];
+    assert_eq!(service["name"], "http");
+    assert_eq!(service["fingerprint"]["http_title"], "Test inventory");
+    let (status, web) = request(
+        &agent,
+        "POST",
+        &scans,
+        json!({"target":"127.0.0.1","flags":flags}),
+    );
+    assert_eq!(status, 202);
+    let job = format!("{scans}/{}", web["id"].as_str().unwrap());
+    assert_eq!(finished(&agent, &job)["findings"][0]["service"], *service);
+    responder.join().unwrap();
 
     let timeout_flags = |duration| {
         json!({"target":"127.0.0.1","flags":[
