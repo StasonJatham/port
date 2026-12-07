@@ -1,12 +1,14 @@
 # port · TCP and UDP port scanner
 
-<img src="assets/port.png" width="96" height="96" alt="Black-and-white pixel-art network jack">
+<img src="assets/port.png" width="64" height="64" alt="Black-and-white pixel-art network jack">
 
-`port` is a fast TCP and UDP port scanner written in Rust for macOS, Linux, and Windows. Find open ports, identify services, and follow scans in a live terminal UI. Export results as text or JSON, or submit scans through the loopback REST API.
+## Intro
 
-![Completed port scan of scanme.nmap.org with four open ports, Apache version and header, and a service-derived Linux hint.](assets/scanme-detailed-scan.png)
+`port` is a fast Rust port scanner for macOS, Linux, and Windows. Discover open TCP and UDP ports, identify services and versions, and watch findings appear in the terminal. Report in text or JSON, or submit scans through the local REST API.
 
-Scan only systems you own or have explicit permission to test. [Nmap’s Scanme test host](http://scanme.nmap.org/)
+![Finished detailed scan of scanme.nmap.org, showing four open TCP ports, the observed Apache version, and a service-derived Linux hint.](assets/scanme-detailed-scan.png)
+
+Run the examples on loopback or use a target you have permission to scan.
 
 ## Quickstart
 
@@ -22,7 +24,7 @@ port_installer=$(curl -fsSL https://raw.githubusercontent.com/StasonJatham/port/
 & ([scriptblock]::Create((irm https://raw.githubusercontent.com/StasonJatham/port/main/install.ps1)))
 ```
 
-Run `port --version` in the same terminal. Use the same installer to upgrade. [GitHub releases](https://github.com/StasonJatham/port/releases)
+Check `port --version` and `port --help` in the same terminal. Use the same installer to upgrade. [GitHub releases](https://github.com/StasonJatham/port/releases)
 
 ## Examples
 
@@ -34,9 +36,7 @@ port --details -p 22,80,443 -oJ inventory.json 127.0.0.1
 port -sT -sU -p T:8080,U:53 --json 127.0.0.1
 ```
 
-Run `port --help` for the full menu. Use `-p-` to select all 65,535 ports, `-sV` for service identification, `-sC` for built-in read-only checks, and `-O` for TCP fingerprints and OS hints. [Agent skill and CLI reference](.agents/skills/port/SKILL.md)
-
-Select individual inventory checks with `--script`, such as `banner`, `http-title`, `http-server-header`, or `ssl-cert`.
+`--details` combines service identification with the default inventory checks. Use `-p-` for the full port range or `--script` to select built-in checks. [CLI reference and agent skill](.agents/skills/port/SKILL.md)
 
 ### API
 
@@ -55,11 +55,11 @@ curl -fsS http://127.0.0.1:8080/v1/scans \
 curl -fsS 'http://127.0.0.1:8080/v1/scans/SCAN_ID'
 ```
 
-Equivalent submissions share a job ID while active and for up to 60 seconds after completion. [OpenAPI spec](docs/openapi.yaml) · [Standalone Rust web UI example](examples/web-ui/README.md)
+Poll `GET /v1/scans/{id}` for status, coverage, and current findings. `DELETE /v1/scans/{id}` requests cancellation. Equivalent submissions share a job ID while active or retained. [OpenAPI spec](docs/openapi.yaml) · [Rust web UI example](examples/web-ui/README.md)
 
 ## Benchmarks
 
-These measurements ran on an Apple M4 with macOS 27.2.1. The charts show median wall time, CPU time, and peak memory. [Benchmark methods, data, and performance history](docs/BENCHMARKS.md)
+These Apple M4 measurements show median elapsed time, CPU time, and peak memory for discovery. [Methods, versions, and results](docs/BENCHMARKS.md)
 
 ### Full-range loopback TCP
 
@@ -69,13 +69,13 @@ All 42 runs in the paired RustScan comparison found the reference open ports. `p
 
 ### Four-scanner loopback TCP
 
-All 12 runs found the reference open ports. [Masscan test notes](docs/BENCHMARKS.md#masscan-source-review)
+All 12 runs found the reference open ports. Masscan's live run required packet-capture privileges on the test Mac. [Masscan test notes](docs/BENCHMARKS.md#masscan-source-review)
 
 ![Full-range TCP loopback comparison of port, RustScan, Nmap, and Naabu. Peak memory uses a logarithmic scale.](assets/benchmark-loopback-four-way.png)
 
 ### Routed TCP
 
-Both scanners spent most of the full-range run waiting for probe deadlines. [Coverage and open-set comparisons](docs/BENCHMARKS.md#routed-tcp-comparison)
+Both scanners spent most of the full-range run waiting for probe deadlines. The routed target is anonymous. [Coverage and open-set comparisons](docs/BENCHMARKS.md#routed-tcp-comparison)
 
 ![Routed TCP benchmark comparing port and RustScan across 4,096 and 65,535 ports.](assets/benchmark-routed.png)
 
@@ -83,6 +83,8 @@ Across 21 UDP loopback scans, `port`, RustScan, and Naabu all found the same fou
 
 ## Sources and License
 
-`port` and its examples are released under the [MIT License](LICENSE).
+`port` and its examples use the permissive MIT License. [License text](LICENSE)
 
-Thank you to the maintainers and contributors of [Nmap](https://github.com/nmap/nmap), [Naabu](https://github.com/projectdiscovery/naabu), [RustScan](https://github.com/bee-san/RustScan), [Masscan](https://github.com/robertdavidgraham/masscan), and [Ratatui](https://ratatui.rs/). The scanners informed the design and run as separate benchmark tools. Nmap publishes its own licensing terms for its code and fingerprint data. [Nmap Public Source License](https://nmap.org/npsl/npsl-annotated.html)
+Thank you to the maintainers and contributors of the scanners that informed the design and to the Ratatui team for the terminal UI library. [Nmap](https://github.com/nmap/nmap) · [Naabu](https://github.com/projectdiscovery/naabu) · [RustScan](https://github.com/bee-san/RustScan) · [Masscan](https://github.com/robertdavidgraham/masscan) · [Ratatui](https://ratatui.rs/)
+
+Nmap publishes separate license terms for its code, scripts, and fingerprint data. [Nmap Public Source License](https://nmap.org/npsl/npsl-annotated.html)

@@ -7,7 +7,16 @@ description: Use the port Rust CLI or loopback REST API to inventory TCP and UDP
 
 Use the [README quickstart](../../../README.md#quickstart) to install a release. To build from a checkout, run `cargo build --release --locked` and use the resulting `port` executable. A Linux source build needs the distribution's OpenSSL development package and `pkg-config`. Windows source builds use MSVC.
 
-Check `port --version` and `port --help` against the installed build. Run `port serve --help` for the REST server flags or `port update --help` for the passive rules cache. Pick CLI JSON for a one-off scan and the API when you need a job ID, progress polling, or cancellation. Scan one authorized host at a time.
+Check the installed command before selecting flags.
+
+```sh
+port --version
+port --help
+port serve --help
+port update --help
+```
+
+Use CLI JSON for a one-off scan and the API for progress polling or cancellation. Test on loopback or an explicitly authorized host.
 
 ## CLI
 
@@ -21,13 +30,15 @@ port --details -p http,https -oJ inventory.json 127.0.0.1
 | --- | --- |
 | Select ports | `-p` accepts numbers, common service names, and ranges. A `T:` or `U:` selector applies to the following ports until a new selector. `-p-` checks 1–65,535 on the selected protocols. `--exclude-ports` omits a selection. The defaults are 34 TCP and 12 UDP ports. |
 | Select transport | `-sT` uses unprivileged TCP connect and is the default. `-sU` selects UDP. Pass both to scan both protocols. `-6` selects IPv6. `-n` and `-Pn` are accepted since reverse DNS and host discovery are already disabled. |
-| Identify services | `-sV` enables service identification and version evidence. Supported checks include SSH and other greetings, HTTP response headers and TLS peer fingerprints on selected ports, MySQL, MariaDB, Redis, and Memcached. UDP supports DNS on 53, NTP on 123, and read-only SIP OPTIONS on 5060 (`-sU -sV -p sip`). |
+| Identify services | `-sV` enables service identification and version evidence. Supported checks include SSH, POP3, and IMAP greetings, HTTP headers and TLS peer fingerprints on selected ports, MySQL, MariaDB, Redis, and Memcached. UDP supports DNS on 53, NTP on 123, QUIC version advertisements on 443, and read-only SIP OPTIONS on 5060. `--allports` overrides service exclusions in the loaded rule file. |
 | Run inventory checks | Use `-sC` for the default read-only checks. `--script` accepts comma-separated `banner`, `http-title`, `http-server-header`, `ssl-cert`, `http-headers`, `ssh-greeting`, `default`, and `safe` selectors. `--details` combines service identification with the default checks. |
 | Add host context | `-O` reports a service-derived OS hint and, where available, a kernel TCP fingerprint from one established connection per address. The fingerprint includes the port, send MSS, timestamps, and negotiated SACK and window scale where available. `--traceroute` uses the operating system's route utility. `-A` combines service identification, default checks, OS diagnostics, and traceroute. |
 | Control scan timing | `--tcp-timeout` and `--udp-timeout` take a duration in `ms`, `s`, or `m`, with bare numbers in milliseconds. Defaults are 500 ms TCP and 300 ms UDP per attempt. `--max-retries` retries timed-out discovery probes. `--max-rate` caps discovery starts per second across both protocols. |
 | Read and save results | `--json` writes JSON to stdout. `-oJ <file>` writes JSON and `-oN <file>` writes native text. `--open` restricts the report to confirmed open ports. `--plain` disables the live terminal view. |
 
 For automation, check the exit code and `status` and compare `coverage.completed` with `coverage.total`. Preserve the address, protocol, and reason when reporting a finding. TCP timeouts are inconclusive. UDP silence can be `open|filtered`. Only a finding with `state: open` confirms an open port. A service with `confidence: hint` carries less evidence than `observed`.
+
+QUIC lists advertised versions in `service.evidence`. Implicit TLS POP3 and IMAP greetings are read after the native TLS handshake verifies the peer.
 
 ### Built-in inventory checks
 
@@ -42,12 +53,16 @@ The default set used by `-sC`, `--script default`, and `--script safe` includes 
 `port update <file>` validates and caches an independently licensed passive TCP greeting file for CLI service identification. Each successful update replaces the cache. Use `--service-matches <file>` to override it for one scan or `PORT_CACHE_DIR` to relocate the cache.
 
 ```text
+Exclude T:9100
 Probe TCP NULL q||
+totalwaitms 500
 match example m|^Example/([0-9_]+)| p/Example/ v/$SUBST(1,"_",".")/ i/passive greeting/ cpe:/a:example:example:$SUBST(1,"_",".")/
 softmatch example m|^Example|
 ```
 
-The optional `Probe TCP NULL q||` header declares a passive rule set. Rules use Rust byte regexes with optional `i` and `s` flags and accept Nmap-style `\0` byte escapes. Generic TCP captures stop at 512 bytes, EOF, or 150 ms. The matcher also sees the initial bounded MySQL packet on ports 3306 and 3307. A `match` supplies observed evidence. A `softmatch` supplies a hint when built-in identification has no result. A file can contain up to 64 rules in 32 KiB. [Nmap service probe format](https://nmap.org/book/vscan-fileformat.html)
+The optional `Probe TCP NULL q||` header declares a passive rule set. Rules use Rust byte regexes with optional `i` and `s` flags and accept Nmap-style `\0` byte escapes. Generic TCP captures stop at 512 bytes, EOF, or the passive wait deadline. That wait defaults to 150 ms. A `totalwaitms` directive in the TCP NULL section sets it up to a one-second limit. The matcher also sees the initial bounded MySQL packet on ports 3306 and 3307. A `match` supplies observed evidence. A `softmatch` supplies a hint when built-in identification has no result. A file can contain up to 64 rules in 32 KiB. [Nmap service probe format](https://nmap.org/book/vscan-fileformat.html)
+
+An initial `Exclude` uses `-p` syntax with optional TCP and UDP qualifiers. The scanner still discovers those ports and skips their service probes and matches. Supply `--allports` with `-sV` to include them in service identification. [Nmap version detection options](https://nmap.org/book/man-version-detection.html)
 
 Use `$1`, `$P(1)`, `$SUBST(1,"from","to")`, or `$I(1,">")` in metadata templates. The `p` and `v` fields set product and version. The `i`, `h`, `o`, and `d` fields set additional info, hostname, service OS, and device type in `service.fingerprint`. Repeat `cpe:` fields to report multiple CPE URIs. The service OS belongs to that service result. Host diagnostics report their own OS hint. [Nmap Public Source License](https://nmap.org/npsl/npsl-annotated.html)
 
@@ -59,7 +74,7 @@ port serve --allow 127.0.0.1
 
 `serve` binds to `127.0.0.1:8080` by default. `--bind` accepts a loopback socket address. Repeat `--allow <ip>` to approve multiple addresses. All addresses selected for the supplied target must belong to that allowlist. Browser clients use the same origin. Use the [standalone web UI example](../../../examples/web-ui/README.md) for a same-origin proxy.
 
-Start `port serve --allow 127.0.0.1 --service-matches passive.rules` to load a local rule file for TCP service identification. The server validates the file at startup. Restart it to load an updated copy.
+Start `port serve --allow 127.0.0.1 --service-matches passive.rules` to load local rules and service exclusions. The server validates the file at startup. Restart it to load an updated copy.
 
 | Endpoint | Use |
 | --- | --- |
@@ -71,6 +86,7 @@ Start `port serve --allow 127.0.0.1 --service-matches passive.rules` to load a l
 curl -fsS http://127.0.0.1:8080/v1/scans \
   -H 'Content-Type: application/json' \
   -d '{"target":"127.0.0.1","flags":["-sV","-p","22,80,443","--open"]}'
+curl -fsS 'http://127.0.0.1:8080/v1/scans/SCAN_ID'
 ```
 
-The API always returns JSON scan snapshots. Send scan options only. Configure local files when starting the CLI or server. The server runs one active scan and retains completed jobs for up to 60 seconds. A `409` means a different scan is active, and a `404` on a job endpoint means the ID is unknown or has expired or been evicted. Check authorization and origin for a `403`. [OpenAPI contract with request and response schemas](../../../docs/openapi.yaml)
+Replace `SCAN_ID` with the returned `id`. Read progress and partial findings from `report.coverage` and `report.findings`. Send scan flags only. Configure local files at server startup. The server runs one active scan and retains terminal jobs for up to 60 seconds. A `409` means a different scan is active. A `404` on a job endpoint means the ID is unknown or has expired or been evicted. Check authorization and origin for a `403`. [OpenAPI request and response schemas](../../../docs/openapi.yaml)
