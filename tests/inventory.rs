@@ -75,6 +75,21 @@ fn cli_and_api_inventory_use_the_same_results_and_support_cancellation() {
     assert_eq!(cli["coverage"]["completed"], 1);
     assert_eq!(cli["findings"][0]["port"], tcp);
     assert_eq!(cli["findings"][0]["state"], "open");
+    let text = Command::new(binary)
+        .args([
+            "--plain",
+            "--reason",
+            "--version-intensity",
+            "2",
+            "-p",
+            &tcp.to_string(),
+            "127.0.0.1",
+        ])
+        .output()
+        .unwrap();
+    assert!(text.status.success());
+    let text = String::from_utf8(text.stdout).unwrap();
+    assert!(text.contains("REASON") && text.contains("connected"));
 
     let mut server = Server(
         Command::new(binary)

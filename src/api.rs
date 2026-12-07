@@ -202,11 +202,11 @@ struct FingerprintCache {
 }
 
 impl FingerprintCache {
-    async fn rules(&self) -> Result<Arc<RuleSet>, ApiError> {
+    async fn rules(&self, prepare_tcp: bool) -> Result<Arc<RuleSet>, ApiError> {
         let path = self.path.clone().ok_or_else(fingerprints_required)?;
         let mut previous = Arc::clone(&self.previous).lock_owned().await;
         tokio::task::spawn_blocking(move || {
-            let rules = RuleSet::refresh(&path, previous.as_ref())?;
+            let rules = RuleSet::refresh(&path, previous.as_ref(), prepare_tcp)?;
             *previous = Some(Arc::clone(&rules));
             Ok(rules)
         })
@@ -363,7 +363,11 @@ async fn submit(
         ));
     }
     if request.options.needs_service_rules() {
-        request.options.service_rules = Some(api.fingerprints.rules().await?);
+        request.options.service_rules = Some(
+            api.fingerprints
+                .rules(!request.options.tcp.is_empty())
+                .await?,
+        );
     }
     scan::normalize_options(&mut request.options);
 
@@ -429,11 +433,12 @@ mod tests {
             previous: Arc::new(AsyncMutex::new(None)),
         };
         std::fs::write(&path, "match original m|^fixture|\n").unwrap();
-        let initial = cache.rules().await.unwrap();
-        assert!(Arc::ptr_eq(&initial, &cache.rules().await.unwrap()));
+        let initial = cache.rules(true).await.unwrap();
+        assert!(Arc::ptr_eq(&initial, &cache.rules(true).await.unwrap()));
+        assert!(Arc::ptr_eq(&initial, &cache.rules(false).await.unwrap()));
 
         std::fs::write(&path, "match replacement m|^fixture|\n").unwrap();
-        let refreshed = cache.rules().await.unwrap();
+        let refreshed = cache.rules(true).await.unwrap();
         assert!(!Arc::ptr_eq(&initial, &refreshed));
         assert_eq!(initial.identify_tcp(b"fixture").unwrap().name, "original");
         assert_eq!(

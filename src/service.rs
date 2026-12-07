@@ -1,26 +1,28 @@
-use crate::report::{Confidence, Service, ServiceFingerprint};
-use crate::service_rules::{HTTP_REQUEST, HttpTransport, RuleSet};
+use crate::report::{Confidence, Service};
+use crate::service_rules::{HttpTransport, RuleSet};
 use std::io;
 use std::net::SocketAddr;
+use std::sync::Arc;
 use std::time::Duration;
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::io::AsyncReadExt;
 use tokio::net::TcpStream;
-use tokio::time::{Instant, timeout};
+use tokio::time::{Instant, timeout, timeout_at};
 
+mod http;
 mod tls;
 
 const SERVICE_DEADLINE: Duration = Duration::from_secs(2);
 const TLS_HANDSHAKE_WAIT: Duration = Duration::from_millis(500);
 const GREETING_WAIT: Duration = Duration::from_millis(150);
 const GREETING_BYTES: u64 = 512;
-const MAX_HTTP_HEADER_BYTES: usize = 8192;
 
 pub(crate) async fn identify(
     address: SocketAddr,
     target: &str,
-    rules: &RuleSet,
+    rules: &Arc<RuleSet>,
 ) -> io::Result<Option<Service>> {
-    match timeout(SERVICE_DEADLINE, identify_service(address, target, rules)).await {
+    let deadline = Instant::now() + SERVICE_DEADLINE;
+    match timeout_at(deadline, identify_service(address, target, rules, deadline)).await {
         Ok(Err(error)) if socket_exhausted(&error) => Err(error),
         Ok(Ok(service)) => Ok(service),
         _ => Ok(None),
@@ -30,7 +32,8 @@ pub(crate) async fn identify(
 async fn identify_service(
     address: SocketAddr,
     target: &str,
-    rules: &RuleSet,
+    rules: &Arc<RuleSet>,
+    deadline: Instant,
 ) -> io::Result<Option<Service>> {
     let Some(stream) = open(address).await? else {
         return Ok(None);
@@ -38,23 +41,24 @@ async fn identify_service(
     match rules.http_probe(address.port()) {
         Some(HttpTransport::Tls) => {
             match timeout(TLS_HANDSHAKE_WAIT, tls::connect(stream, target)).await {
-                Ok(Ok(mut stream)) => probe_http(&mut stream, "https").await,
+                Ok(Ok(mut stream)) => http::probe(&mut stream, "https", rules, deadline).await,
                 Ok(Err(error)) if socket_exhausted(&error) => Err(error),
                 _ => match open(address).await? {
-                    Some(stream) => match_greeting(stream, rules, false).await,
+                    Some(stream) => match_greeting(stream, rules, false, deadline).await,
                     None => Ok(None),
                 },
             }
         }
-        Some(HttpTransport::Plain) => match_greeting(stream, rules, true).await,
-        None => match_greeting(stream, rules, false).await,
+        Some(HttpTransport::Plain) => match_greeting(stream, rules, true, deadline).await,
+        None => match_greeting(stream, rules, false, deadline).await,
     }
 }
 
 async fn match_greeting(
     mut stream: TcpStream,
-    rules: &RuleSet,
+    rules: &Arc<RuleSet>,
     plain_http: bool,
+    deadline: Instant,
 ) -> io::Result<Option<Service>> {
     let mut banner = Vec::new();
     let wait = rules.passive_wait().unwrap_or(GREETING_WAIT);
@@ -78,60 +82,11 @@ async fn match_greeting(
     }
     if banner.is_empty() {
         if result.is_err() && plain_http {
-            return probe_http(&mut stream, "http").await;
+            return http::probe(&mut stream, "http", rules, deadline).await;
         }
         return Ok(None);
     }
     Ok(rules.identify_tcp(&banner))
-}
-
-async fn probe_http(
-    stream: &mut (impl AsyncRead + AsyncWrite + Unpin),
-    service_name: &str,
-) -> io::Result<Option<Service>> {
-    stream.write_all(HTTP_REQUEST).await?;
-    stream.flush().await?;
-    let mut stream = stream.take(MAX_HTTP_HEADER_BYTES as u64);
-    let mut buffer = Vec::with_capacity(1024);
-    loop {
-        let start = buffer.len().saturating_sub(3);
-        if stream.read_buf(&mut buffer).await? == 0 {
-            break;
-        }
-        if buffer[start..].windows(4).any(|bytes| bytes == b"\r\n\r\n") {
-            let mut headers = [httparse::EMPTY_HEADER; 64];
-            let mut response = httparse::Response::new(&mut headers);
-            if !response
-                .parse(&buffer)
-                .is_ok_and(|status| status.is_complete())
-            {
-                break;
-            }
-            let server = response
-                .headers
-                .iter()
-                .find(|header| header.name.eq_ignore_ascii_case("server"))
-                .map(|header| {
-                    String::from_utf8_lossy(&header.value[..header.value.len().min(512)])
-                        .trim()
-                        .to_owned()
-                });
-            return Ok(Some(Service {
-                name: service_name.into(),
-                confidence: Confidence::Observed,
-                product: server.clone(),
-                version: None,
-                evidence: None,
-                fingerprint: server.map(|header| {
-                    Box::new(ServiceFingerprint {
-                        http_server: Some(header),
-                        ..ServiceFingerprint::default()
-                    })
-                }),
-            }));
-        }
-    }
-    Ok(None)
 }
 
 async fn open(address: SocketAddr) -> io::Result<Option<TcpStream>> {
@@ -166,6 +121,7 @@ fn socket_exhausted(err: &io::Error) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::service_rules::HTTP_REQUEST;
     use tokio::io::AsyncWriteExt;
     use tokio::net::TcpListener;
 
@@ -182,7 +138,7 @@ mod tests {
             address.port()
         )
         .unwrap();
-        let rules = RuleSet::read(file.path()).unwrap();
+        let rules = Arc::new(RuleSet::read(file.path()).unwrap());
 
         let server = tokio::spawn(async move {
             for _ in 0..2 {
@@ -211,7 +167,7 @@ mod tests {
             address.port()
         )
         .unwrap();
-        let rules = RuleSet::read(file.path()).unwrap();
+        let rules = Arc::new(RuleSet::read(file.path()).unwrap());
 
         let server = tokio::spawn(async move {
             let (mut stream, _) = listener.accept().await.unwrap();
@@ -237,6 +193,59 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn http_inventory_reports_the_title_and_cached_product_match() {
+        use std::io::Write;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let mut file = tempfile::NamedTempFile::new().unwrap();
+        writeln!(
+            file,
+            "Probe TCP NULL q||\ntotalwaitms 10\nmatch fixture m|^Fixture|\nProbe TCP GetRequest q|GET / HTTP/1.0\\r\\n\\r\\n|\nports {}\nmatch http m|^HTTP/1\\.1 200 OK\\r\\nServer: Fixture/([0-9.]+)| p/Fixture HTTP/ v/$1/ cpe:/a:example:fixture:$1/",
+            address.port()
+        )
+        .unwrap();
+        let rules = Arc::new(RuleSet::read(file.path()).unwrap());
+
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut request = vec![0; HTTP_REQUEST.len()];
+            stream.read_exact(&mut request).await.unwrap();
+            assert_eq!(request, HTTP_REQUEST);
+            stream
+                .write_all(b"HTTP/1.1 200 OK\r\nServer: Fixture/2.4\r\nContent-Type: text/html\r\nTransfer-Encoding: chunked\r\n\r\n")
+                .await
+                .unwrap();
+            for content in [
+                b"<script>var text = '<title>fake</title>';</script><TITLE>".as_slice(),
+                b"Fixture &amp; Inventory </TITLE>",
+            ] {
+                stream
+                    .write_all(format!("{:x}\r\n", content.len()).as_bytes())
+                    .await
+                    .unwrap();
+                stream.write_all(content).await.unwrap();
+                stream.write_all(b"\r\n").await.unwrap();
+            }
+            stream.write_all(b"0\r\n\r\n").await.unwrap();
+        });
+        let service = identify(address, "127.0.0.1", &rules)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(service.product.as_deref(), Some("Fixture HTTP"));
+        assert_eq!(service.version.as_deref(), Some("2.4"));
+        let fingerprint = service.fingerprint.unwrap();
+        assert_eq!(fingerprint.http_server.as_deref(), Some("Fixture/2.4"));
+        assert_eq!(
+            fingerprint.http_title.as_deref(),
+            Some("Fixture & Inventory")
+        );
+        assert_eq!(fingerprint.cpes, ["cpe:/a:example:fixture:2.4"]);
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
     async fn passive_rules_match_fragmented_binary_banners() {
         use std::io::Write;
 
@@ -247,7 +256,7 @@ mod tests {
 match example m|^\x00\xffhello\r\nVersion ([0-9.]+)$| v/$1/",
             )
             .unwrap();
-        let rules = RuleSet::read(rules.path()).unwrap();
+        let rules = Arc::new(RuleSet::read(rules.path()).unwrap());
 
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
@@ -277,7 +286,7 @@ match example m|^\x00\xffhello\r\nVersion ([0-9.]+)$| v/$1/",
                 b"Probe TCP NULL q||\ntotalwaitms 250\ntcpwrappedms 50\nmatch fixture m|^Fixture|\n",
             )
             .unwrap();
-        let rules = RuleSet::read(rules.path()).unwrap();
+        let rules = Arc::new(RuleSet::read(rules.path()).unwrap());
 
         for (banner, close_after, expected) in [
             ("", Some(0), Some(("tcpwrapped", Confidence::Hint))),

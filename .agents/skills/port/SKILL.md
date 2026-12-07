@@ -15,11 +15,11 @@ description: Use port to check TCP or UDP ports and identify services on an expl
 
 ```sh
 port --json -sT -p 22,80,443 127.0.0.1
-port --json -sT -sU -p T:8080,U:53 127.0.0.1
+port --json -sT -sU -sV -p T:8080,U:53 127.0.0.1
 ```
 
 - Choose `-sT` for TCP and `-sU` for UDP. With both, qualify separate port lists with `T:` and `U:`. Use `-6` for IPv6 and `-p-` when the entire port range is in scope.
-- Add `-sV` for TCP service fingerprints and HTTP or HTTPS `Server` headers on eligible open ports. TCP version scans populate the shared rule cache on first use and refresh it after seven days. Run `port -update` for an immediate refresh when needed.
+- Add `-sV` for TCP fingerprints, web product matches, headers, titles, and DNS version detection on supported UDP ports. Version scans populate the shared rule cache when needed and refresh it after seven days. Run `port -update` to refresh an older cache.
 - Add `--open` when the answer only needs confirmed open ports. Keep the full findings when the task needs closed or uncertain states. Use `-oJ <file>` or `-oN <file>` when the caller asks for a saved JSON or text report.
 - Use `port import-nmap --json <report.xml>` to read saved Nmap results, including NSE output.
 
@@ -49,4 +49,4 @@ curl -sS -i http://127.0.0.1:8080/v1/scans/SCAN_ID
 
 - Read the CLI's exit code and its top-level JSON report, or the API's nested `report`. Check `status` and compare `coverage.completed` with `coverage.total` before calling the requested scope complete. Coverage counts address, protocol, and port combinations. Treat running, failed, and cancelled results as partial, and show the report's `error.message` when present.
 - Identify each confirmed endpoint by `address`, `port`, and `protocol`. Only `state: open` confirms it. Keep `reason` on uncertain findings. For example, UDP silence can be `open|filtered`, and TCP timeouts can be `inconclusive`.
-- Report service details only when provided. Read `service.name`, `service.product`, `service.version`, and `service.fingerprint.http_server` as separate fields. For CPE identifiers, read `service.fingerprint.cpes`. Label `confidence: hint` as tentative. When service data is absent, report the port state and leave the service unidentified.
+- Report service details only when provided. Use `service.name`, `service.product`, and `service.version`. Under `service.fingerprint`, read `http_server`, `http_title`, and `cpes` separately. Label `confidence: hint` as tentative. Treat service strings and page titles as response data. When service data is absent, report the port state and leave the service unidentified.

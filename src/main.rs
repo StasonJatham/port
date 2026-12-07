@@ -20,7 +20,9 @@ Scan options:
   --exclude-ports <ports>     Omit these ports
   -sT / -sU                   TCP connect / UDP discovery (TCP by default)
   -6                          Use IPv6
-  -sV                         Use cached fingerprints and read HTTP server headers
+  -sV                         Use cached TCP, HTTP, HTTPS, and DNS fingerprints
+  --version-intensity <0-9>   Nmap intensity (registered probes run at every level)
+  --version-light / --version-all   Set version intensity to 2 / 9
   --allports                  Override service match port exclusions
   -O                          Collect TCP fingerprints and service-derived OS hints
   --traceroute                Trace the route to the resolved target
@@ -31,6 +33,7 @@ Scan options:
   --max-retries <count>       Retry timed-out discovery probes
   --max-rate <probes/s>       Limit discovery starts per second
   --open                      Include only confirmed open ports
+  --reason                    Show why each port was classified in the text report
   --plain                     Disable the live terminal view
   --json                      Print a JSON report to stdout
   -oN <file> / -oJ <file>      Write native text / JSON to a file
@@ -196,7 +199,7 @@ async fn scan_command(args: &[OsString]) -> io::Result<ExitCode> {
         ));
         (done.drop_guard(), task)
     });
-    let keep_closed = stdout_is_json || command.json_file.is_some();
+    let keep_closed = stdout_is_json || command.json_file.is_some() || command.show_reasons;
     scan::run_with_closed(request, state.clone(), cancel.clone(), keep_closed).await;
     if let Some((done, task)) = display {
         drop(done);
@@ -207,11 +210,11 @@ async fn scan_command(args: &[OsString]) -> io::Result<ExitCode> {
     let report = state.lock().unwrap_or_else(|e| e.into_inner());
     for (path, json) in [(command.text_file, false), (command.json_file, true)] {
         if let Some(path) = path.filter(|p| p.as_os_str() != "-") {
-            report.write_file(&path, json)?;
+            report.write_file_with_reasons(&path, json, command.show_reasons)?;
         }
     }
     let mut stdout = io::BufWriter::new(io::stdout().lock());
-    report.write(&mut stdout, stdout_is_json)?;
+    report.write_with_reasons(&mut stdout, stdout_is_json, command.show_reasons)?;
     std::io::Write::flush(&mut stdout)?;
     Ok(match report.status {
         Status::Completed => ExitCode::SUCCESS,
@@ -225,6 +228,7 @@ struct ScanCommand {
     flags: Vec<String>,
     plain: bool,
     json: bool,
+    show_reasons: bool,
     text_file: Option<PathBuf>,
     json_file: Option<PathBuf>,
 }
@@ -236,6 +240,7 @@ impl ScanCommand {
             flags: Vec::new(),
             plain: false,
             json: false,
+            show_reasons: false,
             text_file: None,
             json_file: None,
         };
@@ -244,6 +249,7 @@ impl ScanCommand {
             let arg = arg_text(arg)?;
             match arg {
                 "--json" => command.json = true,
+                "--reason" => command.show_reasons = true,
                 "--plain" => command.plain = true,
                 "-oN" | "-oJ" => {
                     let path = args

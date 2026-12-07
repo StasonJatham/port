@@ -4,19 +4,24 @@ use regex::bytes::{Regex, RegexBuilder};
 use regex_automata::{Input, MatchKind, PatternSet, meta, nfa::thompson, util::syntax};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
+use std::ops::Range;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, SystemTime};
+use tokio::sync::OnceCell;
 
+mod http;
 mod import;
 mod pattern;
 mod template;
 
 use template::Template;
 
-const MAX_FILE_BYTES: usize = 1024 * 1024;
+const MAX_FILE_BYTES: usize = 2 * 1024 * 1024;
 const MAX_PROBE_FILE_BYTES: usize = 8 * 1024 * 1024;
 const MAX_RULES: usize = 4096;
+const MAX_HTTP_RULES: usize = 8192;
+const MAX_DNS_RULES: usize = 256;
 const MAX_UNINDEXED_RULES: usize = 64;
 const INDEX_BATCH_RULES: usize = 256;
 const MAX_LINE_BYTES: usize = 4096;
@@ -27,6 +32,10 @@ const MAX_GREETING_BYTES: usize = 512;
 const MAX_PASSIVE_WAIT_MS: u32 = 1_000;
 const HTTP_PROBE_HEADER: &str = "\nProbe TCP GetRequest q|GET / HTTP/1.0\\r\\n\\r\\n|\n";
 pub(crate) const HTTP_REQUEST: &[u8] = b"GET / HTTP/1.0\r\n\r\n";
+const DNS_PROBE_HEADER: &str = "\nProbe UDP DNSVersionBindReq q|\\0\\x06\\x01\\0\\0\\x01\\0\\0\\0\\0\\0\\0\\x07version\\x04bind\\0\\0\\x10\\0\\x03|\n";
+pub(crate) const DNS_REQUEST: &[u8] =
+    b"\0\x06\x01\0\0\x01\0\0\0\0\0\0\x07version\x04bind\0\0\x10\0\x03";
+const DNS_INVENTORY_PORTS: &[u16] = &[53, 1967, 2967, 26198];
 const CACHE_AGE: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 const REFRESH_RETRY: Duration = Duration::from_secs(5 * 60);
 const SCAN_REFRESH_TIMEOUT: Duration = Duration::from_secs(5);
@@ -35,13 +44,33 @@ const UPDATE_TIMEOUT: Duration = Duration::from_secs(30);
 #[derive(Debug)]
 pub(crate) struct RuleSet {
     source: String,
-    rules: Vec<Rule>,
-    index: Vec<meta::Regex>,
+    passive: Option<Matcher>,
+    http_rules: Option<HttpRules>,
+    dns_rules: Option<DnsRules>,
     excluded_tcp: Vec<u16>,
     http_ports: Vec<u16>,
     https_ports: Vec<u16>,
     passive_wait: Option<Duration>,
     tcpwrapped_wait: Option<Duration>,
+}
+
+#[derive(Debug)]
+struct Matcher {
+    rules: Vec<Rule>,
+    index: Vec<meta::Regex>,
+}
+
+#[derive(Debug)]
+struct HttpRules {
+    source: Range<usize>,
+    matcher: OnceCell<Option<http::HttpMatcher>>,
+}
+
+#[derive(Debug)]
+struct DnsRules {
+    ports: Vec<u16>,
+    source: Range<usize>,
+    matcher: OnceLock<Option<Matcher>>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -115,7 +144,12 @@ struct Metadata {
 
 impl Options {
     pub(crate) fn needs_service_rules(&self) -> bool {
-        self.version && !self.tcp.is_empty()
+        self.version
+            && (!self.tcp.is_empty()
+                || self
+                    .udp
+                    .iter()
+                    .any(|port| DNS_INVENTORY_PORTS.contains(port)))
     }
 
     pub fn service_match_cache() -> Option<PathBuf> {
@@ -160,7 +194,7 @@ impl Options {
             .ok_or_else(|| invalid("could not find the fingerprint cache directory"))?;
         let lock = refresh_lock(&cache)?;
         mark_attempt(&lock)?;
-        import::update(&cache, UPDATE_TIMEOUT).map(|(_, counts)| counts)
+        import::update(&cache, UPDATE_TIMEOUT, false).map(|(_, counts)| counts)
     }
 }
 
@@ -229,23 +263,28 @@ impl RuleSet {
         Self::parse(read_source(
             path,
             MAX_FILE_BYTES,
-            "service match rules exceed 1 MiB",
+            "service match rules exceed 2 MiB",
         )?)
     }
 
-    pub(crate) fn refresh(path: &Path, previous: Option<&Arc<Self>>) -> io::Result<Arc<Self>> {
-        Self::refresh_with(path, previous, |path| {
-            import::update(path, SCAN_REFRESH_TIMEOUT).map(|(rules, _)| rules)
+    pub(crate) fn refresh(
+        path: &Path,
+        previous: Option<&Arc<Self>>,
+        prepare_tcp: bool,
+    ) -> io::Result<Arc<Self>> {
+        Self::refresh_with(path, previous, prepare_tcp, |path| {
+            import::update(path, SCAN_REFRESH_TIMEOUT, prepare_tcp).map(|(rules, _)| rules)
         })
     }
 
     fn refresh_with(
         path: &Path,
         previous: Option<&Arc<Self>>,
+        prepare_tcp: bool,
         download: impl FnOnce(&Path) -> io::Result<Self>,
     ) -> io::Result<Arc<Self>> {
         if cache_recent(path) {
-            return Self::cached(path, previous);
+            return Self::cached(path, previous, prepare_tcp);
         }
 
         let updated = (|| {
@@ -259,37 +298,75 @@ impl RuleSet {
         })();
         match updated {
             Ok(Some(rules)) => Ok(Arc::new(rules)),
-            Ok(None) => Self::cached(path, previous),
-            Err(error) => Self::cached(path, previous).or(Err(error)),
+            Ok(None) => Self::cached(path, previous, prepare_tcp),
+            Err(error) => Self::cached(path, previous, prepare_tcp).or(Err(error)),
         }
     }
 
-    fn cached(path: &Path, previous: Option<&Arc<Self>>) -> io::Result<Arc<Self>> {
-        let source = read_source(path, MAX_FILE_BYTES, "service match rules exceed 1 MiB")?;
-        if let Some(previous) = previous.filter(|previous| previous.source == source) {
+    fn cached(
+        path: &Path,
+        previous: Option<&Arc<Self>>,
+        prepare_tcp: bool,
+    ) -> io::Result<Arc<Self>> {
+        let source = read_source(path, MAX_FILE_BYTES, "service match rules exceed 2 MiB")?;
+        if let Some(previous) = previous.filter(|previous| {
+            previous.source == source && (!prepare_tcp || previous.passive.is_some())
+        }) {
             return Ok(Arc::clone(previous));
         }
-        Self::parse(source).map(Arc::new)
+        Self::parse_for(source, prepare_tcp).map(Arc::new)
     }
 
+    #[cfg(test)]
     fn parse(source: String) -> io::Result<Self> {
-        let (passive, http_ports, https_ports) = match source.split_once(HTTP_PROBE_HEADER) {
-            Some((passive, http)) => {
-                let (plain, tls) = http
-                    .trim_end()
-                    .split_once('\n')
-                    .unwrap_or((http.trim_end(), ""));
-                let plain = http_probe_ports(plain, "ports ")?;
-                let tls = if tls.is_empty() {
-                    Vec::new()
-                } else {
-                    http_probe_ports(tls, "sslports ")?
-                };
-                (passive, plain, tls)
+        Self::parse_for(source, true)
+    }
+
+    fn parse_for(source: String, prepare_tcp: bool) -> io::Result<Self> {
+        let (tcp, dns_rules) = match source.split_once(DNS_PROBE_HEADER) {
+            Some((tcp, dns)) => {
+                let (ports, rules) = dns.split_once('\n').unwrap_or((dns, ""));
+                let ports = probe_ports(ports, "ports ")?;
+                validate_match_lines(rules, MAX_DNS_RULES, dns_match_line)?;
+                let range = source.len() - rules.len()..source.len();
+                (
+                    tcp,
+                    Some(DnsRules {
+                        ports,
+                        source: range,
+                        matcher: OnceLock::new(),
+                    }),
+                )
             }
-            None => (source.as_str(), Vec::new(), Vec::new()),
+            None => (source.as_str(), None),
+        };
+        let (passive, http_ports, https_ports, http_rules) = match tcp.split_once(HTTP_PROBE_HEADER)
+        {
+            Some((passive, http)) => {
+                let (plain, tail) = http.split_once('\n').unwrap_or((http, ""));
+                let plain = probe_ports(plain, "ports ")?;
+                let (tls, rules) = if tail.starts_with("sslports ") {
+                    let (tls, rules) = tail.split_once('\n').unwrap_or((tail, ""));
+                    (probe_ports(tls, "sslports ")?, rules)
+                } else {
+                    (Vec::new(), tail)
+                };
+                let rules = if rules.trim().is_empty() {
+                    None
+                } else {
+                    validate_match_lines(rules, MAX_HTTP_RULES, http_match_line)?;
+                    let offset = tcp.len() - rules.len();
+                    Some(HttpRules {
+                        source: offset..tcp.len(),
+                        matcher: OnceCell::new(),
+                    })
+                };
+                (passive, plain, tls, rules)
+            }
+            None => (tcp, Vec::new(), Vec::new(), None),
         };
         let mut rules = Vec::new();
+        let mut rule_count = 0;
         let mut header_seen = false;
         let mut excluded = None;
         let mut passive_wait = None;
@@ -309,7 +386,7 @@ impl RuleSet {
             let (directive, value) = line.split_once(char::is_whitespace).unwrap_or((line, ""));
             match directive {
                 "Exclude" => {
-                    if excluded.is_some() || header_seen || !rules.is_empty() {
+                    if excluded.is_some() || header_seen || rule_count != 0 {
                         return Err(line_error(invalid(
                             "Exclude can only appear once before the probe header and rules",
                         )));
@@ -321,7 +398,7 @@ impl RuleSet {
                     );
                 }
                 "Probe" => {
-                    if header_seen || !rules.is_empty() || !passive_header(line) {
+                    if header_seen || rule_count != 0 || !passive_header(line) {
                         return Err(line_error(invalid(
                             "only an optional initial Probe TCP NULL q|| header is supported",
                         )));
@@ -344,18 +421,152 @@ impl RuleSet {
                         .map(|value| Duration::from_millis(value.min(MAX_PASSIVE_WAIT_MS).into()));
                 }
                 _ => {
-                    if rules.len() == MAX_RULES {
+                    if rule_count == MAX_RULES {
                         return Err(line_error(invalid(
                             "service match rules exceed the 4,096-rule limit",
                         )));
                     }
-                    rules.push((index + 1, Rule::parse(line).map_err(line_error)?));
+                    rule_count += 1;
+                    if prepare_tcp {
+                        rules.push((index + 1, Rule::parse(line).map_err(line_error)?));
+                    } else if !matches!(directive, "match" | "softmatch") {
+                        return Err(line_error(syntax_error()));
+                    }
                 }
             }
         }
-        if rules.is_empty() {
+        if rule_count == 0 {
             return Err(invalid("service match file has no rules"));
         }
+        let (excluded_tcp, _) = excluded.unwrap_or_default();
+        Ok(Self {
+            source,
+            passive: prepare_tcp.then(|| Matcher::build(rules)).transpose()?,
+            http_rules,
+            dns_rules,
+            excluded_tcp,
+            http_ports,
+            https_ports,
+            passive_wait,
+            tcpwrapped_wait,
+        })
+    }
+
+    fn excludes(&self, port: u16) -> bool {
+        self.excluded_tcp.binary_search(&port).is_ok()
+    }
+
+    pub(crate) fn passive_wait(&self) -> Option<Duration> {
+        self.passive_wait
+    }
+
+    pub(crate) fn tcpwrapped_wait(&self) -> Option<Duration> {
+        self.tcpwrapped_wait
+    }
+
+    pub(crate) fn http_probe(&self, port: u16) -> Option<HttpTransport> {
+        if self.https_ports.binary_search(&port).is_ok() {
+            Some(HttpTransport::Tls)
+        } else if self.http_ports.binary_search(&port).is_ok() {
+            Some(HttpTransport::Plain)
+        } else {
+            None
+        }
+    }
+
+    pub(crate) fn identify_tcp(&self, greeting: &[u8]) -> Option<Service> {
+        self.passive
+            .as_ref()?
+            .identify(&greeting[..greeting.len().min(MAX_GREETING_BYTES)])
+    }
+
+    pub(crate) fn dns_probe(&self, port: u16) -> bool {
+        DNS_INVENTORY_PORTS.contains(&port)
+            && self
+                .dns_rules
+                .as_ref()
+                .is_some_and(|dns| dns.ports.binary_search(&port).is_ok())
+    }
+
+    pub(crate) fn identify_dns(&self, response: &[u8]) -> Option<Service> {
+        let dns = self.dns_rules.as_ref()?;
+        if response.len() < DNS_REQUEST.len()
+            || response[..2] != DNS_REQUEST[..2]
+            || response[2] & 0xf8 != 0x80
+            || response[4..6] != [0, 1]
+            || !response[12..DNS_REQUEST.len()].eq_ignore_ascii_case(&DNS_REQUEST[12..])
+        {
+            return None;
+        }
+        let matcher = dns
+            .matcher
+            .get_or_init(|| Matcher::parse(&self.source[dns.source.clone()]).ok());
+        matcher
+            .as_ref()
+            .and_then(|matcher| matcher.identify(response))
+            .or_else(|| {
+                Some(Service {
+                    name: "domain".into(),
+                    confidence: Confidence::Observed,
+                    product: None,
+                    version: None,
+                    evidence: Some("DNS version query response".into()),
+                    fingerprint: None,
+                })
+            })
+    }
+
+    pub(crate) async fn identify_http(self: &Arc<Self>, response: &[u8]) -> Option<Service> {
+        let http = self.http_rules.as_ref()?;
+        let matcher = http
+            .matcher
+            .get_or_init(|| async {
+                let rule_set = Arc::clone(self);
+                let range = http.source.clone();
+                tokio::task::spawn_blocking(move || {
+                    http::HttpMatcher::parse(&rule_set.source[range])
+                })
+                .await
+                .ok()
+                .and_then(Result::ok)
+            })
+            .await;
+        matcher.as_ref()?.identify(response)
+    }
+}
+
+fn validate_match_lines(source: &str, max: usize, allowed: fn(&str) -> bool) -> io::Result<()> {
+    for (index, line) in source.lines().enumerate() {
+        if index >= max || line.len() > MAX_LINE_BYTES || !allowed(line) {
+            return Err(invalid("invalid Nmap active match rule"));
+        }
+    }
+    Ok(())
+}
+
+fn http_match_line(line: &str) -> bool {
+    let mut fields = line.split_whitespace();
+    matches!(fields.next(), Some("match" | "softmatch"))
+        && matches!(fields.next(), Some("http" | "http-proxy"))
+}
+
+fn dns_match_line(line: &str) -> bool {
+    let mut fields = line.split_whitespace();
+    matches!(fields.next(), Some("match" | "softmatch"))
+        && matches!(fields.next(), Some("domain" | "dns"))
+}
+
+impl Matcher {
+    fn parse(source: &str) -> io::Result<Self> {
+        let rules = source
+            .lines()
+            .enumerate()
+            .map(|(line, rule)| Rule::parse(rule).map(|rule| (line + 1, rule)))
+            .collect::<io::Result<Vec<_>>>()?;
+        Self::build(rules)
+    }
+
+    fn build(mut rules: Vec<(usize, Rule)>) -> io::Result<Self> {
         rules.sort_by_key(|(_, rule)| rule.soft);
         let index = if rules.len() > MAX_UNINDEXED_RULES {
             let validator = Pattern::validator();
@@ -394,7 +605,7 @@ impl RuleSet {
                         .collect::<io::Result<Vec<_>>>()?;
                     builder
                         .build_many_from_hir(&patterns)
-                        .map_err(|error| invalid(format!("invalid passive regex index: {error}")))
+                        .map_err(|error| invalid(format!("invalid service regex index: {error}")))
                 })
                 .collect::<io::Result<Vec<_>>>()?
         } else {
@@ -407,43 +618,10 @@ impl RuleSet {
             Vec::new()
         };
         let rules = rules.into_iter().map(|(_, rule)| rule).collect();
-        let (excluded_tcp, _) = excluded.unwrap_or_default();
-        Ok(Self {
-            source,
-            rules,
-            index,
-            excluded_tcp,
-            http_ports,
-            https_ports,
-            passive_wait,
-            tcpwrapped_wait,
-        })
+        Ok(Self { rules, index })
     }
 
-    fn excludes(&self, port: u16) -> bool {
-        self.excluded_tcp.binary_search(&port).is_ok()
-    }
-
-    pub(crate) fn passive_wait(&self) -> Option<Duration> {
-        self.passive_wait
-    }
-
-    pub(crate) fn tcpwrapped_wait(&self) -> Option<Duration> {
-        self.tcpwrapped_wait
-    }
-
-    pub(crate) fn http_probe(&self, port: u16) -> Option<HttpTransport> {
-        if self.https_ports.binary_search(&port).is_ok() {
-            Some(HttpTransport::Tls)
-        } else if self.http_ports.binary_search(&port).is_ok() {
-            Some(HttpTransport::Plain)
-        } else {
-            None
-        }
-    }
-
-    pub(crate) fn identify_tcp(&self, greeting: &[u8]) -> Option<Service> {
-        let greeting = &greeting[..greeting.len().min(MAX_GREETING_BYTES)];
+    fn identify(&self, greeting: &[u8]) -> Option<Service> {
         if self.index.is_empty() {
             return self.rules.iter().find_map(|rule| rule.identify(greeting));
         }
@@ -462,7 +640,7 @@ impl RuleSet {
     }
 }
 
-fn http_probe_ports(line: &str, prefix: &str) -> io::Result<Vec<u16>> {
+fn probe_ports(line: &str, prefix: &str) -> io::Result<Vec<u16>> {
     let ports = line
         .strip_prefix(prefix)
         .filter(|value| {
@@ -472,7 +650,7 @@ fn http_probe_ports(line: &str, prefix: &str) -> io::Result<Vec<u16>> {
                     .bytes()
                     .all(|byte| byte.is_ascii_digit() || matches!(byte, b'-' | b','))
         })
-        .ok_or_else(|| invalid("invalid Nmap GetRequest port list"))?;
+        .ok_or_else(|| invalid("invalid Nmap probe port list"))?;
     select(ports, true, false)
         .map(|(tcp, _)| tcp)
         .map_err(invalid)
@@ -554,6 +732,7 @@ impl Rule {
             os: render(&self.metadata.os),
             device: render(&self.metadata.device),
             http_server: None,
+            http_title: None,
             cpes: self
                 .metadata
                 .cpes
@@ -577,7 +756,7 @@ impl Rule {
             },
             product: render(&self.metadata.product),
             version: render(&self.metadata.version),
-            evidence: Some(clean(greeting)),
+            evidence: Some(clean(&greeting[..greeting.len().min(MAX_GREETING_BYTES)])),
             fingerprint: has_fingerprint.then(|| Box::new(fingerprint)),
         })
     }
@@ -751,7 +930,7 @@ mod tests {
         }
         source.push_str("match fallback m|^PROBE.*MARK|is\n");
         let rules = RuleSet::parse(source).unwrap();
-        assert_eq!(rules.index.len(), 2);
+        assert_eq!(rules.passive.as_ref().unwrap().index.len(), 2);
         let priority = rules.identify_tcp(b"PROBE\nmark\x0022.4").unwrap();
         assert_eq!(priority.name, "priority");
         assert_eq!(priority.version.as_deref(), Some("22.4"));
@@ -873,10 +1052,10 @@ mod tests {
         let cache = dir.path().join("cache").join("service-matches");
         let first = "Probe TCP NULL q||\nmatch fixture m|^hello| p/First/\n";
         let second = "Probe TCP NULL q||\nmatch fixture m|^hello| p/Second/\n";
-        import::install(first, &cache).unwrap();
-        assert!(import::install("invalid", &cache).is_err());
+        import::install(first, &cache, true).unwrap();
+        assert!(import::install("invalid", &cache, true).is_err());
         assert_eq!(fs::read_to_string(&cache).unwrap(), first);
-        import::install(second, &cache).unwrap();
+        import::install(second, &cache, true).unwrap();
         let rules = RuleSet::read(&cache).unwrap();
         assert_eq!(rules.source, second);
     }
@@ -887,13 +1066,14 @@ mod tests {
         let cache = directory.path().join("service-matches");
         let original = "Probe TCP NULL q||\nmatch original m|^fixture|\n";
         let revised = "Probe TCP NULL q||\nmatch revised m|^fixture|\n";
-        let first = RuleSet::refresh_with(&cache, None, |path| {
-            import::install(original, path).map(|(rules, _)| rules)
+        let first = RuleSet::refresh_with(&cache, None, true, |path| {
+            import::install(original, path, true).map(|(rules, _)| rules)
         })
         .unwrap();
-        let fresh =
-            RuleSet::refresh_with(&cache, Some(&first), |_| panic!("fresh cache downloaded"))
-                .unwrap();
+        let fresh = RuleSet::refresh_with(&cache, Some(&first), true, |_| {
+            panic!("fresh cache downloaded")
+        })
+        .unwrap();
         assert!(Arc::ptr_eq(&first, &fresh));
 
         File::open(&cache)
@@ -904,12 +1084,13 @@ mod tests {
         attempt
             .set_modified(SystemTime::now() - REFRESH_RETRY - Duration::from_secs(1))
             .unwrap();
-        let stale =
-            RuleSet::refresh_with(&cache, Some(&first), |_| Err(io::Error::other("offline")))
-                .unwrap();
+        let stale = RuleSet::refresh_with(&cache, Some(&first), true, |_| {
+            Err(io::Error::other("offline"))
+        })
+        .unwrap();
         assert!(Arc::ptr_eq(&first, &stale));
         assert_eq!(fs::read_to_string(&cache).unwrap(), original);
-        RuleSet::refresh_with(&cache, Some(&first), |_| {
+        RuleSet::refresh_with(&cache, Some(&first), true, |_| {
             panic!("retry backoff was ignored")
         })
         .unwrap();
@@ -917,8 +1098,8 @@ mod tests {
         attempt
             .set_modified(SystemTime::now() - REFRESH_RETRY - Duration::from_secs(1))
             .unwrap();
-        let updated = RuleSet::refresh_with(&cache, Some(&first), |path| {
-            import::install(revised, path).map(|(rules, _)| rules)
+        let updated = RuleSet::refresh_with(&cache, Some(&first), true, |path| {
+            import::install(revised, path, true).map(|(rules, _)| rules)
         })
         .unwrap();
         assert_eq!(first.identify_tcp(b"fixture").unwrap().name, "original");

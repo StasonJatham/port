@@ -249,7 +249,7 @@ fn record(
         attempt.retries_left -= 1;
         retries.push(attempt);
     } else {
-        progress.record(address, Protocol::Tcp, outcome);
+        progress.record(address, Protocol::Tcp, outcome, None);
     }
     Ok(())
 }

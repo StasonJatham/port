@@ -10,6 +10,18 @@ Nmap uses `-T4` and skips host discovery, DNS, and retries. Naabu uses connect m
 
 ## Portable Mio TCP discovery
 
+### Web and DNS inventory build
+
+Five rotating rounds on Apple M4 scanned all 65,535 TCP ports with a 512-socket budget, a 500 ms timeout, and one attempt per port. All runs matched the independent loopback open set. Both `port` builds reported complete coverage. Discovery ran with service identification disabled.
+
+| Scanner | Median wall | p95 wall | Median CPU | Median peak RSS |
+| --- | ---: | ---: | ---: | ---: |
+| `port` with web and DNS inventory | 0.753 s | 0.991 s | 0.746 s | 3.23 MiB |
+| `port` v0.2.0 release | 0.750 s | 0.761 s | 0.714 s | 3.23 MiB |
+| RustScan 2.4.1 | 0.836 s | 0.893 s | 0.809 s | 4.73 MiB |
+
+The new build scanned about 87,100 ports/s at the median, close to the release's 87,400 ports/s. The p95 is the slowest of five samples.
+
 ### v0.2.0 verification
 
 Five rotating full-range rounds on Apple M4 compared the release build, the preceding `be6c81f` build and RustScan 2.4.1. All 15 scans matched the independent loopback open set. Both `port` builds completed every one of the 65,535 probes per run.
@@ -47,6 +59,19 @@ The full release with the Mio TCP engine at `1c9fc7c` ran against RustScan 2.4.1
 | RustScan | 0.928 s | 0.895 s | 4.58 MiB | 3/3 |
 | Nmap | 0.893 s | 0.873 s | 13.27 MiB | 3/3 |
 | Naabu | 4.326 s | 5.126 s | 354.94 MiB | 3/3 |
+
+## Native web and DNS version inventory
+
+Five paired runs on Apple M4 scanned 65,527 TCP ports after excluding unrelated loopback listeners. Native `port -sV` used cached upstream fingerprint rules. RustScan 2.4.1 launched Nmap 7.993 with `-sV --version-light` and the `http-server-header` and `http-title` scripts on the discovered ports. Each run matched the reference open set, OpenSSH and HTTPS product versions and CPEs, and both HTTP and HTTPS `Server` headers and titles. CPU includes child processes. Peak RSS is the highest process peak within each run. Both tools produced their own reports.
+
+| Scanner | Median wall | p95 wall | Median CPU | Median peak RSS |
+| --- | ---: | ---: | ---: | ---: |
+| Native `port -sV` | 2.179 s | 2.266 s | 0.842 s | 54.66 MiB |
+| RustScan with Nmap follow-up | 12.367 s | 12.446 s | 0.987 s | 184.91 MiB |
+
+Prefiltering web rules by required literals reduced median peak RSS from 65.78 to 54.66 MiB compared with compiling the full web rule index. In nine paired scans of the HTTPS listener alone, the additional web metadata raised median wall time from 64.4 to 109.1 ms, CPU from 61.3 to 105.6 ms, and peak RSS from 33.48 to 51.33 MiB versus the published `v0.2.0` binary. These runs restarted the CLI with the rules already on disk.
+
+Nine paired UDP DNS scans used a fixture that replied to the DNS version request. The new build reported `open` with the fixture's BIND version and CPE in 11.5 ms median wall time, with 8.6 ms CPU and 6.78 MiB peak RSS. The published `v0.2.0` sent an empty datagram and reported `open|filtered` after 130.6 ms median wall time, using 4.3 ms CPU and 2.92 MiB peak RSS. This comparison measures a confirmed finding versus a probe timeout.
 
 ## TCP inventory with HTTP and HTTPS headers
 

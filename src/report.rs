@@ -77,6 +77,8 @@ pub struct ServiceFingerprint {
     pub device: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub http_server: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub http_title: Option<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub cpes: Vec<String>,
 }
@@ -209,7 +211,16 @@ impl ScanReport {
             .sort_unstable_by_key(|row| (row.address, row.protocol, row.port));
     }
 
-    pub fn write(&self, mut out: impl Write, json: bool) -> io::Result<()> {
+    pub fn write(&self, out: impl Write, json: bool) -> io::Result<()> {
+        self.write_with_reasons(out, json, false)
+    }
+
+    pub fn write_with_reasons(
+        &self,
+        mut out: impl Write,
+        json: bool,
+        show_reasons: bool,
+    ) -> io::Result<()> {
         if json {
             serde_json::to_writer(&mut out, self)?;
             return writeln!(out);
@@ -219,18 +230,26 @@ impl ScanReport {
         let visible = self
             .findings
             .iter()
-            .filter(|row| row.state != PortState::Closed);
+            .filter(|row| show_reasons || row.state != PortState::Closed);
+        let reason_width = show_reasons.then(|| {
+            visible
+                .clone()
+                .map(|row| row.reason.len())
+                .max()
+                .unwrap_or_default()
+                .max("REASON".len())
+        });
         let width = visible
             .clone()
             .map(|row| row.address.to_string().len())
             .max();
         if let Some(width) = width {
             let width = width.max("ADDRESS".len());
-            writeln!(
-                out,
-                "{:<width$} {:<10} {:<14} SERVICE",
-                "ADDRESS", "PORT", "STATE"
-            )?;
+            write!(out, "{:<width$} {:<10} {:<14} ", "ADDRESS", "PORT", "STATE")?;
+            if let Some(width) = reason_width {
+                write!(out, "{:<width$} ", "REASON")?;
+            }
+            writeln!(out, "SERVICE")?;
         }
         let width = width.unwrap_or_default().max("ADDRESS".len());
         for row in visible {
@@ -253,12 +272,16 @@ impl ScanReport {
                     service.push_str(&display_safe(value));
                 }
             }
-            writeln!(
+            write!(
                 out,
-                "{:<width$} {port:<10} {:<14} {service}",
+                "{:<width$} {port:<10} {:<14} ",
                 row.address.to_string(),
                 row.state.label()
             )?;
+            if let Some(width) = reason_width {
+                write!(out, "{:<width$} ", row.reason)?;
+            }
+            writeln!(out, "{service}")?;
             if let Some(fingerprint) = row
                 .service
                 .as_ref()
@@ -269,6 +292,16 @@ impl ScanReport {
                     ("Hostname", fingerprint.hostname.as_deref()),
                     ("Service OS", fingerprint.os.as_deref()),
                     ("Device", fingerprint.device.as_deref()),
+                    (
+                        "HTTP server",
+                        fingerprint.http_server.as_deref().filter(|header| {
+                            row.service
+                                .as_ref()
+                                .and_then(|service| service.product.as_deref())
+                                != Some(*header)
+                        }),
+                    ),
+                    ("HTTP title", fingerprint.http_title.as_deref()),
                 ] {
                     if let Some(value) = value {
                         writeln!(out, "  {label}  {}", display_safe(value))?;
@@ -340,13 +373,22 @@ impl ScanReport {
     }
 
     pub fn write_file(&self, path: &Path, json: bool) -> io::Result<()> {
+        self.write_file_with_reasons(path, json, false)
+    }
+
+    pub fn write_file_with_reasons(
+        &self,
+        path: &Path,
+        json: bool,
+        show_reasons: bool,
+    ) -> io::Result<()> {
         let parent = path
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
             .unwrap_or_else(|| Path::new("."));
         let mut temp = tempfile::NamedTempFile::new_in(parent)?;
         let mut out = io::BufWriter::new(temp.as_file_mut());
-        self.write(&mut out, json)?;
+        self.write_with_reasons(&mut out, json, show_reasons)?;
         out.flush()?;
         drop(out);
         temp.persist(path)?;

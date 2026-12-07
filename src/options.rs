@@ -60,6 +60,12 @@ impl Options {
                 "-sU" => udp = true,
                 "-6" => ipv6 = true,
                 "-sV" => version = true,
+                "--version-light" | "--version-all" | "--reason" => {}
+                "--version-intensity" => {
+                    if number::<u8>(required()?, name)? > 9 {
+                        return Err("version intensity must be between 0 and 9".into());
+                    }
+                }
                 "--allports" => all_service_ports = true,
                 "-n" | "-Pn" => {}
                 "--open" => open_only = true,
@@ -131,6 +137,7 @@ pub fn takes_value(flag: &str) -> bool {
             | "--udp-timeout"
             | "--max-retries"
             | "--max-rate"
+            | "--version-intensity"
     )
 }
 

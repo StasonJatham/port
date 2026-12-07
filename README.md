@@ -33,10 +33,12 @@ Check `port --version` and `port --help` in the same terminal. Use the same inst
 ```sh
 port -p 22,80,443 --open 127.0.0.1
 port --details -p 22,80,443 -oJ inventory.json 127.0.0.1
-port -sT -sU -p T:8080,U:53 --json 127.0.0.1
+port -sT -sU -sV -p T:8080,U:53 --json 127.0.0.1
 ```
 
-`--details` and `-sV` match passive Nmap fingerprints and read HTTP and HTTPS `Server` headers on eligible open ports. The standalone Rust executable fetches the shared rules on first use and refreshes them after seven days. Run `port -update` to refresh an existing cache with the HTTPS probe ports. [Nmap data source](https://github.com/nmap/nmap/blob/master/nmap-service-probes) · [CLI reference and agent skill](.agents/skills/port/SKILL.md)
+`--details` and `-sV` match passive TCP fingerprints, identify HTTP and HTTPS products using the upstream `GetRequest` rules, and report web headers and page titles. UDP version detection uses the upstream DNS version probe on its supported ports. The standalone Rust executable fetches these rules on first use and refreshes them after seven days. Run `port -update` to refresh an older cache. [Nmap data source](https://github.com/nmap/nmap/blob/master/nmap-service-probes) · [CLI reference and agent skill](.agents/skills/port/SKILL.md)
+
+Use `--reason` to include classification reasons in the text report. The implemented version probes are tied to their registered ports at every Nmap intensity level.
 
 ### Nmap reports
 
@@ -72,9 +74,9 @@ Poll `GET /v1/scans/{id}` for status, coverage, and current findings. `DELETE /v
 
 These Apple M4 measurements cover discovery and service identification. [Methods, versions, and results](docs/BENCHMARKS.md)
 
-### Service versions, HTTP and HTTPS headers
+### Service versions and web metadata
 
-Native `port -sV` finished in 2.128 s. RustScan with its Nmap follow-up at light version intensity finished in 12.311 s. Both found the exact open set, the OpenSSH version and CPE, and the HTTP and HTTPS `Server` headers across seven rounds of 65,527 loopback ports. Nmap also returned page titles and additional HTTPS product metadata. [Service benchmark](docs/BENCHMARKS.md#tcp-inventory-with-http-and-https-headers)
+Native `port -sV` took 2.179 s at the median versus 12.367 s for RustScan with Nmap at light version intensity. Both found the exact open set, OpenSSH and HTTPS product versions and CPEs, and both web headers and page titles across five rounds of 65,527 loopback ports. [Service benchmark](docs/BENCHMARKS.md#native-web-and-dns-version-inventory)
 
 ### Full-range loopback TCP
 

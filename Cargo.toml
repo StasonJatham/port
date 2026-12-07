@@ -8,14 +8,17 @@ repository = "https://github.com/StasonJatham/port"
 publish = false
 
 [dependencies]
+aho-corasick = "1"
 axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio"] }
 crossterm = "0.29"
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
+html5gum = "0.9"
 httparse = "1"
 mio = { version = "1", features = ["net", "os-poll"] }
 ratatui = { version = "0.30.2", default-features = false, features = ["crossterm"] }
 regex = { version = "1", default-features = false, features = ["std", "perf"] }
 regex-automata = { version = "0.4", default-features = false, features = ["syntax", "nfa-thompson"] }
+regex-syntax = { version = "0.8", default-features = false, features = ["std"] }
 roxmltree = "0.21.2"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 serde = { version = "1", features = ["derive"] }

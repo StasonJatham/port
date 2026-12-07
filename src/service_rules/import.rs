@@ -1,6 +1,7 @@
 use super::{
-    HTTP_PROBE_HEADER, MAX_FILE_BYTES, MAX_LINE_BYTES, MAX_PROBE_FILE_BYTES, MAX_RULES, Pattern,
-    Rule, RuleSet, invalid, passive_header, persist_rules,
+    DNS_PROBE_HEADER, HTTP_PROBE_HEADER, MAX_DNS_RULES, MAX_FILE_BYTES, MAX_HTTP_RULES,
+    MAX_LINE_BYTES, MAX_PROBE_FILE_BYTES, MAX_RULES, Pattern, Rule, RuleSet, dns_match_line,
+    http_match_line, invalid, passive_header, persist_rules,
 };
 use crate::options::select;
 use std::io;
@@ -12,7 +13,11 @@ use ureq::tls::TlsConfig;
 const SERVICE_PROBES_URL: &str =
     "https://raw.githubusercontent.com/nmap/nmap/master/nmap-service-probes";
 
-pub(super) fn update(cache: &Path, timeout: Duration) -> io::Result<(RuleSet, (usize, usize))> {
+pub(super) fn update(
+    cache: &Path,
+    timeout: Duration,
+    prepare_tcp: bool,
+) -> io::Result<(RuleSet, (usize, usize))> {
     #[allow(deprecated)]
     let provider = rustls::crypto::ring::default_provider();
     let tls = TlsConfig::builder()
@@ -37,16 +42,20 @@ pub(super) fn update(cache: &Path, timeout: Duration) -> io::Result<(RuleSet, (u
         .limit(MAX_PROBE_FILE_BYTES as u64)
         .read_to_string()
         .map_err(download_error)?;
-    install(&source, cache)
+    install(&source, cache, prepare_tcp)
 }
 
 fn download_error(error: impl std::fmt::Display) -> io::Error {
     io::Error::other(format!("could not download Nmap fingerprints: {error}"))
 }
 
-pub(super) fn install(source: &str, cache: &Path) -> io::Result<(RuleSet, (usize, usize))> {
+pub(super) fn install(
+    source: &str,
+    cache: &Path,
+    prepare_tcp: bool,
+) -> io::Result<(RuleSet, (usize, usize))> {
     let (source, imported, unsupported) = passive_rules(source)?;
-    let rules = RuleSet::parse(source)?;
+    let rules = RuleSet::parse_for(source, prepare_tcp)?;
     persist_rules(cache, &rules.source)?;
     Ok((rules, (imported, unsupported)))
 }
@@ -56,6 +65,7 @@ enum Section {
     OtherProbe,
     Passive,
     Http,
+    Dns,
 }
 
 fn passive_rules(source: &str) -> io::Result<(String, usize, usize)> {
@@ -67,6 +77,9 @@ fn passive_rules(source: &str) -> io::Result<(String, usize, usize)> {
     let mut seen_wrap_wait = false;
     let mut http_ports = None;
     let mut https_ports = None;
+    let mut http_matches = Vec::new();
+    let mut dns_ports = None;
+    let mut dns_matches = Vec::new();
     let mut imported = 0;
     let mut unsupported = 0;
     let validator = Pattern::validator();
@@ -95,6 +108,14 @@ fn passive_rules(source: &str) -> io::Result<(String, usize, usize)> {
                 }
                 section = Section::Http;
             }
+            "Probe" if value.starts_with("UDP DNSVersionBindReq ") => {
+                if line != DNS_PROBE_HEADER.trim() {
+                    return Err(invalid(format!(
+                        "unsupported DNSVersionBindReq at line {number}"
+                    )));
+                }
+                section = Section::Dns;
+            }
             "Probe" => section = Section::OtherProbe,
             "Exclude" => {
                 if seen_exclude
@@ -119,6 +140,37 @@ fn passive_rules(source: &str) -> io::Result<(String, usize, usize)> {
                     )));
                 }
             }
+            "match" | "softmatch"
+                if matches!(section, Section::Http)
+                    && http_match_line(line)
+                    && supported(line, &validator) =>
+            {
+                if http_matches.len() == MAX_HTTP_RULES {
+                    return Err(invalid(format!(
+                        "GetRequest import exceeds {MAX_HTTP_RULES} rules"
+                    )));
+                }
+                http_matches.push((number, line));
+            }
+            "ports" if matches!(section, Section::Dns) => {
+                if dns_ports.replace((number, line)).is_some() {
+                    return Err(invalid(format!(
+                        "duplicate DNSVersionBindReq port list at line {number}"
+                    )));
+                }
+            }
+            "match" | "softmatch"
+                if matches!(section, Section::Dns)
+                    && dns_match_line(line)
+                    && supported(line, &validator) =>
+            {
+                if dns_matches.len() == MAX_DNS_RULES {
+                    return Err(invalid(format!(
+                        "DNSVersionBindReq import exceeds {MAX_DNS_RULES} rules"
+                    )));
+                }
+                dns_matches.push((number, line));
+            }
             _ if !matches!(section, Section::Passive) => {}
             "totalwaitms" | "tcpwrappedms" => {
                 let seen = if directive == "totalwaitms" {
@@ -132,11 +184,7 @@ fn passive_rules(source: &str) -> io::Result<(String, usize, usize)> {
                 *seen = true;
                 append_line(&mut output, line, number)?;
             }
-            "match" | "softmatch"
-                if line.len() <= MAX_LINE_BYTES
-                    && Rule::parse(line)
-                        .is_ok_and(|rule| validator.build(rule.pattern.source()).is_ok()) =>
-            {
+            "match" | "softmatch" if supported(line, &validator) => {
                 if imported == MAX_RULES {
                     return Err(invalid(format!("passive import exceeds {MAX_RULES} rules")));
                 }
@@ -158,18 +206,33 @@ fn passive_rules(source: &str) -> io::Result<(String, usize, usize)> {
         if let Some((number, ports)) = https_ports {
             append_line(&mut output, ports, number)?;
         }
+        for (number, rule) in http_matches {
+            append_line(&mut output, rule, number)?;
+        }
+    }
+    if let Some((number, ports)) = dns_ports {
+        append_line(&mut output, DNS_PROBE_HEADER.trim(), number)?;
+        append_line(&mut output, ports, number)?;
+        for (number, rule) in dns_matches {
+            append_line(&mut output, rule, number)?;
+        }
     }
     Ok((output, imported, unsupported))
+}
+
+fn supported(line: &str, validator: &regex_automata::nfa::thompson::Compiler) -> bool {
+    line.len() <= MAX_LINE_BYTES
+        && Rule::parse(line).is_ok_and(|rule| validator.build(rule.pattern.source()).is_ok())
 }
 
 fn append_line(output: &mut String, line: &str, number: usize) -> io::Result<()> {
     if line.len() > MAX_LINE_BYTES {
         return Err(invalid(format!(
-            "passive import line {number} exceeds 4 KiB"
+            "service import line {number} exceeds 4 KiB"
         )));
     }
     if output.len() + line.len() + 1 > MAX_FILE_BYTES {
-        return Err(invalid("passive import exceeds 1 MiB"));
+        return Err(invalid("service import exceeds 2 MiB"));
     }
     output.push_str(line);
     output.push('\n');

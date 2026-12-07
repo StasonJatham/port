@@ -1,8 +1,8 @@
 use crate::diagnostics::{TcpFingerprints, tcp_fingerprint};
 use crate::options::Options;
-use crate::report::{Finding, PortState, Protocol, ScanReport};
+use crate::report::{Finding, PortState, Protocol, ScanReport, Service};
 use crate::service;
-use crate::service_rules::RuleSet;
+use crate::service_rules::{DNS_REQUEST, RuleSet};
 use futures_util::{StreamExt, stream};
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
@@ -25,8 +25,9 @@ pub async fn resolve(input: &str, options: Options) -> Result<ScanRequest, Strin
     let mut request = resolve_target(input, options).await?;
     if request.options.needs_service_rules() && request.options.service_rules.is_none() {
         let path = Options::service_match_cache().ok_or(MISSING_FINGERPRINTS)?;
+        let prepare_tcp = !request.options.tcp.is_empty();
         request.options.service_rules = Some(
-            tokio::task::spawn_blocking(move || RuleSet::refresh(&path, None))
+            tokio::task::spawn_blocking(move || RuleSet::refresh(&path, None, prepare_tcp))
                 .await
                 .map_err(|error| error.to_string())?
                 .map_err(|error| format!("{MISSING_FINGERPRINTS} {error}"))?,
@@ -78,7 +79,7 @@ pub(crate) async fn resolve_target(input: &str, options: Options) -> Result<Scan
 }
 
 pub(crate) fn normalize_options(options: &mut Options) {
-    if options.tcp.is_empty() {
+    if !options.needs_service_rules() {
         options.version = false;
     }
     if options.all_service_ports && !options.has_service_exclusions() {
@@ -122,7 +123,7 @@ pub async fn run_with_closed(
                 request
                     .options
                     .service_rules
-                    .as_deref()
+                    .as_ref()
                     .ok_or(MISSING_FINGERPRINTS)?,
             )
         } else {
@@ -135,6 +136,7 @@ pub async fn run_with_closed(
         }
         let fingerprints = discover(&request, &state, &cancel, start, budget, keep_closed).await?;
         if !cancel.is_cancelled()
+            && !request.options.tcp.is_empty()
             && let Some(rules) = rules
         {
             enrich(&request, rules, &state, &cancel, start, budget).await?;
@@ -219,7 +221,7 @@ async fn discover(
         };
         progress.attempted = attempted.load(Ordering::Relaxed);
         match outcome {
-            Ok(outcome) => progress.record(address, Protocol::Udp, outcome),
+            Ok((outcome, service)) => progress.record(address, Protocol::Udp, outcome, service),
             Err(err) => {
                 progress.publish();
                 return Err(format!("udp probe for {address} failed: {err}"));
@@ -259,7 +261,13 @@ impl Discovery {
         }
     }
 
-    fn record(&mut self, address: SocketAddr, protocol: Protocol, (state, reason): Outcome) {
+    fn record(
+        &mut self,
+        address: SocketAddr,
+        protocol: Protocol,
+        (state, reason): Outcome,
+        service: Option<Service>,
+    ) {
         self.completed += 1;
         let open = state == PortState::Open;
         if open || (!self.open_only && (self.keep_closed || state != PortState::Closed)) {
@@ -269,7 +277,7 @@ impl Discovery {
                 port: address.port(),
                 state,
                 reason,
-                service: None,
+                service,
             });
         }
         if self.pending.len() >= 64 {
@@ -305,8 +313,12 @@ async fn udp_probe(
     options: &Options,
     attempted: &AtomicUsize,
     pacing: Option<&tokio::sync::Mutex<Pacer>>,
-) -> io::Result<Outcome> {
+) -> io::Result<(Outcome, Option<Service>)> {
     let mut retries = options.max_retries;
+    let dns = options
+        .service_rules
+        .as_deref()
+        .filter(|rules| rules.dns_probe(address.port()));
     loop {
         if let Some(pacing) = pacing {
             let mut pacing = pacing.lock().await;
@@ -318,14 +330,14 @@ async fn udp_probe(
         if retries == options.max_retries {
             attempted.fetch_add(1, Ordering::Relaxed);
         }
-        match timeout(options.udp_timeout, udp_response(address)).await {
-            Ok(Ok(())) => return Ok((PortState::Open, "datagram received")),
+        match timeout(options.udp_timeout, udp_response(address, dns)).await {
+            Ok(Ok(service)) => return Ok(((PortState::Open, "datagram received"), service)),
             Ok(Err(error)) if retries > 0 && error.kind() == io::ErrorKind::TimedOut => {}
             Ok(Err(error)) => {
-                return classify_error(udp_error(error));
+                return classify_error(udp_error(error)).map(|outcome| (outcome, None));
             }
             Err(_) if retries > 0 => {}
-            Err(_) => return Ok((PortState::OpenFiltered, "no matching reply")),
+            Err(_) => return Ok(((PortState::OpenFiltered, "no matching reply"), None)),
         }
         retries -= 1;
     }
@@ -339,7 +351,7 @@ fn udp_error(error: io::Error) -> io::Error {
     error
 }
 
-async fn udp_response(address: SocketAddr) -> io::Result<()> {
+async fn udp_response(address: SocketAddr, dns: Option<&RuleSet>) -> io::Result<Option<Service>> {
     let source = if address.is_ipv6() {
         IpAddr::V6(Ipv6Addr::UNSPECIFIED)
     } else {
@@ -347,18 +359,26 @@ async fn udp_response(address: SocketAddr) -> io::Result<()> {
     };
     let socket = UdpSocket::bind(SocketAddr::new(source, 0)).await?;
     socket.connect(address).await?;
-    socket.send(&[]).await?;
-    let mut response = [0; 1];
+    let mut basic = [0; 1];
+    let mut dns_buffer;
+    let response: &mut [u8] = if dns.is_some() {
+        socket.send(DNS_REQUEST).await?;
+        dns_buffer = vec![0; 512];
+        &mut dns_buffer
+    } else {
+        socket.send(&[]).await?;
+        &mut basic
+    };
     loop {
-        match socket.recv(&mut response).await {
+        match socket.recv(response).await {
             Ok(0) => {}
-            Ok(_) => return Ok(()),
+            Ok(size) => return Ok(dns.and_then(|rules| rules.identify_dns(&response[..size]))),
             #[cfg(windows)]
             Err(err)
                 if err.raw_os_error()
                     == Some(windows_sys::Win32::Networking::WinSock::WSAEMSGSIZE) =>
             {
-                return Ok(());
+                return Ok(None);
             }
             Err(err) => return Err(err),
         }
@@ -367,7 +387,7 @@ async fn udp_response(address: SocketAddr) -> io::Result<()> {
 
 async fn enrich(
     request: &ScanRequest,
-    rules: &RuleSet,
+    rules: &Arc<RuleSet>,
     state: &Mutex<ScanReport>,
     cancel: &CancellationToken,
     start: Instant,
@@ -427,12 +447,49 @@ mod tests {
 
     #[test]
     fn udp_only_inventory_normalizes_unused_service_detection() {
-        let expected = Options::parse(&["-sU".into(), "-p".into(), "53".into()]).unwrap();
+        let expected = Options::parse(&["-sU".into(), "-p".into(), "123".into()]).unwrap();
         let mut options =
-            Options::parse(&["-sU".into(), "-sV".into(), "-p".into(), "53".into()]).unwrap();
+            Options::parse(&["-sU".into(), "-sV".into(), "-p".into(), "123".into()]).unwrap();
         assert!(!options.needs_service_rules());
         normalize_options(&mut options);
         assert_eq!(options, expected);
+    }
+
+    #[tokio::test]
+    async fn udp_dns_probe_reads_inventory_versions_from_cached_matches() {
+        use std::io::Write;
+
+        let mut file = tempfile::NamedTempFile::new().unwrap();
+        let source = r"Probe TCP NULL q||
+match fixture m|^Fixture|
+Probe UDP DNSVersionBindReq q|\0\x06\x01\0\0\x01\0\0\0\0\0\0\x07version\x04bind\0\0\x10\0\x03|
+ports 1967
+match domain m|Fixture DNS ([0-9.]+)| p/Fixture DNS/ v/$1/
+";
+        file.write_all(source.as_bytes()).unwrap();
+        let rules = RuleSet::read(file.path()).unwrap();
+        assert!(rules.dns_probe(1967));
+        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let address = socket.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let mut query = [0; 512];
+            let (length, client) = socket.recv_from(&mut query).await.unwrap();
+            assert_eq!(&query[..length], DNS_REQUEST);
+            let mut reply = query[..length].to_vec();
+            reply[2] |= 0x80;
+            reply[7] = 1;
+            reply.extend_from_slice(b"\xc0\x0c\0\x10\0\x03\0\0\0\0\0\x10\x0fFixture DNS 2.4");
+            socket.send_to(&reply, client).await.unwrap();
+        });
+        let service = timeout(Duration::from_secs(1), udp_response(address, Some(&rules)))
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(service.name, "domain");
+        assert_eq!(service.product.as_deref(), Some("Fixture DNS"));
+        assert_eq!(service.version.as_deref(), Some("2.4"));
+        server.await.unwrap();
     }
 
     #[cfg(target_os = "macos")]
