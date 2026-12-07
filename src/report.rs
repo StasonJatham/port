@@ -1,0 +1,224 @@
+use crate::scan::ScanRequest;
+use serde::Serialize;
+use std::io::{self, Write};
+use std::net::IpAddr;
+use std::path::Path;
+
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Protocol {
+    Tcp,
+    Udp,
+}
+
+impl Protocol {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Tcp => "tcp",
+            Self::Udp => "udp",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PortState {
+    Open,
+    Closed,
+    Filtered,
+    #[serde(rename = "open|filtered")]
+    OpenFiltered,
+    Inconclusive,
+}
+
+impl PortState {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Open => "open",
+            Self::Closed => "closed",
+            Self::Filtered => "filtered",
+            Self::OpenFiltered => "open|filtered",
+            Self::Inconclusive => "inconclusive",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Confidence {
+    Hint,
+    Observed,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct Service {
+    pub name: String,
+    pub confidence: Confidence,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub product: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub evidence: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct Finding {
+    pub address: IpAddr,
+    pub protocol: Protocol,
+    pub port: u16,
+    pub state: PortState,
+    pub reason: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub service: Option<Service>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Status {
+    Running,
+    Completed,
+    Failed,
+    Cancelled,
+}
+
+#[derive(Clone, Copy, Debug, Default, Serialize)]
+pub struct Coverage {
+    pub total: usize,
+    pub attempted: usize,
+    pub completed: usize,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct ReportError {
+    pub message: String,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct ScanReport {
+    pub schema_version: u8,
+    pub target: String,
+    pub addresses: Vec<IpAddr>,
+    pub status: Status,
+    pub elapsed_ms: u64,
+    pub coverage: Coverage,
+    pub findings: Vec<Finding>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<ReportError>,
+}
+
+impl ScanReport {
+    pub fn new(request: &ScanRequest) -> Self {
+        Self {
+            schema_version: 1,
+            target: request.target.clone(),
+            addresses: request.addresses.clone(),
+            status: Status::Running,
+            elapsed_ms: 0,
+            coverage: Coverage {
+                total: request.addresses.len()
+                    * (request.options.tcp.len() + request.options.udp.len()),
+                ..Coverage::default()
+            },
+            findings: Vec::new(),
+            error: None,
+        }
+    }
+
+    pub fn sort(&mut self) {
+        self.findings
+            .sort_unstable_by_key(|row| (row.address, row.protocol, row.port));
+    }
+
+    pub fn write(&self, mut out: impl Write, json: bool) -> io::Result<()> {
+        if json {
+            serde_json::to_writer(&mut out, self)?;
+            return writeln!(out);
+        }
+
+        writeln!(out, "Scan for {}", self.target)?;
+        let visible = self
+            .findings
+            .iter()
+            .filter(|row| row.state != PortState::Closed);
+        let width = visible
+            .clone()
+            .map(|row| row.address.to_string().len())
+            .max();
+        if let Some(width) = width {
+            let width = width.max("ADDRESS".len());
+            writeln!(
+                out,
+                "{:<width$} {:<10} {:<14} SERVICE",
+                "ADDRESS", "PORT", "STATE"
+            )?;
+        }
+        let width = width.unwrap_or_default().max("ADDRESS".len());
+        for row in visible {
+            let port = format!("{}/{}", row.port, row.protocol.label());
+            let mut service = String::new();
+            if let Some(detail) = &row.service {
+                service.push_str(&display_safe(&detail.name));
+                if detail.confidence == Confidence::Hint {
+                    service.push_str(" (hint)");
+                }
+                for value in [
+                    detail.product.as_ref(),
+                    detail.version.as_ref(),
+                    detail.evidence.as_ref(),
+                ]
+                .into_iter()
+                .flatten()
+                {
+                    service.push(' ');
+                    service.push_str(&display_safe(value));
+                }
+            }
+            writeln!(
+                out,
+                "{:<width$} {port:<10} {:<14} {service}",
+                row.address.to_string(),
+                row.state.label()
+            )?;
+        }
+        writeln!(
+            out,
+            "{:?} in {} ms. {}/{} ports completed, {} open.",
+            self.status,
+            self.elapsed_ms,
+            self.coverage.completed,
+            self.coverage.total,
+            self.findings
+                .iter()
+                .filter(|row| row.state == PortState::Open)
+                .count(),
+        )?;
+        if let Some(error) = &self.error {
+            writeln!(out, "{}", display_safe(&error.message))?;
+        }
+        Ok(())
+    }
+
+    pub fn write_file(&self, path: &Path, json: bool) -> io::Result<()> {
+        let parent = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        let mut temp = tempfile::NamedTempFile::new_in(parent)?;
+        let mut out = io::BufWriter::new(temp.as_file_mut());
+        self.write(&mut out, json)?;
+        out.flush()?;
+        drop(out);
+        temp.persist(path)?;
+        Ok(())
+    }
+}
+
+fn display_safe(value: &str) -> String {
+    value
+        .chars()
+        .filter(|ch| {
+            !ch.is_control() && !matches!(ch, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+        })
+        .collect()
+}

@@ -18,6 +18,10 @@ The runner can stream discoveries while separate workers enrich them. Its connec
 
 RustScan iterates endpoints lazily, limits in-flight socket futures, and bounds work per poll so timeouts and completed sockets can be serviced. It also derives scan capacity from the descriptor limit. Start with standard async socket APIs, bounded concurrency, and measurements under realistic latency and filtering. [Socket scheduler](https://github.com/bee-san/RustScan/blob/b46f982b9ba5cee8feb79cfca2208f1809f31fd8/src/scanner/mod.rs#L218), [descriptor budget](https://github.com/bee-san/RustScan/blob/b46f982b9ba5cee8feb79cfca2208f1809f31fd8/src/main.rs#L321)
 
+### Masscan
+
+Masscan separates raw packet transmission from response processing and uses its own TCP/IP stack. Compare that discovery-only design separately from TCP connect scans. Keep `port`'s socket discovery independent of service identification and rendering. [Worker orchestration](https://github.com/robertdavidgraham/masscan/blob/8e6b3b0c07a81e8ea61d557c06134a21a6881614/src/main.c#L1161), [license](https://github.com/robertdavidgraham/masscan/blob/8e6b3b0c07a81e8ea61d557c06134a21a6881614/LICENSE)
+
 ## Architecture
 
 Use one Cargo crate with a library for validating requests, running a scan, and producing typed findings. `src/main.rs` owns argument parsing and cancellation. `src/scan.rs` owns discovery and state classification, `src/service.rs` owns identification, and `src/report.rs` owns the report contract. Add `src/tui.rs` and `src/api.rs` at their milestones. Use Tokio for socket I/O, Serde for JSON, Ratatui with Crossterm for the interactive UI, and Axum for HTTP.
@@ -48,30 +52,30 @@ Nmap service fingerprints (`nmap-service-probes`) and network-stack OS fingerpri
 
 ### 1. TCP discovery and plain output
 
-- [ ] Implement port selection, target validation, the TCP connect engine, scan-wide cancellation, and a text report. Confirm an accepted connection as open, a refusal as closed, and a timeout as inconclusive. Report local exhaustion and missed work explicitly.
+- [x] Implement port selection, target validation, the TCP connect engine, scan-wide cancellation, and a text report. Confirm an accepted connection as open, a refusal as closed, and a timeout as inconclusive. Report local exhaustion and missed work explicitly.
 - [ ] Verify on loopback with known listeners and closed ports. Use an isolated filtered fixture for timeout behavior and exercise cancellation with in-flight work. Measure headless full-range TCP before adding service probes.
 
 ### 2. UDP and the JSON contract
 
-- [ ] Classify a matching UDP reply as open and a reliable port-unreachable signal as closed. Report silence as `open|filtered` and distinguish local errors. Document the results that each operating system can observe reliably.
-- [ ] Define JSON schema version 1 with targets, elapsed time, coverage, terminal job status, and sorted findings. Include stable protocol and state strings. Use one report writer for stdout and JSON files. Write files atomically so a write failure preserves any existing report.
+- [x] Classify a matching, nonempty UDP reply as open and a reliable port-unreachable signal as closed. Report silence and empty replies as `open|filtered` and distinguish local errors. Document the results that each operating system can observe reliably.
+- [x] Define JSON schema version 1 with targets, elapsed time, coverage, terminal job status, and sorted findings. Include stable protocol and state strings. Use one report writer for stdout and JSON files. Write files atomically so a write failure preserves any existing report.
 - [ ] Verify a replying UDP socket, a silent listener, an unbound port, combined TCP/UDP scans, and parsing of redirected JSON. Confirm that cancellation preserves partial results and explicitly reports incomplete coverage. [Nmap UDP state reference](https://nmap.org/book/scan-methods-udp-scan.html)
 
 ### 3. Service details and checks
 
-- [ ] Implement `-sV` and a small registry of local, read-only inventory checks for `-sC` and named selection. Run checks against discovered endpoints under separate time and response size limits. Use observed bytes to support a version claim and leave unrecognized versions empty.
+- [x] Implement `-sV` and a small registry of local, read-only inventory checks for `-sC` and named selection. Run checks against discovered endpoints under separate time and response size limits. Use observed bytes to support a version claim and leave unrecognized versions empty.
 - [ ] Test with local HTTP, SSH greeting, and TLS fixtures, including malformed and very slow responses. Confirm that enabling enrichment preserves discovery coverage and that cancellations close all connections.
 
 ### 4. Ratatui live view
 
-- [ ] Use the [monochrome startup mark](../assets/port-banner.txt) on stderr for interactive scans. Render a compact waiting indicator with elapsed time, completion counts, and new open ports. Use color for state and progress, following `NO_COLOR` and terminal capabilities.
-- [ ] Use plain text when stderr is redirected or `--plain` is set. Use the plain `port` wordmark on terminals too narrow for the banner. Keep JSON mode free of terminal decoration and restore the terminal on success, error, and Ctrl-C. Verify on a pseudo-terminal and through a pipe. [Ratatui render loop](https://ratatui.rs/concepts/rendering/)
+- [x] Use the [monochrome startup mark](../assets/port-banner.txt) on stderr for interactive scans. Render a compact waiting indicator with elapsed time, completion counts, and new open ports. Use color for state and progress, following `NO_COLOR` and terminal capabilities.
+- [x] Use plain text when stderr is redirected or `--plain` is set. Use the plain `port` wordmark on terminals too narrow for the banner. Keep JSON mode free of terminal decoration and restore the terminal on success, error, and Ctrl-C. Verify on a pseudo-terminal and through a pipe. [Ratatui render loop](https://ratatui.rs/concepts/rendering/)
 
 ### 5. Local HTTP API
 
-- [ ] Implement the [OpenAPI contract](openapi.yaml). `POST /v1/scans` takes one `target` and an array of CLI flag tokens. Parse tokens with the shared CLI scan-option parser and validate the API's supported subset. Pass typed options directly to the scanner. Keep `port serve` on loopback with an explicit target allowlist, pinned addresses, bounded request size, and cross-origin rejection.
-- [ ] `GET /v1/scans/{id}` returns the shared JSON report with status, coverage, and current findings. `DELETE /v1/scans/{id}` requests cancellation and preserves the report for polling.
-- [ ] Normalize the target, pinned address set, and effective scan options after applying defaults. Equivalent requests include reordered flags and equivalent port selections. Check for an existing job and reserve a new job atomically before starting work. Return `202` for a new job and `200` with the same ID for an equivalent active or retained job. Keep one scan active through cancellation and cleanup, and return `409` for a different scan while busy. Retain up to 32 terminal reports for 60 seconds in memory, evicting the oldest first. An expired or evicted job releases its request identity.
+- [x] Implement the [OpenAPI contract](openapi.yaml). `POST /v1/scans` takes one `target` and an array of CLI flag tokens. Parse tokens with the shared CLI scan-option parser and validate the API's supported subset. Pass typed options directly to the scanner. Keep `port serve` on loopback with an explicit target allowlist, pinned addresses, bounded request size, and cross-origin rejection.
+- [x] `GET /v1/scans/{id}` returns the shared JSON report with status, coverage, and current findings. `DELETE /v1/scans/{id}` requests cancellation and preserves the report for polling.
+- [x] Normalize the target, pinned address set, and effective scan options after applying defaults. Equivalent requests include reordered flags and equivalent port selections. Check for an existing job and reserve a new job atomically before starting work. Return `202` for a new job and `200` with the same ID for an equivalent active or retained job. Keep one scan active through cancellation and cleanup, and return `409` for a different scan while busy. Retain up to 32 terminal reports for 60 seconds in memory with a shared budget of 262,144 findings, evicting the oldest first. A single larger report can use the entire cache. An expired or evicted job releases its request identity.
 - [ ] Test simultaneous equivalent submissions against a fixture with a counted scan start. Require one invocation and one ID, including during cancellation. Verify a different request gets `409`, polling shows partial findings before completion, a retry of a retained result returns its ID, an expired request can start again, and the final report matches CLI JSON.
 
 ### 6. Performance release gate
@@ -79,3 +83,5 @@ Nmap service fingerprints (`nmap-service-probes`) and network-stack OS fingerpri
 - [ ] Benchmark on an isolated Linux test host and repeat the socket baseline on macOS. Cover a full TCP range of 65,535 ports with known open listeners, mostly closed ports, and a filtered case. Record UDP separately because silence and rate-limited errors affect its completion time.
 - [ ] Compare discovery to RustScan, Naabu, Nmap, and Masscan on the same fixtures, recording each tool's version, scan method, timeout, and coverage. Report time to first open port, time to all known open ports, total time, CPU time, and peak RSS. Measure service enrichment and interactive rendering separately.
 - [ ] Require zero missed known listeners and zero falsely confirmed open ports in the reference fixtures before comparing timings. Treat Masscan as the single-target TCP discovery speed reference. Publish performance claims only for measured results with comparable coverage and clearly stated test conditions.
+
+The first macOS result is recorded in [the benchmark report](BENCHMARKS.md). A live Masscan run, Linux results, and a filtered-network comparison remain open.
