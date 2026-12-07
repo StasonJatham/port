@@ -266,11 +266,20 @@ struct FingerprintCache {
 }
 
 impl FingerprintCache {
-    async fn rules(&self, prepare_tcp: bool) -> Result<Arc<RuleSet>, ApiError> {
+    async fn rules(
+        &self,
+        prepare_tcp: bool,
+        catalog_directory: Option<PathBuf>,
+    ) -> Result<Arc<RuleSet>, ApiError> {
         let path = self.path.clone().ok_or_else(fingerprints_required)?;
         let mut previous = Arc::clone(&self.previous).lock_owned().await;
         tokio::task::spawn_blocking(move || {
-            let rules = RuleSet::refresh(&path, previous.as_ref(), prepare_tcp)?;
+            let rules = RuleSet::refresh(
+                &path,
+                catalog_directory.as_deref(),
+                previous.as_ref(),
+                prepare_tcp,
+            )?;
             *previous = Some(Arc::clone(&rules));
             Ok(rules)
         })
@@ -426,6 +435,11 @@ async fn submit(
             "The target is outside the configured IP allowlist".into(),
         ));
     }
+    request
+        .options
+        .pin_catalog(|| api.fingerprints.path.clone())
+        .await
+        .map_err(|error| ApiError(StatusCode::SERVICE_UNAVAILABLE, error.to_string()))?;
     request.options.resolve_ports().await.map_err(|error| {
         let status = if error.kind() == io::ErrorKind::InvalidInput {
             StatusCode::BAD_REQUEST
@@ -445,7 +459,10 @@ async fn submit(
     if request.options.needs_service_rules() {
         request.options.service_rules = Some(
             api.fingerprints
-                .rules(!request.options.tcp.is_empty())
+                .rules(
+                    !request.options.tcp.is_empty(),
+                    request.options.catalog_directory.clone(),
+                )
                 .await?,
         );
     }
@@ -515,12 +532,18 @@ mod tests {
             previous: Arc::new(AsyncMutex::new(None)),
         };
         std::fs::write(&path, "match original m|^fixture|\n").unwrap();
-        let initial = cache.rules(true).await.unwrap();
-        assert!(Arc::ptr_eq(&initial, &cache.rules(true).await.unwrap()));
-        assert!(Arc::ptr_eq(&initial, &cache.rules(false).await.unwrap()));
+        let initial = cache.rules(true, None).await.unwrap();
+        assert!(Arc::ptr_eq(
+            &initial,
+            &cache.rules(true, None).await.unwrap()
+        ));
+        assert!(Arc::ptr_eq(
+            &initial,
+            &cache.rules(false, None).await.unwrap()
+        ));
 
         std::fs::write(&path, "match replacement m|^fixture|\n").unwrap();
-        let refreshed = cache.rules(true).await.unwrap();
+        let refreshed = cache.rules(true, None).await.unwrap();
         assert!(!Arc::ptr_eq(&initial, &refreshed));
         assert_eq!(initial.identify_tcp(b"fixture").unwrap().name, "original");
         assert_eq!(

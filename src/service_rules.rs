@@ -13,7 +13,7 @@ use std::time::{Duration, SystemTime};
 use tokio::sync::OnceCell;
 
 pub(crate) mod active;
-mod catalog;
+pub(crate) mod catalog;
 mod http;
 mod import;
 pub(crate) mod nse;
@@ -280,9 +280,8 @@ impl Options {
     pub fn update_catalogs() -> io::Result<(usize, usize)> {
         let cache = Self::service_match_cache()
             .ok_or_else(|| invalid("could not find the Nmap catalog cache directory"))?;
-        let counts = catalog::update(&cache)?;
         nse::Script::update()?;
-        Ok(counts)
+        catalog::update(&cache)
     }
 
     pub fn catalog_report_path() -> io::Result<PathBuf> {
@@ -387,10 +386,12 @@ impl RuleSet {
 
     pub(crate) fn refresh(
         path: &Path,
+        catalog_directory: Option<&Path>,
         previous: Option<&Arc<Self>>,
         prepare_tcp: bool,
     ) -> io::Result<Arc<Self>> {
-        if let Some(snapshot) = catalog::snapshot_path(path)? {
+        if let Some(directory) = catalog_directory {
+            let snapshot = directory.join("service-matches");
             return Self::cached(
                 &snapshot,
                 previous,

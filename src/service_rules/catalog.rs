@@ -54,9 +54,11 @@ struct Omission {
     source_lines: Vec<usize>,
 }
 
-pub(super) fn snapshot_path(path: &Path) -> io::Result<Option<PathBuf>> {
-    let pointer = cache_directory(path).join(POINTER);
-    if !pointer.exists() && cache_recent(path) {
+pub(crate) fn snapshot_directory(path: &Path) -> io::Result<Option<PathBuf>> {
+    let directory = cache_directory(path);
+    let pointer = directory.join(POINTER);
+    let legacy_paths = [PROJECTION, SERVICES, OS_DB].map(|file| directory.join(file));
+    if !pointer.exists() && legacy_paths.iter().any(|path| cache_recent(path)) {
         return Ok(None);
     }
     match refresh_data(
@@ -64,13 +66,8 @@ pub(super) fn snapshot_path(path: &Path) -> io::Result<Option<PathBuf>> {
         || current(&pointer),
         || download_snapshot(&pointer, SCAN_REFRESH_TIMEOUT),
     ) {
-        Ok(snapshot) => Ok(Some(
-            snapshot.join(
-                path.file_name()
-                    .ok_or_else(|| invalid("missing catalog file name"))?,
-            ),
-        )),
-        Err(_) if path.is_file() => Ok(Some(path.to_owned())),
+        Ok(snapshot) => Ok(Some(snapshot)),
+        Err(_) if legacy_paths.iter().any(|path| path.is_file()) => Ok(None),
         Err(error) => Err(error),
     }
 }
@@ -330,6 +327,9 @@ fn probe_lines(source: &str) -> impl Iterator<Item = (usize, String, &str)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::options::Options;
+    use crate::report::Protocol;
+    use crate::service_rules::RuleSet;
 
     #[test]
     fn invalid_snapshot_keeps_current_generation() {
@@ -352,5 +352,53 @@ mod tests {
         assert_eq!(report.service_probe_runtime_omissions.len(), 2);
         assert_eq!(report.service_probe_runtime_omissions[0].source_lines, [3]);
         assert_eq!(report.passive_imported, 1);
+    }
+
+    #[tokio::test]
+    async fn scan_keeps_its_catalog_after_publish() {
+        let directory = tempfile::tempdir().unwrap();
+        let pointer = directory.path().join(POINTER);
+        let cache = directory.path().join(PROJECTION);
+        let old = publish(
+            &pointer,
+            "old",
+            "example 123/tcp 0.1\nexample 53/udp 0.1\n",
+            "Probe TCP NULL q||\nmatch old m|^Fixture|\n",
+            "MatchPoints\nFingerprint Fixture\nClass Vendor | OldOS | 1 | server\n",
+        )
+        .unwrap();
+        let mut options = Options::parse(&["-O".into(), "-p".into(), "example".into()]).unwrap();
+        options.pin_catalog(|| Some(cache.clone())).await.unwrap();
+        let new = publish(
+            &pointer,
+            "new",
+            "replacement 123/tcp 0.1\nexample 456/tcp 0.1\nexample 53/udp 0.1\n",
+            "Probe TCP NULL q||\nmatch new m|^Fixture|\n",
+            "MatchPoints\nFingerprint Fixture\nClass Vendor | NewOS | 1 | server\n",
+        )
+        .unwrap();
+        assert_eq!(current(&pointer).unwrap(), new);
+        assert_eq!(options.catalog_directory.as_ref(), Some(&old));
+        options.resolve_ports().await.unwrap();
+        options.prepare_inventory().await.unwrap();
+        assert_eq!(options.tcp, [123]);
+        assert!(
+            options
+                .os_catalog
+                .as_ref()
+                .unwrap()
+                .reference("OldOS")
+                .is_some()
+        );
+        let pinned = options.catalog_directory.as_deref();
+        let rules = RuleSet::refresh(&cache, pinned, None, true).unwrap();
+        assert_eq!(rules.identify_tcp(b"Fixture").unwrap().name, "old");
+        assert_eq!(rules.catalog_source_path, Some(old.join(SERVICE_PROBES)));
+        assert_eq!(
+            ports::load(pinned)
+                .unwrap()
+                .service_name(123, Protocol::Tcp),
+            Some("example")
+        );
     }
 }

@@ -26,8 +26,14 @@ pub(crate) struct Selection {
 }
 
 impl Selection {
-    pub(crate) fn resolve(self, allowed: (Vec<u16>, Vec<u16>)) -> io::Result<(Vec<u16>, Vec<u16>)> {
-        with_catalog(|catalog| self.resolve_in(allowed, catalog))
+    pub(crate) fn resolve(
+        self,
+        allowed: (Vec<u16>, Vec<u16>),
+        catalog_directory: Option<&Path>,
+    ) -> io::Result<(Vec<u16>, Vec<u16>)> {
+        with_catalog(catalog_directory, |catalog| {
+            self.resolve_in(allowed, catalog)
+        })
     }
 
     pub(crate) fn resolve_in(
@@ -64,19 +70,22 @@ impl Selection {
     }
 }
 
-pub(crate) fn with_catalog<T>(select: impl FnOnce(&Catalog) -> io::Result<T>) -> io::Result<T> {
-    select(&load()?)
+pub(crate) fn with_catalog<T>(
+    catalog_directory: Option<&Path>,
+    select: impl FnOnce(&Catalog) -> io::Result<T>,
+) -> io::Result<T> {
+    select(&load(catalog_directory)?)
 }
 
-pub(crate) fn load() -> io::Result<Catalog> {
-    let path = cache()?;
-    if let Some(source) = super::catalog::snapshot_path(&path)? {
+pub(crate) fn load(catalog_directory: Option<&Path>) -> io::Result<Catalog> {
+    if let Some(directory) = catalog_directory {
         return parse(read_source(
-            &source,
+            &directory.join("nmap-services"),
             MAX_FILE_BYTES,
             "Nmap services exceed 2 MiB",
         )?);
     }
+    let path = cache()?;
     refresh_data(
         &path,
         || {

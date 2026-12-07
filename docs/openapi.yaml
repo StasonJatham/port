@@ -5,7 +5,7 @@ info:
   description: |
     Local API for authorized inventory of one target per scan. Use the optional startup IP allowlist to restrict targets.
     Bind to loopback and pin the validated addresses for the duration of a scan.
-    Version scans, named or ranked port selections, OS reference lookups, and reviewed script runs fetch upstream data on first use and refresh it after seven days. Cache updates apply to new jobs.
+    Version scans, named or ranked port selections, OS reference lookups, and reviewed script runs fetch upstream data on first use and refresh it after seven days. Each job keeps one Nmap catalog revision. Cache updates apply to new jobs.
 servers:
   - url: http://127.0.0.1:8080
     description: Example loopback listener

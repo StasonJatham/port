@@ -1,5 +1,5 @@
 use crate::service_rules::{
-    HttpTransport,
+    HttpTransport, catalog,
     nse::Script,
     os::{self, OsCatalog},
     ports::{self, Catalog, Rank, Selection},
@@ -7,6 +7,7 @@ use crate::service_rules::{
 use std::collections::BTreeSet;
 use std::io;
 use std::num::NonZeroU32;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -41,6 +42,7 @@ pub struct Options {
     pub max_retries: u8,
     pub max_rate: Option<NonZeroU32>,
     pub(crate) service_rules: Option<std::sync::Arc<crate::service_rules::RuleSet>>,
+    pub(crate) catalog_directory: Option<PathBuf>,
     ranked_ports: Option<Selection>,
     named_ports: Option<NamedSelection>,
 }
@@ -264,22 +266,42 @@ impl Options {
             max_retries: max_retries.unwrap_or_default(),
             max_rate,
             service_rules: None,
+            catalog_directory: None,
             ranked_ports,
             named_ports,
         })
     }
 
+    pub(crate) async fn pin_catalog(
+        &mut self,
+        cache: impl FnOnce() -> Option<PathBuf>,
+    ) -> io::Result<()> {
+        if (self.version || self.os || self.named_ports.is_some() || self.ranked_ports.is_some())
+            && let Some(cache) = cache()
+        {
+            self.catalog_directory =
+                tokio::task::spawn_blocking(move || catalog::snapshot_directory(&cache))
+                    .await
+                    .map_err(io::Error::other)??;
+        }
+        Ok(())
+    }
+
     pub(crate) async fn resolve_ports(&mut self) -> io::Result<()> {
         let ranked = self.ranked_ports.take();
+        let directory = self.catalog_directory.clone();
         if let Some(named) = self.named_ports.take() {
-            (self.tcp, self.udp) = tokio::task::spawn_blocking(move || named.resolve(ranked))
-                .await
-                .map_err(io::Error::other)??;
+            (self.tcp, self.udp) =
+                tokio::task::spawn_blocking(move || named.resolve(ranked, directory.as_deref()))
+                    .await
+                    .map_err(io::Error::other)??;
         } else if let Some(selection) = ranked {
             let allowed = (std::mem::take(&mut self.tcp), std::mem::take(&mut self.udp));
-            (self.tcp, self.udp) = tokio::task::spawn_blocking(move || selection.resolve(allowed))
-                .await
-                .map_err(io::Error::other)??;
+            (self.tcp, self.udp) = tokio::task::spawn_blocking(move || {
+                selection.resolve(allowed, directory.as_deref())
+            })
+            .await
+            .map_err(io::Error::other)??;
         }
         self.http_ports
             .retain(|port| self.tcp.binary_search(port).is_ok());
@@ -304,8 +326,14 @@ impl Options {
         if !os && !run_http_title {
             return Ok(());
         }
+        let directory = self.catalog_directory.clone();
         (self.os_catalog, self.http_title_script) = tokio::task::spawn_blocking(move || {
-            let catalog = os.then(os::load).transpose().ok().flatten().map(Arc::new);
+            let catalog = os
+                .then(|| os::load(directory.as_deref()))
+                .transpose()
+                .ok()
+                .flatten()
+                .map(Arc::new);
             let script = run_http_title.then(Script::load).transpose()?.map(Arc::new);
             Ok::<_, io::Error>((catalog, script))
         })
@@ -321,8 +349,12 @@ impl Options {
 }
 
 impl NamedSelection {
-    fn resolve(self, ranked: Option<Selection>) -> io::Result<(Vec<u16>, Vec<u16>)> {
-        ports::with_catalog(|catalog| {
+    fn resolve(
+        self,
+        ranked: Option<Selection>,
+        catalog_directory: Option<&Path>,
+    ) -> io::Result<(Vec<u16>, Vec<u16>)> {
+        ports::with_catalog(catalog_directory, |catalog| {
             let select = |value| {
                 select_ports(value, self.tcp, self.udp, ServiceNames::Upstream(catalog))
                     .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))

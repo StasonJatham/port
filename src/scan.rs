@@ -7,6 +7,7 @@ use crate::service_rules::{RuleSet, ports, udp::Inventory as UdpInventory};
 use futures_util::{StreamExt, stream};
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -26,6 +27,11 @@ pub async fn resolve(input: &str, options: Options) -> Result<ScanRequest, Strin
     let mut request = resolve_target(input, options).await?;
     request
         .options
+        .pin_catalog(Options::service_match_cache)
+        .await
+        .map_err(|error| error.to_string())?;
+    request
+        .options
         .resolve_ports()
         .await
         .map_err(|error| error.to_string())?;
@@ -37,11 +43,14 @@ pub async fn resolve(input: &str, options: Options) -> Result<ScanRequest, Strin
     if request.options.needs_service_rules() && request.options.service_rules.is_none() {
         let path = Options::service_match_cache().ok_or(MISSING_FINGERPRINTS)?;
         let prepare_tcp = !request.options.tcp.is_empty();
+        let directory = request.options.catalog_directory.clone();
         request.options.service_rules = Some(
-            tokio::task::spawn_blocking(move || RuleSet::refresh(&path, None, prepare_tcp))
-                .await
-                .map_err(|error| error.to_string())?
-                .map_err(|error| format!("{MISSING_FINGERPRINTS} {error}"))?,
+            tokio::task::spawn_blocking(move || {
+                RuleSet::refresh(&path, directory.as_deref(), None, prepare_tcp)
+            })
+            .await
+            .map_err(|error| error.to_string())?
+            .map_err(|error| format!("{MISSING_FINGERPRINTS} {error}"))?,
         );
     }
     normalize_options(&mut request.options);
@@ -248,7 +257,7 @@ async fn run_scan(
         }
     }
     if request.options.version && !cancel.is_cancelled() {
-        apply_service_names(state, cancel).await?;
+        apply_service_names(state, cancel, request.options.catalog_directory.clone()).await?;
     }
     Ok(())
 }
@@ -256,6 +265,7 @@ async fn run_scan(
 async fn apply_service_names(
     state: &Mutex<ScanReport>,
     cancel: &CancellationToken,
+    catalog_directory: Option<PathBuf>,
 ) -> Result<(), String> {
     let has_unknown = state
         .lock()
@@ -266,7 +276,7 @@ async fn apply_service_names(
     if !has_unknown {
         return Ok(());
     }
-    let task = tokio::task::spawn_blocking(ports::load);
+    let task = tokio::task::spawn_blocking(move || ports::load(catalog_directory.as_deref()));
     let catalog = tokio::select! {
         biased;
         _ = cancel.cancelled() => return Ok(()),

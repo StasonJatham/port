@@ -51,27 +51,31 @@ impl Options {
                 "IPv6 fingerprints require Nmap's separate IPv6 model",
             ));
         }
-        with_database(|source| subject.classify(source))
+        let directory = super::catalog::snapshot_directory(&cache()?)?;
+        with_database(directory.as_deref(), |source| subject.classify(source))
     }
 }
 
-pub(crate) fn load() -> io::Result<OsCatalog> {
-    with_database(parse)
+pub(crate) fn load(catalog_directory: Option<&Path>) -> io::Result<OsCatalog> {
+    with_database(catalog_directory, parse)
 }
 
 pub(super) fn validate_snapshot(source: &str) -> io::Result<()> {
     parse(source).map(|_| ())
 }
 
-fn with_database<T>(parse: impl Fn(&str) -> io::Result<T>) -> io::Result<T> {
-    let path = cache()?;
-    if let Some(source) = super::catalog::snapshot_path(&path)? {
+fn with_database<T>(
+    catalog_directory: Option<&Path>,
+    parse: impl Fn(&str) -> io::Result<T>,
+) -> io::Result<T> {
+    if let Some(directory) = catalog_directory {
         return parse(&read_source(
-            &source,
+            &directory.join("nmap-os-db"),
             MAX_DATABASE_BYTES,
             "Nmap OS database exceeds 8 MiB",
         )?);
     }
+    let path = cache()?;
     refresh_data(
         &path,
         || {
