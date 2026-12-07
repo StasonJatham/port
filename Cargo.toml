@@ -3,6 +3,7 @@ name = "port"
 version = "0.1.0"
 edition = "2024"
 description = "TCP and UDP service inventory for authorized hosts"
+license = "MIT"
 repository = "https://github.com/StasonJatham/port"
 publish = false
 
