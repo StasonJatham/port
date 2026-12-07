@@ -83,25 +83,27 @@ These Apple M4 measurements cover discovery and service identification. [Methods
 
 ### Service versions and web metadata
 
-Native `port` v0.5.0 with `--script http-title` took 2.305 s at the median versus 12.499 s for RustScan with Nmap at light version intensity. Both found the exact open set, OpenSSH and HTTPS product versions and CPEs, and both web headers and title-script results across five rounds of 65,527 loopback ports. [Service benchmark](docs/BENCHMARKS.md#native-web-and-dns-version-inventory)
+Native `port` v0.5.0 with `-sV --script http-title` took 2.305 s at the median versus 12.499 s for RustScan with Nmap at light version intensity. Both found the same open ports, OpenSSH and HTTPS product versions and CPEs, and HTTP and HTTPS headers and titles across five rounds of 65,527 loopback ports. [Service benchmark](docs/BENCHMARKS.md#native-web-and-dns-version-inventory)
+
+![Median wall time, CPU time, and peak memory for native port v0.5.0 and RustScan with Nmap service inventory.](assets/benchmark-service-inventory.png)
 
 ### Full-range loopback TCP
 
-All 42 runs in the paired RustScan comparison found the reference open ports. `port` finished in 0.765 s at the median and used 2.88 MiB of peak memory.
+All 27 runs found the reference open ports. `port` v0.5.0 took 0.734 s and used 3.27 MiB peak memory at the median. RustScan 2.4.1 took 0.823 s and used 4.73 MiB. [Discovery benchmark](docs/BENCHMARKS.md#v050-verification)
 
-![Full-range loopback TCP comparison of port and RustScan.](assets/benchmark-loopback-current.png)
+![Median wall time, CPU time, and peak memory for full-range TCP discovery with port v0.5.0, port v0.4.0, and RustScan 2.4.1.](assets/benchmark-loopback-current.png)
 
-### Four-scanner loopback TCP
+### Historical four-scanner loopback TCP
 
-All 12 runs found the reference open ports. Masscan's live run required packet-capture privileges on the test Mac. [Masscan test notes](docs/BENCHMARKS.md#masscan-source-review)
+All 12 runs found the reference open ports. This comparison used `port` at commit `1c9fc7c`. Masscan's live run required packet-capture privileges on the test Mac. [Masscan test notes](docs/BENCHMARKS.md#masscan-source-review)
 
 ![Full-range TCP loopback comparison of port, RustScan, Nmap, and Naabu. Peak memory uses a logarithmic scale.](assets/benchmark-loopback-four-way.png)
 
-### Routed TCP
+### Historical routed TCP
 
 Both scanners spent most of the full-range run waiting for probe deadlines. The routed target is anonymous. [Coverage and open-set comparisons](docs/BENCHMARKS.md#routed-tcp-comparison)
 
-![Routed TCP benchmark comparing port and RustScan across 4,096 and 65,535 ports.](assets/benchmark-routed.png)
+![Median wall time, CPU time, and peak memory for port and RustScan across 65,535 routed TCP ports.](assets/benchmark-routed.png)
 
 Across 21 UDP loopback scans, `port`, RustScan, and Naabu all found the same four responders. `port` and RustScan finished near 0.62 s at the median. Separate inventory runs confirmed the SIP and CoAP fixtures in 11.5 ms and returned the OpenAFS fixture version in 11.0 ms at the median. [UDP discovery](docs/BENCHMARKS.md#udp-loopback-comparison) · [SIP and CoAP](docs/BENCHMARKS.md#udp-sip-and-coap-inventory) · [OpenAFS](docs/BENCHMARKS.md#cached-service-names-and-udp-openafs-inventory)
 
