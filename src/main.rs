@@ -25,7 +25,7 @@ Scan options:
   -sT / -sU                   TCP connect / UDP discovery (TCP by default)
   -6                          Use IPv6
   -sV                         Use cached TCP, web, and UDP service probes
-  --version-intensity <0-9>   Nmap intensity (registered probes run at every level)
+  --version-intensity <0-9>   Reviewed TCP probe intensity (default 9)
   --version-light / --version-all   Set version intensity to 2 / 9
   --allports                  Override service match port exclusions
   --http-ports <ports>         Probe HTTP on these selected TCP ports

@@ -12,6 +12,7 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 use tokio::sync::OnceCell;
 
+pub(crate) mod active;
 mod http;
 mod import;
 pub(crate) mod nse;
@@ -56,6 +57,7 @@ pub(crate) struct RuleSet {
     passive: Option<Matcher>,
     http_rules: Option<HttpRules>,
     redis_rules: Option<Matcher>,
+    probes: Vec<active::Probe>,
     udp_rules: Vec<udp::Rules>,
     excluded_tcp: Vec<u16>,
     excluded_udp: Vec<u16>,
@@ -411,6 +413,7 @@ impl RuleSet {
 
     fn parse_for(source: String, prepare_tcp: bool) -> io::Result<Self> {
         let (tcp, udp_rules) = udp::parse(&source)?;
+        let (tcp, probes) = active::parse(tcp, prepare_tcp)?;
         let (tcp, redis_rules) = match tcp.split_once(REDIS_PROBE_HEADER) {
             Some((tcp, tail)) => {
                 let (ports, rules) = tail.split_once('\n').unwrap_or((tail, ""));
@@ -527,6 +530,7 @@ impl RuleSet {
             passive: prepare_tcp.then(|| Matcher::build(rules)).transpose()?,
             http_rules,
             redis_rules,
+            probes,
             udp_rules,
             excluded_tcp,
             excluded_udp,
@@ -573,6 +577,52 @@ impl RuleSet {
         let mut service = self.redis_rules.as_ref()?.identify(response)?;
         service.evidence = None;
         Some(service)
+    }
+
+    pub(crate) fn probes(&self, port: u16, intensity: u8) -> impl Iterator<Item = &active::Probe> {
+        active::select(&self.probes, port, intensity)
+    }
+
+    pub(crate) async fn identify_probe(
+        self: &Arc<Self>,
+        probe: &active::Probe,
+        response: &[u8],
+    ) -> Option<Service> {
+        let mut hint = None;
+        for name in probe.names() {
+            let service = match name {
+                "NULL" => self.identify_tcp(response),
+                "GetRequest" => self.identify_http(response).await,
+                _ => {
+                    let Some(probe) = active::by_name(&self.probes, name) else {
+                        continue;
+                    };
+                    let matcher = probe
+                        .matcher
+                        .get_or_init(|| async {
+                            let source = probe.source.clone();
+                            let rules = Arc::clone(self);
+                            tokio::task::spawn_blocking(move || {
+                                Matcher::parse(&rules.source[source])
+                            })
+                            .await
+                            .ok()
+                            .and_then(Result::ok)
+                        })
+                        .await;
+                    matcher
+                        .as_ref()
+                        .and_then(|matcher| matcher.identify(response))
+                }
+            };
+            if let Some(service) = service {
+                if service.confidence == Confidence::Observed {
+                    return Some(service);
+                }
+                hint.get_or_insert(service);
+            }
+        }
+        self.identify_tcp(response).or(hint)
     }
 
     pub(crate) fn udp_probe(&self, port: u16, all_ports: bool) -> Option<udp::Inventory<'_>> {

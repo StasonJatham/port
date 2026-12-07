@@ -15,9 +15,11 @@ mod http;
 mod tls;
 
 const SERVICE_DEADLINE: Duration = Duration::from_secs(2);
+const FULL_INVENTORY_DEADLINE: Duration = Duration::from_secs(5);
 const TLS_HANDSHAKE_WAIT: Duration = Duration::from_millis(500);
 const GREETING_WAIT: Duration = Duration::from_millis(150);
 const GREETING_BYTES: u64 = 512;
+const PROBE_RESPONSE_BYTES: u64 = 4096;
 
 pub(crate) async fn identify(
     address: SocketAddr,
@@ -26,9 +28,11 @@ pub(crate) async fn identify(
     explicit_http: Option<HttpTransport>,
     script: Option<&Script>,
     traffic: Option<&Traffic>,
+    intensity: u8,
 ) -> io::Result<Option<Service>> {
-    let deadline = Instant::now() + SERVICE_DEADLINE;
-    match timeout_at(
+    let start = Instant::now();
+    let deadline = start + SERVICE_DEADLINE;
+    let mut service = match timeout_at(
         deadline,
         identify_service(
             address,
@@ -42,10 +46,85 @@ pub(crate) async fn identify(
     )
     .await
     {
-        Ok(Err(error)) if socket_exhausted(&error) => Err(error),
-        Ok(Ok(service)) => Ok(service),
-        _ => Ok(None),
+        Ok(Err(error)) if socket_exhausted(&error) => return Err(error),
+        Ok(Ok(service)) => service,
+        _ => None,
+    };
+    if explicit_http.is_some()
+        || service
+            .as_ref()
+            .is_some_and(|known| known.version.is_some())
+    {
+        return Ok(service);
     }
+
+    let deadline = if intensity == 9 {
+        start + FULL_INVENTORY_DEADLINE
+    } else {
+        deadline
+    };
+    for probe in rules.probes(address.port(), intensity) {
+        if Instant::now() >= deadline {
+            break;
+        }
+        let mut response = Vec::new();
+        let result = timeout_at((Instant::now() + probe.wait).min(deadline), async {
+            let Some(stream) = open(address, traffic).await? else {
+                return Ok(());
+            };
+            if probe.tls(address.port()) {
+                let stream = tls::connect(stream, target).await?;
+                read_probe(stream, &probe.request, &mut response).await
+            } else {
+                read_probe(stream, &probe.request, &mut response).await
+            }
+        })
+        .await;
+        if let Ok(Err(error)) = result
+            && socket_exhausted(&error)
+        {
+            return Err(error);
+        }
+        if response.is_empty() {
+            continue;
+        }
+        let Ok(Some(mut matched)) =
+            timeout_at(deadline, rules.identify_probe(probe, &response)).await
+        else {
+            continue;
+        };
+        if matched.confidence == Confidence::Observed && matched.version.is_some() {
+            if let Some(previous) = service.filter(|previous| previous.name == matched.name)
+                && let Some(previous) = previous.fingerprint
+            {
+                let fingerprint = matched.fingerprint.get_or_insert_with(Default::default);
+                fingerprint.http_server = previous.http_server.or(fingerprint.http_server.take());
+                fingerprint.http_title = previous.http_title.or(fingerprint.http_title.take());
+                fingerprint.scripts.extend(previous.scripts);
+            }
+            return Ok(Some(matched));
+        }
+        if service.as_ref().is_none_or(|previous| {
+            previous.confidence == Confidence::Hint && matched.confidence == Confidence::Observed
+        }) {
+            service = Some(matched);
+        }
+    }
+    Ok(service)
+}
+
+async fn read_probe(
+    mut stream: impl AsyncRead + AsyncWrite + Unpin,
+    request: &[u8],
+    response: &mut Vec<u8>,
+) -> io::Result<()> {
+    stream.write_all(request).await?;
+    stream.flush().await?;
+    stream
+        .take(PROBE_RESPONSE_BYTES)
+        .read_to_end(response)
+        .await?;
+    Ok(())
 }
 
 async fn identify_service(
@@ -243,6 +322,44 @@ fn socket_exhausted(err: &io::Error) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn reviewed_probe_identifies_a_version_on_an_unregistered_port() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(
+            file.path(),
+            r"Probe TCP NULL q||
+totalwaitms 10
+match fixture m|^Other greeting|
+Probe TCP GenericLines q|\r\n\r\n|
+ports 25
+rarity 9
+match fixture m|^Fixture ([0-9.]+)| p/Fixture service/ v/$1/
+",
+        )
+        .unwrap();
+        let rules = Arc::new(RuleSet::read(file.path()).unwrap());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        assert_eq!(rules.probes(address.port(), 2).count(), 0);
+        assert_eq!(rules.probes(25, 2).count(), 1);
+        let fixture = tokio::spawn(async move {
+            let (mut passive, _) = listener.accept().await.unwrap();
+            assert_eq!(passive.read(&mut [0]).await.unwrap(), 0);
+            let (mut probe, _) = listener.accept().await.unwrap();
+            let mut query = [0; 4];
+            probe.read_exact(&mut query).await.unwrap();
+            assert_eq!(query, *b"\r\n\r\n");
+            probe.write_all(b"Fixture 42.7\r\n").await.unwrap();
+        });
+        let service = identify(address, "127.0.0.1", &rules, None, None, None, 9)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(service.name, "fixture");
+        assert_eq!(service.version.as_deref(), Some("42.7"));
+        fixture.await.unwrap();
+    }
     use crate::service_rules::HTTP_REQUEST;
     use tokio::net::TcpListener;
 
@@ -309,7 +426,7 @@ match redis m|^\$\d+\r\n(?:#[^\r\n]+\r\n)*redis_version:([.\d]+)\r\n| p/Fixture 
                 stream.write_all(b"Fixture greeting\r\n").await.unwrap();
             }
         });
-        let service = identify(address, "127.0.0.1", &rules, None, None, None)
+        let service = identify(address, "127.0.0.1", &rules, None, None, None, 7)
             .await
             .unwrap()
             .unwrap();
@@ -343,7 +460,7 @@ match redis m|^\$\d+\r\n(?:#[^\r\n]+\r\n)*redis_version:([.\d]+)\r\n| p/Fixture 
                 .unwrap();
             stream.write_all(b"\n\r\n").await.unwrap();
         });
-        let service = identify(address, "127.0.0.1", &rules, None, None, None)
+        let service = identify(address, "127.0.0.1", &rules, None, None, None, 7)
             .await
             .unwrap()
             .unwrap();
@@ -392,7 +509,7 @@ match redis m|^\$\d+\r\n(?:#[^\r\n]+\r\n)*redis_version:([.\d]+)\r\n| p/Fixture 
             }
             stream.write_all(b"0\r\n\r\n").await.unwrap();
         });
-        let service = identify(address, "127.0.0.1", &rules, None, None, None)
+        let service = identify(address, "127.0.0.1", &rules, None, None, None, 7)
             .await
             .unwrap()
             .unwrap();
@@ -430,7 +547,7 @@ match example m|^\x00\xffhello\r\nVersion ([0-9.]+)$| v/$1/",
             stream.write_all(b"Version 1.23").await.unwrap();
             assert_eq!(stream.read(&mut [0]).await.unwrap(), 0);
         });
-        let service = identify(address, "127.0.0.1", &rules, None, None, None)
+        let service = identify(address, "127.0.0.1", &rules, None, None, None, 7)
             .await
             .unwrap()
             .unwrap();
@@ -474,7 +591,7 @@ match example m|^\x00\xffhello\r\nVersion ([0-9.]+)$| v/$1/",
                 }
                 assert_eq!(stream.read(&mut [0]).await.unwrap(), 0);
             });
-            let service = identify(address, "127.0.0.1", &rules, None, None, None)
+            let service = identify(address, "127.0.0.1", &rules, None, None, None, 7)
                 .await
                 .unwrap();
             assert_eq!(

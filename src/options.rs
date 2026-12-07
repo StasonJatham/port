@@ -16,12 +16,15 @@ const TCP_COMMON: &[u16] = &[
 ];
 const UDP_COMMON: &[u16] = &[53, 67, 68, 69, 123, 137, 161, 500, 514, 1900, 4500, 5353];
 
+pub(crate) const DEFAULT_VERSION_INTENSITY: u8 = 9;
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Options {
     pub tcp: Vec<u16>,
     pub udp: Vec<u16>,
     pub ipv6: bool,
     pub version: bool,
+    pub(crate) version_intensity: u8,
     pub(crate) all_service_ports: bool,
     http_ports: Vec<u16>,
     https_ports: Vec<u16>,
@@ -56,6 +59,7 @@ impl Options {
         let mut udp = false;
         let mut ipv6 = false;
         let mut version = false;
+        let mut version_intensity = DEFAULT_VERSION_INTENSITY;
         let mut all_service_ports = false;
         let mut http_ports = None;
         let mut https_ports = None;
@@ -94,9 +98,12 @@ impl Options {
                 "-sU" => udp = true,
                 "-6" => ipv6 = true,
                 "-sV" => version = true,
-                "--version-light" | "--version-all" | "--reason" => {}
+                "--version-light" => version_intensity = 2,
+                "--version-all" => version_intensity = 9,
+                "--reason" => {}
                 "--version-intensity" => {
-                    if number::<u8>(required()?, name)? > 9 {
+                    version_intensity = number::<u8>(required()?, name)?;
+                    if version_intensity > 9 {
                         return Err("version intensity must be between 0 and 9".into());
                     }
                 }
@@ -240,6 +247,7 @@ impl Options {
             udp: selected.1,
             ipv6,
             version,
+            version_intensity,
             all_service_ports,
             http_ports,
             https_ports,

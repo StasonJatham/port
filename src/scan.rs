@@ -1,9 +1,9 @@
 use crate::diagnostics::{TcpFingerprints, tcp_fingerprint};
 use crate::metrics::{Outcomes, PortTiming, ScanMetrics, Traffic, micros};
-use crate::options::Options;
-use crate::report::{Finding, PortState, Protocol, ScanReport, Service};
+use crate::options::{DEFAULT_VERSION_INTENSITY, Options};
+use crate::report::{Confidence, Finding, PortState, Protocol, ScanReport, Service};
 use crate::service;
-use crate::service_rules::{RuleSet, udp::Inventory as UdpInventory};
+use crate::service_rules::{RuleSet, ports, udp::Inventory as UdpInventory};
 use futures_util::{StreamExt, stream};
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
@@ -90,8 +90,8 @@ pub(crate) async fn resolve_target(input: &str, options: Options) -> Result<Scan
 }
 
 pub(crate) fn normalize_options(options: &mut Options) {
-    if !options.needs_service_rules() {
-        options.version = false;
+    if !options.version || options.tcp.is_empty() {
+        options.version_intensity = DEFAULT_VERSION_INTENSITY;
     }
     if options.all_service_ports && !options.has_service_exclusions() {
         options.all_service_ports = false;
@@ -245,6 +245,48 @@ async fn run_scan(
         crate::diagnostics::collect(request, state, fingerprints, cancel).await;
         if let (Some(metrics), Some(phase_start)) = (metrics, phase_start) {
             metrics.progress().diagnostics_us = Some(micros(phase_start.elapsed()));
+        }
+    }
+    if request.options.version && !cancel.is_cancelled() {
+        apply_service_names(state, cancel).await?;
+    }
+    Ok(())
+}
+
+async fn apply_service_names(
+    state: &Mutex<ScanReport>,
+    cancel: &CancellationToken,
+) -> Result<(), String> {
+    let has_unknown = state
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .findings
+        .iter()
+        .any(|row| row.state == PortState::Open && row.service.is_none());
+    if !has_unknown {
+        return Ok(());
+    }
+    let task = tokio::task::spawn_blocking(ports::load);
+    let catalog = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => return Ok(()),
+        result = task => result.map_err(|error| error.to_string())?.map_err(|error| error.to_string())?,
+    };
+    let mut report = state.lock().unwrap_or_else(|error| error.into_inner());
+    for row in &mut report.findings {
+        if row.state == PortState::Open
+            && row.service.is_none()
+            && let Some(name) = catalog.service_name(row.port, row.protocol)
+            && name != "unknown"
+        {
+            row.service = Some(Service {
+                name: name.to_owned(),
+                confidence: Confidence::Hint,
+                product: None,
+                version: None,
+                evidence: Some("Nmap service catalog (port registration)".into()),
+                fingerprint: None,
+            });
         }
     }
     Ok(())
@@ -583,6 +625,7 @@ async fn enrich(
                     request.options.explicit_http(address.port()),
                     request.options.http_title_script.as_deref(),
                     metrics.map(|metrics| &metrics.traffic),
+                    request.options.version_intensity,
                 )
                 .await;
                 (
@@ -626,13 +669,12 @@ mod tests {
     use tokio::net::TcpListener;
 
     #[test]
-    fn udp_only_inventory_normalizes_unused_service_detection() {
-        let expected = Options::parse(&["-sU".into(), "-p".into(), "9999".into()]).unwrap();
+    fn udp_only_inventory_keeps_catalog_lookup_without_probe_rules() {
         let mut options =
             Options::parse(&["-sU".into(), "-sV".into(), "-p".into(), "9999".into()]).unwrap();
         assert!(!options.needs_service_rules());
         normalize_options(&mut options);
-        assert_eq!(options, expected);
+        assert!(options.version);
     }
 
     #[tokio::test]

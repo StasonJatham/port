@@ -10,6 +10,17 @@ Nmap uses `-T4` and skips host discovery, DNS, and retries. Naabu uses connect m
 
 ## Portable Mio TCP discovery
 
+### Upstream service catalog and active probes
+
+Five interleaved pairs on Apple M4 scanned all 65,535 TCP ports on loopback. Both builds completed every check and matched the independent reference before and after the benchmark. Version detection was disabled.
+
+| Build | Median wall | Slowest wall | Median CPU | Median peak RSS | Ports/s |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Previous (`76b8458`) | 0.800 s | 0.808 s | 0.744 s | 3.30 MiB | 81,878 |
+| Upstream service inventory | 0.802 s | 0.927 s | 0.787 s | 3.33 MiB | 81,684 |
+
+Median context switches were 1,050 and 1,495, respectively. Neither set recorded filesystem input or output blocks. A separate three-port version scan with the upstream cache identified Memcached `1.6.18` on a nonstandard port, PostgreSQL without a version, and a silent endpoint with a catalog hint. The CLI and HTTP API each completed in about 4.57 seconds.
+
 ### v0.5.0 verification
 
 Nine rotating rounds on Apple M4 scanned all 65,535 TCP ports with a 512-socket budget and a 500 ms deadline. All runs matched the independent loopback open set. Both `port` builds reported complete coverage, with service identification and scripts disabled.

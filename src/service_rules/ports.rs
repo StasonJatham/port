@@ -3,6 +3,7 @@ use super::{
     persist_rules, read_source, refresh_data, refresh_lock,
 };
 use crate::options::Options;
+use crate::report::Protocol;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -64,8 +65,12 @@ impl Selection {
 }
 
 pub(crate) fn with_catalog<T>(select: impl FnOnce(&Catalog) -> io::Result<T>) -> io::Result<T> {
+    select(&load()?)
+}
+
+pub(crate) fn load() -> io::Result<Catalog> {
     let path = cache()?;
-    let catalog = refresh_data(
+    refresh_data(
         &path,
         || {
             parse(read_source(
@@ -80,8 +85,7 @@ pub(crate) fn with_catalog<T>(select: impl FnOnce(&Catalog) -> io::Result<T>) ->
         io::Error::other(format!(
             "could not load Nmap services: {error}. Run port -update."
         ))
-    })?;
-    select(&catalog)
+    })
 }
 
 pub(super) fn update() -> io::Result<()> {
@@ -119,6 +123,18 @@ struct Service {
 }
 
 impl Catalog {
+    pub(crate) fn service_name(&self, port: u16, protocol: Protocol) -> Option<&str> {
+        let entries = match protocol {
+            Protocol::Tcp => &self.tcp,
+            Protocol::Udp => &self.udp,
+        };
+        let entry = &entries[entries
+            .binary_search_by_key(&port, |entry| entry.port)
+            .ok()?];
+        let start = entry.name_start as usize;
+        Some(&self.source[start..start + usize::from(entry.name_len)])
+    }
+
     pub(crate) fn matching_ports(
         &self,
         tcp: bool,
@@ -135,7 +151,6 @@ impl Catalog {
                         ports.push(entry.port);
                     }
                 }
-                ports.sort_unstable();
             }
             ports
         };
@@ -203,7 +218,6 @@ fn parse(source: String) -> io::Result<Catalog> {
         }
         entries.sort_by_key(|entry| entry.port);
         entries.dedup_by_key(|entry| entry.port);
-        entries.sort_by(|left, right| right.ratio.total_cmp(&left.ratio));
     }
     catalog.source = source;
     Ok(catalog)
@@ -220,18 +234,26 @@ fn choose(
         Rank::Count(limit) => (usize::from(limit), 0.0),
         Rank::Ratio(ratio) => (usize::MAX, f64::from_bits(ratio)),
     };
-    let mut ports = entries
+    let mut eligible = entries
         .iter()
-        .take_while(|entry| entry.ratio >= threshold)
-        .map(|entry| entry.port)
-        .filter(|port| {
+        .filter(|entry| entry.ratio >= threshold)
+        .filter(|entry| {
+            let port = &entry.port;
             (restricted && allowed.binary_search(port).is_ok()) || (!restricted && *port != 0)
         })
-        .filter(|port| excluded.binary_search(port).is_err())
-        .take(limit)
+        .filter(|entry| excluded.binary_search(&entry.port).is_err())
         .collect::<Vec<_>>();
-    ports.sort_unstable();
-    ports
+    if limit < eligible.len() {
+        eligible.select_nth_unstable_by(limit, |left, right| {
+            right
+                .ratio
+                .total_cmp(&left.ratio)
+                .then_with(|| left.port.cmp(&right.port))
+        });
+        eligible.truncate(limit);
+        eligible.sort_unstable_by_key(|entry| entry.port);
+    }
+    eligible.into_iter().map(|entry| entry.port).collect()
 }
 
 #[cfg(test)]
@@ -271,6 +293,10 @@ mod tests {
             "# test\n  domain 53/tcp 0.2 # tcp\r\n\tdomain 53/udp 0.5\nhttp-alt 8080/tcp 0.3\n\nunknown 54/udp 0.1".into(),
         )
         .unwrap();
+        assert_eq!(catalog.service_name(8080, Protocol::Tcp), Some("http-alt"));
+        assert_eq!(catalog.service_name(53, Protocol::Tcp), Some("domain"));
+        assert_eq!(catalog.service_name(8080, Protocol::Udp), None);
+        assert_eq!(catalog.service_name(54, Protocol::Udp), Some("unknown"));
         assert_eq!(
             catalog.matching_ports(true, true, |_, name| name == "domain"),
             (vec![53], vec![53])

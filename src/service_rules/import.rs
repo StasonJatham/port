@@ -1,7 +1,7 @@
 use super::{
     HTTP_PROBE_HEADER, MAX_FILE_BYTES, MAX_HTTP_RULES, MAX_LINE_BYTES, MAX_PROBE_FILE_BYTES,
-    MAX_REDIS_RULES, MAX_RULES, MAX_UDP_RULES, REDIS_PROBE_HEADER, Rule, RuleSet, http_match_line,
-    invalid, passive_header, persist_rules, redis_match_line, udp::PROBES,
+    MAX_REDIS_RULES, MAX_RULES, MAX_UDP_RULES, REDIS_PROBE_HEADER, Rule, RuleSet, active,
+    http_match_line, invalid, passive_header, persist_rules, redis_match_line, udp::PROBES,
 };
 use crate::options::select;
 use std::io;
@@ -67,6 +67,7 @@ enum Section {
     Passive,
     Http,
     Redis,
+    Reviewed(usize),
     Udp(usize),
 }
 
@@ -74,6 +75,7 @@ enum Section {
 struct ProbeSection<'a> {
     header: Option<&'a str>,
     ports: Option<(usize, &'a str)>,
+    metadata: Vec<(usize, &'a str)>,
     matches: Vec<(usize, &'a str)>,
 }
 
@@ -88,6 +90,8 @@ fn passive_rules(source: &str) -> io::Result<(String, usize, usize)> {
     let mut https_ports = None;
     let mut http_matches = Vec::new();
     let mut redis = ProbeSection::default();
+    let mut reviewed: [_; active::REVIEWED.len()] =
+        std::array::from_fn(|_| ProbeSection::default());
     let mut udp_sections: [_; PROBES.len()] = std::array::from_fn(|_| ProbeSection::default());
     let mut imported = 0;
     let mut unsupported = 0;
@@ -127,6 +131,16 @@ fn passive_rules(source: &str) -> io::Result<(String, usize, usize)> {
                     )));
                 }
                 section = Section::Redis;
+            }
+            "Probe" if let Some(tcp) = value.strip_prefix("TCP ") => {
+                section = Section::OtherProbe;
+                if let Some(index) = active::find_name(tcp)
+                    && reviewed[index].header.is_none()
+                    && active::request(tcp, index).is_some()
+                {
+                    reviewed[index].header = Some(line);
+                    section = Section::Reviewed(index);
+                }
             }
             "Probe" if let Some(value) = value.strip_prefix("UDP ") => {
                 let name = value.split_whitespace().next();
@@ -197,6 +211,37 @@ fn passive_rules(source: &str) -> io::Result<(String, usize, usize)> {
                 }
                 redis.matches.push((number, line));
             }
+            "ports" if let Section::Reviewed(index) = section => {
+                if reviewed[index].ports.replace((number, line)).is_some() {
+                    return Err(invalid(format!(
+                        "duplicate active probe ports at line {number}"
+                    )));
+                }
+            }
+            "sslports" | "rarity" | "totalwaitms" | "fallback"
+                if let Section::Reviewed(index) = section =>
+            {
+                let metadata = &mut reviewed[index].metadata;
+                if metadata.len() == 4 {
+                    return Err(invalid(format!(
+                        "too many active probe directives at line {number}"
+                    )));
+                }
+                metadata.push((number, line));
+            }
+            "match" | "softmatch"
+                if let Section::Reviewed(index) = section
+                    && active::match_line(line)
+                    && supported(line, &validator) =>
+            {
+                let matches = &mut reviewed[index].matches;
+                if matches.len() == active::MAX_MATCHES {
+                    return Err(invalid(format!(
+                        "active probe import exceeds match limit at line {number}"
+                    )));
+                }
+                matches.push((number, line));
+            }
             "ports" if let Section::Udp(index) = section => {
                 if udp_sections[index].ports.replace((number, line)).is_some() {
                     return Err(invalid(format!(
@@ -256,10 +301,13 @@ fn passive_rules(source: &str) -> io::Result<(String, usize, usize)> {
             append_line(&mut output, rule, number)?;
         }
     }
-    for section in std::iter::once(redis).chain(udp_sections) {
+    for section in std::iter::once(redis).chain(reviewed).chain(udp_sections) {
         if let (Some(header), Some((number, ports))) = (section.header, section.ports) {
             append_line(&mut output, header, number)?;
             append_line(&mut output, ports, number)?;
+            for (number, directive) in section.metadata {
+                append_line(&mut output, directive, number)?;
+            }
             for (number, rule) in section.matches {
                 append_line(&mut output, rule, number)?;
             }
