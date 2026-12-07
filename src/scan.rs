@@ -252,8 +252,6 @@ async fn retry_tcp_connect(
     first: io::Result<TcpStream>,
 ) -> io::Result<TcpStream> {
     match first {
-        // Darwin rejects a connection when the chosen source endpoint matches
-        // the destination. A fresh socket can get a different source port.
         Err(err) if cfg!(target_os = "macos") && err.kind() == io::ErrorKind::InvalidInput => {
             TcpStream::connect(address).await
         }
@@ -271,7 +269,6 @@ async fn udp_response(address: SocketAddr) -> io::Result<()> {
     socket.connect(address).await?;
     socket.send(&[]).await?;
     let mut response = [0; 1];
-    // Other empty loopback probes can reach this ephemeral socket during a full scan.
     while socket.recv(&mut response).await? == 0 {}
     Ok(())
 }

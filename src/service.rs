@@ -33,7 +33,6 @@ pub async fn identify(
             _ => {}
         }
 
-        // Keep active HTTP requests off ports without an established HTTP convention.
         let http = headers
             && matches!(
                 address.port(),
@@ -239,7 +238,6 @@ async fn identify_tls(address: SocketAddr, host: &str, http: bool) -> Option<Ser
         };
     }
 
-    // This connection only inspects the certificate and never sends an application request.
     let stream = connect_tls(address, host, false).await?;
     tls_metadata(&stream, false)
 }

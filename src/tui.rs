@@ -74,7 +74,6 @@ fn render(state: Arc<Mutex<ScanReport>>, monochrome: bool) -> io::Result<()> {
 }
 
 fn write_frame(line: Line<'_>) -> io::Result<()> {
-    // Render one relative line so the terminal never needs to negotiate cursor position.
     let width = size()?.0.saturating_sub(1).min(88);
     let area = Rect::new(0, 0, width, 1);
     let mut buffer = Buffer::empty(area);
