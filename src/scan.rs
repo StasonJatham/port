@@ -7,11 +7,12 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use tokio::net::{TcpStream, UdpSocket, lookup_host};
+use tokio::net::{UdpSocket, lookup_host};
 use tokio::time::{interval, timeout};
 use tokio_util::sync::CancellationToken;
 
-const TCP_DEADLINE: Duration = Duration::from_millis(500);
+mod tcp;
+
 const UDP_DEADLINE: Duration = Duration::from_millis(300);
 const REPORT_INTERVAL: Duration = Duration::from_millis(75);
 
@@ -87,6 +88,7 @@ pub async fn run_with_closed(
     keep_closed: bool,
 ) {
     let start = Instant::now();
+    let request = Arc::new(request);
     let result = async {
         let budget = crate::request::socket_budget()
             .map_err(|e| format!("cannot read socket budget: {e}"))?;
@@ -106,149 +108,127 @@ pub async fn run_with_closed(
 }
 
 async fn discover(
-    request: &ScanRequest,
-    state: &Mutex<ScanReport>,
+    request: &Arc<ScanRequest>,
+    state: &Arc<Mutex<ScanReport>>,
     cancel: &CancellationToken,
     start: Instant,
     budget: usize,
     keep_closed: bool,
 ) -> Result<(), String> {
-    let attempted = AtomicUsize::new(0);
-    let mut completed = 0;
-    let mut pending = Vec::with_capacity(64);
+    let mut progress = Discovery {
+        state: Arc::clone(state),
+        start,
+        keep_closed,
+        open_only: request.options.open_only,
+        pending: Vec::with_capacity(64),
+        attempted: 0,
+        completed: 0,
+    };
+    if !request.options.tcp.is_empty() && !cancel.is_cancelled() {
+        progress = tcp::discover(Arc::clone(request), progress, cancel, budget).await?;
+    }
+    if request.options.udp.is_empty() || cancel.is_cancelled() {
+        return Ok(());
+    }
+
+    let attempted = AtomicUsize::new(progress.attempted);
+    let ports = &request.options.udp;
+    let endpoints = (0..request.addresses.len() * ports.len()).map(|index| {
+        SocketAddr::new(
+            request.addresses[index / ports.len()],
+            ports[index % ports.len()],
+        )
+    });
+    let mut probes = Box::pin(
+        stream::iter(endpoints)
+            .map(|address| {
+                let attempted = &attempted;
+                async move {
+                    attempted.fetch_add(1, Ordering::Relaxed);
+                    let result = match timeout(UDP_DEADLINE, udp_response(address)).await {
+                        Ok(Ok(())) => Ok((PortState::Open, "datagram received")),
+                        Ok(Err(err)) => classify_error(err),
+                        Err(_) => Ok((PortState::OpenFiltered, "no matching reply")),
+                    };
+                    (address, result)
+                }
+            })
+            .buffer_unordered(budget.min(64)),
+    );
     let mut ticker = interval(REPORT_INTERVAL);
-    for (protocol, ports, concurrency) in [
-        (Protocol::Tcp, request.options.tcp.as_slice(), budget),
-        (
-            Protocol::Udp,
-            request.options.udp.as_slice(),
-            budget.min(64),
-        ),
-    ] {
-        let endpoints = (0..request.addresses.len() * ports.len()).map(|index| {
-            let ip = request.addresses[index / ports.len()];
-            let port = ports[index % ports.len()];
-            SocketAddr::new(ip, port)
-        });
-        let mut probes = Box::pin(
-            stream::iter(endpoints)
-                .map(|address| {
-                    let attempted = &attempted;
-                    async move {
-                        attempted.fetch_add(1, Ordering::Relaxed);
-                        (address, probe(address, protocol).await)
-                    }
-                })
-                .buffer_unordered(concurrency),
-        );
-        loop {
-            let next = tokio::select! {
-                biased;
-                _ = cancel.cancelled() => break,
-                _ = ticker.tick() => {
-                    update_report(state, &mut pending, attempted.load(Ordering::Relaxed), completed, start);
-                    continue;
-                }
-                next = probes.next() => next,
-            };
-            let Some((address, outcome)) = next else {
-                break;
-            };
-            let (port_state, reason) = match outcome {
-                Ok(outcome) => outcome,
-                Err(err) => {
-                    update_report(
-                        state,
-                        &mut pending,
-                        attempted.load(Ordering::Relaxed),
-                        completed,
-                        start,
-                    );
-                    return Err(format!(
-                        "{} probe for {address} failed: {err}",
-                        protocol.label()
-                    ));
-                }
-            };
-            completed += 1;
-            let open = port_state == PortState::Open;
-            if open
-                || (!request.options.open_only && (keep_closed || port_state != PortState::Closed))
-            {
-                pending.push(Finding {
-                    address: address.ip(),
-                    protocol,
-                    port: address.port(),
-                    state: port_state,
-                    reason,
-                    service: if open {
-                        hint(protocol, address.port())
-                    } else {
-                        None
-                    },
-                });
+    loop {
+        let next = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => break,
+            _ = ticker.tick() => {
+                progress.attempted = attempted.load(Ordering::Relaxed);
+                progress.publish();
+                continue;
             }
-            if open || pending.len() >= 64 {
-                update_report(
-                    state,
-                    &mut pending,
-                    attempted.load(Ordering::Relaxed),
-                    completed,
-                    start,
-                );
-            }
-        }
-        if cancel.is_cancelled() {
+            next = probes.next() => next,
+        };
+        let Some((address, outcome)) = next else {
             break;
+        };
+        progress.attempted = attempted.load(Ordering::Relaxed);
+        match outcome {
+            Ok(outcome) => progress.record(address, Protocol::Udp, outcome),
+            Err(err) => {
+                progress.publish();
+                return Err(format!("udp probe for {address} failed: {err}"));
+            }
         }
     }
-    update_report(
-        state,
-        &mut pending,
-        attempted.load(Ordering::Relaxed),
-        completed,
-        start,
-    );
+    progress.attempted = attempted.load(Ordering::Relaxed);
+    progress.publish();
     Ok(())
 }
 
-fn update_report(
-    state: &Mutex<ScanReport>,
-    pending: &mut Vec<Finding>,
+type Outcome = (PortState, &'static str);
+
+struct Discovery {
+    state: Arc<Mutex<ScanReport>>,
+    start: Instant,
+    keep_closed: bool,
+    open_only: bool,
+    pending: Vec<Finding>,
     attempted: usize,
     completed: usize,
-    start: Instant,
-) {
-    let mut report = state.lock().unwrap_or_else(|e| e.into_inner());
-    report.coverage.attempted = attempted;
-    report.coverage.completed = completed;
-    report.elapsed_ms = elapsed_ms(start);
-    report.findings.append(pending);
 }
 
-async fn probe(address: SocketAddr, protocol: Protocol) -> io::Result<(PortState, &'static str)> {
-    let result = match protocol {
-        Protocol::Tcp => match timeout(TCP_DEADLINE, async {
-            let first = TcpStream::connect(address).await;
-            retry_tcp_connect(address, first).await
-        })
-        .await
-        {
-            Ok(Ok(stream)) => {
-                if stream.local_addr()? == address {
-                    return Ok((PortState::Inconclusive, "TCP self-connection"));
-                }
-                return Ok((PortState::Open, "connected"));
-            }
-            Ok(Err(err)) => err,
-            Err(_) => return Ok((PortState::Inconclusive, "connection timed out")),
-        },
-        Protocol::Udp => match timeout(UDP_DEADLINE, udp_response(address)).await {
-            Ok(Ok(())) => return Ok((PortState::Open, "datagram received")),
-            Ok(Err(err)) => err,
-            Err(_) => return Ok((PortState::OpenFiltered, "no matching reply")),
-        },
-    };
+impl Discovery {
+    fn record(&mut self, address: SocketAddr, protocol: Protocol, (state, reason): Outcome) {
+        self.completed += 1;
+        let open = state == PortState::Open;
+        if open || (!self.open_only && (self.keep_closed || state != PortState::Closed)) {
+            self.pending.push(Finding {
+                address: address.ip(),
+                protocol,
+                port: address.port(),
+                state,
+                reason,
+                service: if open {
+                    hint(protocol, address.port())
+                } else {
+                    None
+                },
+            });
+        }
+        if open || self.pending.len() >= 64 {
+            self.publish();
+        }
+    }
+
+    fn publish(&mut self) {
+        let mut report = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        report.coverage.attempted = self.attempted;
+        report.coverage.completed = self.completed;
+        report.elapsed_ms = elapsed_ms(self.start);
+        report.findings.append(&mut self.pending);
+    }
+}
+
+fn classify_error(result: io::Error) -> io::Result<Outcome> {
     match result.kind() {
         io::ErrorKind::ConnectionRefused => Ok((PortState::Closed, "connection refused")),
         io::ErrorKind::TimedOut
@@ -259,18 +239,6 @@ async fn probe(address: SocketAddr, protocol: Protocol) -> io::Result<(PortState
             Ok((PortState::Inconclusive, "connection or route error"))
         }
         _ => Err(result),
-    }
-}
-
-async fn retry_tcp_connect(
-    address: SocketAddr,
-    first: io::Result<TcpStream>,
-) -> io::Result<TcpStream> {
-    match first {
-        Err(err) if cfg!(target_os = "macos") && err.kind() == io::ErrorKind::InvalidInput => {
-            TcpStream::connect(address).await
-        }
-        result => result,
     }
 }
 
@@ -373,10 +341,8 @@ mod tests {
         assert_eq!(rejected.kind(), io::ErrorKind::InvalidInput);
 
         let listener = TcpListener::bind(address).await.unwrap();
-        let connection = retry_tcp_connect(listener.local_addr().unwrap(), Err(rejected))
-            .await
-            .unwrap();
-        assert_eq!(connection.peer_addr().unwrap(), address);
+        let address = listener.local_addr().unwrap();
+        assert!(tcp::retry_connect(address, Err(rejected)).is_ok());
     }
 
     #[tokio::test]
@@ -393,22 +359,39 @@ mod tests {
             let (_, sender) = udp_replies.recv_from(&mut [0]).await.unwrap();
             udp_replies.send_to(b"fixture", sender).await.unwrap();
         });
-        let (open, closed, silent, reply) = tokio::join!(
-            probe(open, Protocol::Tcp),
-            probe(closed, Protocol::Tcp),
-            probe(udp_silent.local_addr().unwrap(), Protocol::Udp),
-            probe(reply_addr, Protocol::Udp),
+        let silent = udp_silent.local_addr().unwrap();
+        let selection = format!(
+            "T:{},{},U:{},{}",
+            open.port(),
+            closed.port(),
+            silent.port(),
+            reply_addr.port()
         );
+        let request = resolve(
+            "127.0.0.1",
+            Options::parse(&["-sT".into(), "-sU".into(), "-p".into(), selection]).unwrap(),
+        )
+        .await
+        .unwrap();
+        let state = Arc::new(Mutex::new(ScanReport::new(&request)));
+        run(request, Arc::clone(&state), CancellationToken::new()).await;
         responder.await.unwrap();
+        let report = state.lock().unwrap();
+        assert_eq!(report.status, Status::Completed);
         assert_eq!(
-            [open, closed, silent, reply].map(|result| result.unwrap().0),
-            [
-                PortState::Open,
-                PortState::Closed,
-                PortState::OpenFiltered,
-                PortState::Open
-            ],
+            (report.coverage.attempted, report.coverage.completed),
+            (4, 4)
         );
+        for (address, protocol, expected) in [
+            (open, Protocol::Tcp, PortState::Open),
+            (closed, Protocol::Tcp, PortState::Closed),
+            (silent, Protocol::Udp, PortState::OpenFiltered),
+            (reply_addr, Protocol::Udp, PortState::Open),
+        ] {
+            assert!(report.findings.iter().any(|row| row.port == address.port()
+                && row.protocol == protocol
+                && row.state == expected));
+        }
     }
 
     #[tokio::test]

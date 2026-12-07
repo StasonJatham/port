@@ -29,10 +29,9 @@ Scan options:
   -h, --help                  Show help
   -V, --version               Show version";
 
-#[tokio::main(flavor = "current_thread")]
-async fn main() -> ExitCode {
+fn main() -> ExitCode {
     let args = std::env::args_os().skip(1).collect::<Vec<_>>();
-    match command(&args).await {
+    match command(&args) {
         Ok(code) => code,
         Err(err) if err.kind() == io::ErrorKind::BrokenPipe => ExitCode::SUCCESS,
         Err(err) => {
@@ -42,7 +41,7 @@ async fn main() -> ExitCode {
     }
 }
 
-async fn command(args: &[OsString]) -> io::Result<ExitCode> {
+fn command(args: &[OsString]) -> io::Result<ExitCode> {
     match args.first().map(|arg| arg_text(arg)).transpose()? {
         None | Some("-h" | "--help") => println!("{HELP}"),
         Some("-V" | "--version") => println!("port {}", env!("CARGO_PKG_VERSION")),
@@ -56,7 +55,7 @@ async fn command(args: &[OsString]) -> io::Result<ExitCode> {
                 );
             } else {
                 let (bind, allow) = server_options(&args[1..])?;
-                api::serve(bind, allow).await?;
+                runtime()?.block_on(api::serve(bind, allow))?;
             }
         }
         Some(_)
@@ -66,9 +65,15 @@ async fn command(args: &[OsString]) -> io::Result<ExitCode> {
         {
             println!("{HELP}")
         }
-        Some(_) => return scan_command(args).await,
+        Some(_) => return runtime()?.block_on(scan_command(args)),
     }
     Ok(ExitCode::SUCCESS)
+}
+
+fn runtime() -> io::Result<tokio::runtime::Runtime> {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
 }
 
 fn server_options(args: &[OsString]) -> io::Result<(SocketAddr, Vec<IpAddr>)> {

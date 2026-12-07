@@ -827,6 +827,7 @@ dependencies = [
  "crossterm",
  "futures-util",
  "libc",
+ "mio",
  "ratatui",
  "rlimit",
  "serde",
