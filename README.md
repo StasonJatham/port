@@ -83,7 +83,7 @@ These Apple M4 measurements cover discovery and service identification. [Methods
 
 ### Service versions and web metadata
 
-Native `port` v0.4.0 took 2.174 s at the median versus 12.398 s for RustScan with Nmap at light version intensity. Both found the exact open set, OpenSSH and HTTPS product versions and CPEs, and both web headers and page titles across five rounds of 65,527 loopback ports. [Service benchmark](docs/BENCHMARKS.md#native-web-and-dns-version-inventory)
+Native `port` v0.5.0 with `--script http-title` took 2.305 s at the median versus 12.499 s for RustScan with Nmap at light version intensity. Both found the exact open set, OpenSSH and HTTPS product versions and CPEs, and both web headers and title-script results across five rounds of 65,527 loopback ports. [Service benchmark](docs/BENCHMARKS.md#native-web-and-dns-version-inventory)
 
 ### Full-range loopback TCP
 
