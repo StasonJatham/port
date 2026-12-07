@@ -2,21 +2,20 @@
 
 ## Reproduce
 
-Run on macOS ARM with Python 3.9 or later and the normal release executable. The harness binds four ephemeral IPv4 loopback listeners and uses an independent socket check before and after each workload. It requires exact coverage and a matching open-port set. API polling runs against a loopback-only process, requires byte-identical terminal responses, and measures the time to read the entire response.
+Run on macOS ARM with the normal release executable. The recorded workloads used four ephemeral IPv4 loopback listeners and an independent socket check before and after each workload. They required exact coverage and a matching open-port set. API polling ran against a loopback-only process and measured the time to read each complete, byte-identical terminal response.
 
 ```sh
 cargo build --workspace --release --locked
-python3 benchmarks/measure.py --output target/performance.json
+/usr/bin/time -l target/release/port --json --open -sT -p- 127.0.0.1
 ```
 
-Use `--binary` to compare another revision, `--workload` to select cases, and `--samples` to repeat them. Save the original executable before rebuilding. Run the trials serially on an idle machine. Full-range trials pause two seconds between runs to reduce loopback socket pressure.
+Save the original executable before rebuilding. Run trials serially on an idle machine at the sample counts below. Pause two seconds between full-range runs to reduce loopback socket pressure. Record wall time, process CPU time, and peak RSS from `/usr/bin/time -l`.
 
-The JSON discovery cases pass `--open`. The `full-text` case uses normal native output and verifies the open rows and coverage summary. The `tty` case runs a 128-port scan under a pseudo-terminal and verifies the banner and final coverage summary.
+The JSON discovery cases pass `--open`. The native text case uses `--plain` and verifies the open rows and coverage summary. The interactive case runs a 128-port scan under a pseudo-terminal and verifies the banner and final coverage summary.
 
 Collect profiling evidence separately from timing trials. The allocation pass runs `malloc_history` under malloc stack logging and compares cumulative allocation events immediately before and after the 30 terminal polls.
 
 ```sh
-python3 benchmarks/measure.py --workload api --allocations
 target/release/port --json --open -sT -p- 127.0.0.1 > target/profile-scan.json &
 scan_pid=$!
 sample "$scan_pid" 1 1 -file target/port-sample.txt

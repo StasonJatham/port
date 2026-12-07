@@ -82,15 +82,6 @@ The final release repeated the full 65,535-port workload in 21 paired rounds. Pe
 - **Socket scheduling.** RustScan services batches of Tokio futures with an explicit work limit per turn. The earlier `port` used Tokio TCP futures with a buffered stream, per-socket timeouts, and reporting checks. The new implementation uses Tokio for orchestration and a single portable Mio readiness poller for TCP. It reuses bounded socket slots and drives progress with one shared wait, while keeping per-socket deadlines and checking connection errors. Short scans get one nonblocking pass on the calling thread, and the worker takes over when sockets still need to wait. [RustScan scheduler](https://github.com/bee-san/RustScan/blob/b46f982b9ba5cee8feb79cfca2208f1809f31fd8/src/scanner/mod.rs#L208) · [Mio TCP connection checks](https://docs.rs/mio/1.2.5/mio/net/struct.TcpStream.html)
 - **Remaining kernel cost.** Separate 1 ms samples found `connect()` in 428 of 676 samples on the original `port` thread, 421 of 727 on the new `port` TCP worker, and roughly 435 of 729 on RustScan's main thread. The lower user-space cost helps the full run, and the kernel connection call still dominates all three profiles.
 
-### Repeat the paired comparison
-
-```sh
-cargo build --workspace --release --locked
-python3 benchmarks/compare_rustscan.py --rustscan /path/to/rustscan --output target/compare-rustscan.json
-```
-
-Add `--baseline` with a prior `port` executable to include it in the rotation. Use `--workload full --samples 21` for repeated full-range pairs. The harness warms each executable with `--version`, captures process CPU and RSS using `wait4`, and keeps raw timing samples in the JSON file.
-
 ## Four-scanner loopback comparison
 
 The full release with the Mio TCP engine at `1c9fc7c` ran against RustScan 2.4.1 (`b46f982`), Nmap 7.993, and Naabu 2.8.0 (`0c92bf0`). Three full-range runs per scanner used the same Apple M4 fixture and tool flags listed below. Run order varied, with a two-second pause after each scan. All 12 runs matched the independent reference of four fixture listeners and eight ambient listeners.
@@ -119,6 +110,8 @@ The 4,096-port findings matched in all three pairs. Full-range findings matched 
 
 Start the four loopback listeners and run the standalone executables with their working directories free of scan configuration overrides. The Naabu run used an empty YAML configuration file. Rotate the command order between rounds and compare the reported open ports to the independent reference.
 
+For the full-range paired comparison, warm each executable with `--version`, run 21 pairs, and pause two seconds after each scan. On macOS, prefix each scan command with `/usr/bin/time -l` to record wall time, process CPU time, and peak RSS.
+
 ```sh
 cargo build --locked --release
 target/release/port --json --open -sT -p- 127.0.0.1
@@ -138,7 +131,3 @@ Masscan separates packet transmission and response processing into paired worker
 The native Masscan 1.3.9-integration build passed `--selftest`. A one-port probe bound to `lo0` failed with `FAIL: permission denied` and `if:lo0:init: failed`. macOS restricts the packet capture device on this host. A live Masscan result requires an isolated fixture with packet-capture privileges.
 
 The offline run exercised the full iteration range and sent zero packets. It provides no live timing, coverage, or speed ranking against the connect scanners. [Masscan offline mode](https://github.com/robertdavidgraham/masscan/blob/8e6b3b0c07a81e8ea61d557c06134a21a6881614/README.md#L584)
-
-## Render the README charts
-
-With Matplotlib installed, run `python3 benchmarks/plot.py`. The script uses the published medians and writes the PNGs into `assets/`.
