@@ -93,11 +93,11 @@ All 27 runs found the reference open ports. `port` v0.5.0 took 0.734 s and used 
 
 ![Median wall time, CPU time, and peak memory for full-range TCP discovery with port v0.5.0, port v0.4.0, and RustScan 2.4.1.](assets/benchmark-loopback-current.png)
 
-### Historical four-scanner loopback TCP
+### Four-scanner loopback TCP
 
-All 12 runs found the reference open ports. This comparison used `port` at commit `1c9fc7c`. Masscan's live run required packet-capture privileges on the test Mac. [Masscan test notes](docs/BENCHMARKS.md#masscan-source-review)
+Eight rounds per scanner covered all 65,535 TCP ports using the published macOS ARM build of `port` v0.5.0. [Results and coverage checks](docs/BENCHMARKS.md#four-scanner-loopback-comparison)
 
-![Full-range TCP loopback comparison of port, RustScan, Nmap, and Naabu. Peak memory uses a logarithmic scale.](assets/benchmark-loopback-four-way.png)
+![Median wall time, CPU time, and peak memory for full-range TCP discovery with port v0.5.0, RustScan 2.4.1, Nmap 7.993, and Naabu 2.8.0. Peak memory uses a logarithmic scale.](assets/benchmark-loopback-four-way.png)
 
 ### Historical routed TCP
 

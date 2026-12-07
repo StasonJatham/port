@@ -95,14 +95,16 @@ The full 65,535-port workload ran in 21 paired rounds. Percentiles use nearest r
 
 ## Four-scanner loopback comparison
 
-The full release with the Mio TCP engine at `1c9fc7c` ran against RustScan 2.4.1 (`b46f982`), Nmap 7.993, and Naabu 2.8.0 (`0c92bf0`). Three full-range runs per scanner used the same Apple M4 fixture and tool flags listed below. Run order varied, with a two-second pause after each scan. All 12 runs matched the independent reference of four fixture listeners and eight ambient listeners.
+The published macOS ARM build of `port` v0.5.0 ran against RustScan 2.4.1 (`b46f982`), Nmap 7.993, and Naabu 2.8.0 (`0c92bf0`). Eight rounds swept all 65,535 TCP ports on Apple M4 with macOS 27.2.1 using the fixture and tool flags below. Each scanner ran twice in each position, with a two-second pause after each scan. Independent reference scans before and after the benchmark agreed on four fixture listeners and eight ambient listeners.
 
-| Scanner | Median wall | Median CPU | Median peak RSS | Exact open set |
-| --- | ---: | ---: | ---: | ---: |
-| `port` | 0.803 s | 0.783 s | 2.88 MiB | 3/3 |
-| RustScan | 0.928 s | 0.895 s | 4.58 MiB | 3/3 |
-| Nmap | 0.893 s | 0.873 s | 13.27 MiB | 3/3 |
-| Naabu | 4.326 s | 5.126 s | 354.94 MiB | 3/3 |
+| Scanner | Median wall | p95 wall | Median CPU | Median peak RSS | Ports/s at median | Exact open set |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `port` v0.5.0 | 0.813 s | 0.901 s | 0.783 s | 3.48 MiB | 80,580 | 8/8 |
+| RustScan 2.4.1 | 0.887 s | 1.998 s | 0.864 s | 4.74 MiB | 73,921 | 8/8 |
+| Nmap 7.993 | 0.842 s | 0.873 s | 0.822 s | 13.30 MiB | 77,821 | 8/8 |
+| Naabu 2.8.0 | 4.308 s | 4.484 s | 5.163 s | 345.28 MiB | 15,213 | 7/8 |
+
+Timing and resource summaries use the 31 runs that matched the reference. Naabu reported two extra ports in its seventh run. An initial attempt stopped before the final reference check after Naabu missed one reference port. The table uses the slowest validated run as p95 for these sample sizes. Process block I/O counters were zero in every run.
 
 ## Native web and DNS version inventory
 
