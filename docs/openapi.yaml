@@ -1,0 +1,199 @@
+openapi: 3.1.1
+info:
+  title: port local HTTP API
+  version: 1.0.0
+  description: |
+    Planned API for authorized inventory of a single allowlisted target.
+    Bind to loopback and pin the validated addresses for the duration of a scan.
+servers:
+  - url: http://127.0.0.1:8080
+    description: Example loopback listener
+paths:
+  /v1/scans:
+    post:
+      operationId: submitScan
+      summary: Start a scan or return the equivalent job
+      description: |
+        Normalize the target, resolved addresses, and effective CLI scan options.
+        Equivalent requests share one job ID while the job is active or retained.
+        Deduplication is automatic and atomic within the server process.
+        One job may run at a time, including cleanup after cancellation.
+        The server keeps up to 32 terminal jobs for 60 seconds and evicts the
+        oldest first. After expiry or eviction, a submission is a new request.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ScanRequest'
+            example:
+              target: 127.0.0.1
+              flags: ['-sT', '-p', '8080,8443']
+      responses:
+        '202':
+          description: A new job was accepted.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ScanSnapshot'
+        '200':
+          description: An equivalent active or retained job already exists.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ScanSnapshot'
+        '400':
+          description: The target or CLI flag tokens are invalid.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '403':
+          description: The target is outside the allowlist or the request is cross-origin.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '409':
+          description: A different scan is active.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '413':
+          description: The request body is too large.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+  /v1/scans/{id}:
+    parameters:
+      - name: id
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+    get:
+      operationId: getScan
+      summary: Poll scan status, coverage, and findings
+      responses:
+        '200':
+          description: Current scan snapshot. The report can be partial.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ScanSnapshot'
+              example:
+                id: 725264b8-a747-4a2d-b7c1-5d19c3a73dc5
+                report:
+                  schema_version: 1
+                  target: 127.0.0.1
+                  addresses: [127.0.0.1]
+                  status: running
+                  elapsed_ms: 12
+                  coverage: {total: 2, attempted: 2, completed: 1}
+                  findings:
+                    - {address: 127.0.0.1, protocol: tcp, port: 8080, state: open, reason: connected}
+        '404':
+          $ref: '#/components/responses/UnknownScan'
+    delete:
+      operationId: cancelScan
+      summary: Request cancellation
+      description: Keep polling the same ID for the final status and partial report.
+      responses:
+        '202':
+          description: Cancellation is pending, including when already requested.
+        '204':
+          description: The job has already reached a terminal state.
+        '404':
+          $ref: '#/components/responses/UnknownScan'
+components:
+  responses:
+    UnknownScan:
+      description: The scan ID is unknown, expired, or evicted.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+  schemas:
+    ScanRequest:
+      type: object
+      additionalProperties: false
+      required: [target]
+      properties:
+        target:
+          type: string
+          minLength: 1
+          description: One hostname or IP address from the startup allowlist.
+        flags:
+          type: array
+          items:
+            type: string
+          default: []
+          description: |
+            Individual CLI tokens. Supported scan options are `-p`, `-p-`,
+            `--exclude-ports`, `-sT`, `-sU`, `-6`, `-sV`, `-sC`,
+            `--script` for named inventory checks, and `--details`.
+            Use a separate array item for values. Omit flags to use scan defaults.
+    ScanSnapshot:
+      type: object
+      required: [id, report]
+      properties:
+        id:
+          type: string
+          format: uuid
+        report:
+          $ref: '#/components/schemas/ScanReport'
+    ScanReport:
+      type: object
+      description: The same report model used by CLI JSON output.
+      required: [schema_version, target, addresses, status, elapsed_ms, coverage, findings]
+      properties:
+        schema_version: {type: integer, const: 1}
+        target: {type: string}
+        addresses:
+          type: array
+          items: {type: string}
+        status:
+          type: string
+          enum: [running, completed, failed, cancelled]
+        elapsed_ms: {type: integer, minimum: 0}
+        coverage:
+          type: object
+          description: Counts refer to address, transport, and port combinations.
+          required: [total, attempted, completed]
+          properties:
+            total: {type: integer, minimum: 0}
+            attempted: {type: integer, minimum: 0}
+            completed: {type: integer, minimum: 0}
+        findings:
+          type: array
+          description: Findings available when this snapshot was taken.
+          items:
+            $ref: '#/components/schemas/Finding'
+        error:
+          $ref: '#/components/schemas/Error'
+    Finding:
+      type: object
+      required: [address, protocol, port, state, reason]
+      properties:
+        address: {type: string}
+        protocol: {type: string, enum: [tcp, udp]}
+        port: {type: integer, minimum: 1, maximum: 65535}
+        state: {type: string, enum: [open, closed, filtered, 'open|filtered', inconclusive]}
+        reason: {type: string}
+        service:
+          type: object
+          required: [name, confidence]
+          properties:
+            name: {type: string}
+            confidence: {type: string, enum: [hint, observed]}
+            product: {type: string}
+            version: {type: string}
+            evidence: {type: string}
+    Error:
+      type: object
+      required: [message]
+      properties:
+        message: {type: string}

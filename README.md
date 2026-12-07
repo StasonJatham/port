@@ -7,4 +7,5 @@
 The CLI will offer plain text, JSON, and a live Ratatui view. A small local HTTP API will expose the same scan results. The 16 × 16 pixel icon has a matching [terminal banner](assets/port-banner.txt) for interactive startup.
 
 - [Project plan and source review](docs/PLAN.md)
+- [HTTP API OpenAPI contract](docs/openapi.yaml)
 - [Agent instructions](AGENTS.md)

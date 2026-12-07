@@ -69,8 +69,10 @@ Nmap service fingerprints (`nmap-service-probes`) and network-stack OS fingerpri
 
 ### 5. Local HTTP API
 
-- [ ] Add `port serve` with a loopback listener and startup-configured target allowlist. Accept one active scan and enforce the same validation, fixed target addresses, scan limits, and service scope as the CLI. Accept structured JSON fields for target, ports, and protocol.
-- [ ] Expose `POST /v1/scans` to start a job, `GET /v1/scans/{id}` for status and the shared JSON report, and `DELETE /v1/scans/{id}` for cancellation. Bound retained jobs and request size. Reject browser cross-origin requests and unapproved targets. Verify rejection, cancellation, and CLI/API result parity on loopback.
+- [ ] Implement the [OpenAPI contract](openapi.yaml). `POST /v1/scans` takes one `target` and an array of CLI flag tokens. Parse tokens with the shared CLI scan-option parser and validate the API's supported subset. Pass typed options directly to the scanner. Keep `port serve` on loopback with an explicit target allowlist, pinned addresses, bounded request size, and cross-origin rejection.
+- [ ] `GET /v1/scans/{id}` returns the shared JSON report with status, coverage, and current findings. `DELETE /v1/scans/{id}` requests cancellation and preserves the report for polling.
+- [ ] Normalize the target, pinned address set, and effective scan options after applying defaults. Equivalent requests include reordered flags and equivalent port selections. Check for an existing job and reserve a new job atomically before starting work. Return `202` for a new job and `200` with the same ID for an equivalent active or retained job. Keep one scan active through cancellation and cleanup, and return `409` for a different scan while busy. Retain up to 32 terminal reports for 60 seconds in memory, evicting the oldest first. An expired or evicted job releases its request identity.
+- [ ] Test simultaneous equivalent submissions against a fixture with a counted scan start. Require one invocation and one ID, including during cancellation. Verify a different request gets `409`, polling shows partial findings before completion, a retry of a retained result returns its ID, an expired request can start again, and the final report matches CLI JSON.
 
 ### 6. Performance release gate
 
