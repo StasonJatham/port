@@ -2,6 +2,8 @@
 
 The audit compared release commit `3d560b8` with the optimized build on Apple M4 using Rust 1.96.0. It covered TCP discovery, HTTP inventory, the saved OS matcher, and its REST endpoint. The same pinned catalog and six saved IPv4 captures were used on both sides. The 16-subject workload cycles through those six captures.
 
+A separate named-port selection comparison reduced warm REST resubmission median latency from 10.98 to 8.40 ms with identical coverage. [Named port selection measurements and reproduction](docs/PORT-SELECTION-PERFORMANCE.md)
+
 ## What changed
 
 The macOS sampling profile showed that saved IPv4 matching repeatedly parsed the catalog and spent substantial CPU time inserting fields into B-trees. Port now indexes upstream MatchPoints by group and field once per batch, parses each reference once, and reuses bounded arrays for field and group accounting. Candidate keys reuse their normalized spelling across references. Catalog reads size their initial buffer from the file length while retaining the existing byte limit.

@@ -151,11 +151,30 @@ impl Catalog {
         Some(&self.source[start..start + usize::from(entry.name_len)])
     }
 
+    pub(crate) fn ports_in_range(
+        &self,
+        tcp: bool,
+        udp: bool,
+        first: u16,
+        last: u16,
+    ) -> (Vec<u16>, Vec<u16>) {
+        let select = |entries: &[Service], enabled: bool| {
+            if !enabled {
+                return Vec::new();
+            }
+            let start = entries.partition_point(|entry| entry.port < first.max(1));
+            let entries = &entries[start..];
+            let end = entries.partition_point(|entry| entry.port <= last);
+            entries[..end].iter().map(|entry| entry.port).collect()
+        };
+        (select(&self.tcp, tcp), select(&self.udp, udp))
+    }
+
     pub(crate) fn matching_ports(
         &self,
         tcp: bool,
         udp: bool,
-        matches: impl Fn(u16, &str) -> bool,
+        matches: impl Fn(&str) -> bool,
     ) -> (Vec<u16>, Vec<u16>) {
         let select = |entries: &[Service], enabled| {
             let mut ports = Vec::new();
@@ -163,7 +182,7 @@ impl Catalog {
                 for entry in entries.iter().filter(|entry| entry.port != 0) {
                     let start = entry.name_start as usize;
                     let name = &self.source[start..start + usize::from(entry.name_len)];
-                    if matches(entry.port, name) {
+                    if matches(name) {
                         ports.push(entry.port);
                     }
                 }
@@ -318,15 +337,15 @@ mod tests {
         assert_eq!(catalog.service_name(8080, Protocol::Udp), None);
         assert_eq!(catalog.service_name(54, Protocol::Udp), Some("unknown"));
         assert_eq!(
-            catalog.matching_ports(true, true, |_, name| name == "domain"),
+            catalog.matching_ports(true, true, |name| name == "domain"),
             (vec![53], vec![53])
         );
         assert_eq!(
-            catalog.matching_ports(true, false, |_, name| name.starts_with("http")),
+            catalog.matching_ports(true, false, |name| name.starts_with("http")),
             (vec![8080], vec![])
         );
         assert_eq!(
-            catalog.matching_ports(true, true, |port, _| (53..=54).contains(&port)),
+            catalog.ports_in_range(true, true, 53, 54),
             (vec![53], vec![53, 54])
         );
     }

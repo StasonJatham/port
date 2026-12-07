@@ -573,12 +573,10 @@ fn select_ports(
                 if !masks.insert((use_tcp, use_udp, term)) {
                     continue;
                 }
-                let (tcp, udp) = catalog.matching_ports(use_tcp, use_udp, |port, name| {
-                    named_range.map_or_else(
-                        || matches_name(name),
-                        |(first, last)| (first..=last).contains(&port),
-                    )
-                });
+                let (tcp, udp) = match named_range {
+                    Some((first, last)) => catalog.ports_in_range(use_tcp, use_udp, first, last),
+                    None => catalog.matching_ports(use_tcp, use_udp, matches_name),
+                };
                 if !tcp.is_empty() || !udp.is_empty() || named_range.is_some() {
                     record_named_ports(&mut matched_tcp, tcp);
                     record_named_ports(&mut matched_udp, udp);
@@ -643,8 +641,11 @@ fn select_ports(
 }
 
 fn record_named_ports(matched: &mut Vec<bool>, ports: Vec<u16>) {
-    if !ports.is_empty() {
-        matched.resize(usize::from(u16::MAX) + 1, false);
+    if let Some(&last) = ports.last() {
+        let required = usize::from(last) + 1;
+        if matched.len() < required {
+            matched.resize(required, false);
+        }
         for port in ports {
             matched[usize::from(port)] = true;
         }

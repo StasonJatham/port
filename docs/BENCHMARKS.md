@@ -444,3 +444,7 @@ Five alternating pairs compared the CoAP, rsync, and `tcpwrappedms` build with `
 Five alternating pairs compared the mail, QUIC, and service-exclusion build with `1f0ae3b` on full-range loopback TCP discovery. Median wall time was 0.737 s versus 0.758 s, median CPU time was 0.724 s versus 0.705 s, and both used 3.17 MiB median peak RSS. All ten runs completed 65,535 probes and matched the reference open set. Service identification was disabled.
 
 The previous report records startup and short-scan measurements, feature overhead controls, profiling results, and scanner source reviews. [Benchmark archive at `1f0ae3b`](https://github.com/StasonJatham/port/blob/1f0ae3b405907fd645ade032d5dfa0e9a238afce/docs/BENCHMARKS.md)
+
+## Named port selection audit
+
+The 128-range loopback fixture completed the same 131 endpoints with both builds. Warm REST resubmission median latency fell from 10.98 to 8.40 ms. [Measurements and reproduction](PORT-SELECTION-PERFORMANCE.md)
