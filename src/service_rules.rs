@@ -151,16 +151,10 @@ impl Options {
         Ok(())
     }
 
-    pub fn import_service_probes(source: &Path, cache: &Path) -> io::Result<(usize, usize)> {
-        let source = read_source(
-            source,
-            MAX_PROBE_FILE_BYTES,
-            "service probe file exceeds 8 MiB",
-        )?;
-        let (source, imported, unsupported) = import::passive_rules(&source)?;
-        let rules = RuleSet::parse(source)?;
-        persist_rules(cache, &rules.source)?;
-        Ok((imported, unsupported))
+    pub fn update_fingerprints() -> io::Result<(usize, usize)> {
+        let cache = Self::service_match_cache()
+            .ok_or_else(|| invalid("could not find the fingerprint cache directory"))?;
+        import::update(&cache)
     }
 }
 
@@ -745,18 +739,13 @@ mod tests {
     #[test]
     fn updating_cache_preserves_last_valid_rules() {
         let dir = tempfile::tempdir().unwrap();
-        let source = dir.path().join("rules");
         let cache = dir.path().join("cache").join("service-matches");
         let first = "Probe TCP NULL q||\nmatch fixture m|^hello| p/First/\n";
         let second = "Probe TCP NULL q||\nmatch fixture m|^hello| p/Second/\n";
-        fs::write(&source, first).unwrap();
-        Options::import_service_probes(&source, &cache).unwrap();
-        fs::write(&source, "invalid").unwrap();
-        assert!(Options::import_service_probes(&source, &cache).is_err());
+        import::install(first, &cache).unwrap();
+        assert!(import::install("invalid", &cache).is_err());
         assert_eq!(fs::read_to_string(&cache).unwrap(), first);
-        fs::write(&source, second).unwrap();
-        Options::import_service_probes(&source, &cache).unwrap();
-        fs::remove_file(&source).unwrap();
+        import::install(second, &cache).unwrap();
         let rules = RuleSet::read(&cache).unwrap();
         assert_eq!(rules.source, second);
     }

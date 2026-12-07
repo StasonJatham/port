@@ -5,7 +5,7 @@ This standalone Axum app serves a small browser UI for `port`. Start a scan with
 From the repository root, start the scanner API in one terminal.
 
 ```sh
-port update --service-probes /path/to/nmap-service-probes
+port -update
 port serve --allow 127.0.0.1
 ```
 

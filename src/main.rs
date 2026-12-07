@@ -2,7 +2,7 @@ use port::{api, nmap_report, options, report::ScanReport, report::Status, scan, 
 use std::ffi::{OsStr, OsString};
 use std::io::{self, IsTerminal};
 use std::net::{IpAddr, SocketAddr};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::{Arc, Mutex};
 use tokio_util::sync::CancellationToken;
@@ -12,7 +12,7 @@ const HELP: &str = "port — TCP and UDP service inventory
 Usage:
   port [options] <host>
   port serve --allow <ip> [--allow <ip> ...] [--bind <loopback:port>]
-  port update --service-probes <file>
+  port -update
   port import-nmap [--json] <report.xml|->
 
 Scan options:
@@ -53,7 +53,7 @@ fn command(args: &[OsString]) -> io::Result<ExitCode> {
     match args.first().map(|arg| arg_text(arg)).transpose()? {
         None | Some("-h" | "--help") => println!("{HELP}"),
         Some("-V" | "--version") => println!("port {}", env!("CARGO_PKG_VERSION")),
-        Some("update") => update_cache(&args[1..])?,
+        Some("-update" | "update") => update_cache(&args[1..])?,
         Some("import-nmap") => import_nmap(&args[1..])?,
         Some("serve") => {
             if matches!(
@@ -107,20 +107,17 @@ fn import_nmap(args: &[OsString]) -> io::Result<()> {
 }
 
 fn update_cache(args: &[OsString]) -> io::Result<()> {
-    const USAGE: &str = "Usage: port update --service-probes <file>";
-    let source = match args {
+    const USAGE: &str = "Usage: port -update";
+    match args {
         [help] if matches!(help.to_str(), Some("-h" | "--help")) => {
             println!("{USAGE}");
             return Ok(());
         }
-        [flag, path] if flag == "--service-probes" => Path::new(path),
+        [] => {}
         _ => return Err(invalid(USAGE)),
-    };
-    let cache = options::Options::service_match_cache()
-        .ok_or_else(|| invalid("set PORT_CACHE_DIR to a cache directory"))?;
-    let (imported, unsupported) = options::Options::import_service_probes(source, &cache)?;
-    println!("Imported {imported} passive rules. Skipped {unsupported} unsupported rules.");
-    println!("Updated service match cache at {}", cache.display());
+    }
+    let (imported, unsupported) = options::Options::update_fingerprints()?;
+    println!("Updated {imported} passive fingerprints ({unsupported} unsupported).");
     Ok(())
 }
 

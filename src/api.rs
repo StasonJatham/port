@@ -216,9 +216,7 @@ impl FingerprintCache {
             io::ErrorKind::NotFound => fingerprints_required(),
             _ => ApiError(
                 StatusCode::BAD_REQUEST,
-                format!(
-                    "Cannot load the service fingerprint cache ({error}). Run port update --service-probes <file>."
-                ),
+                format!("Cannot load the service fingerprint cache ({error}). Run port -update."),
             ),
         })
     }
@@ -227,8 +225,7 @@ impl FingerprintCache {
 fn fingerprints_required() -> ApiError {
     ApiError(
         StatusCode::BAD_REQUEST,
-        "Version scans require a service fingerprint cache. Run port update --service-probes <file>."
-            .into(),
+        "Version scans require a service fingerprint cache. Run port -update.".into(),
     )
 }
 
@@ -419,7 +416,7 @@ mod tests {
         assert!(matches!(
             cache.rules().await,
             Err(ApiError(StatusCode::BAD_REQUEST, message))
-                if message.contains("port update --service-probes <file>")
+                if message.contains("port -update")
         ));
 
         std::fs::write(&path, "match original m|^fixture|\n").unwrap();

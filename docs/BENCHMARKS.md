@@ -83,6 +83,8 @@ Masscan 1.3.9-integration passed its self-test. A one-port run on `lo0` failed w
 
 ## Performance history
 
+The built-in HTTPS updater increased release size from 3.50 MB to 5.31 MB. Across 21 paired `--version` launches on Apple M4, median wall time went from 2.49 ms to 2.60 ms and peak RSS from 2.00 MiB to 2.05 MiB.
+
 After removal of the legacy detectors, an Apple M4 compared the release with `70c39c2`. The builds imported byte-identical sets of 3,964 Nmap 7.993 rules and produced the same OpenSSH fingerprint on loopback. The executable shrank from 4,189,264 to 3,497,264 bytes.
 
 | Workload | Pairs | Before median | After median | After median peak RSS |

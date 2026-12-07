@@ -32,12 +32,12 @@ Check `port --version` and `port --help` in the same terminal. Use the same inst
 
 ```sh
 port -p 22,80,443 --open 127.0.0.1
-port update --service-probes /path/to/nmap-service-probes
+port -update
 port --details -p 22,80,443 -oJ inventory.json 127.0.0.1
 port -sT -sU -p T:8080,U:53 --json 127.0.0.1
 ```
 
-`--details` and `-sV` use the shared cache of passive fingerprints from your supplied Nmap-format database. Repeat `port update --service-probes` with the latest local file to refresh it. Use `-p-` for the full port range. [CLI reference and agent skill](.agents/skills/port/SKILL.md)
+`port -update` downloads the current service-probe database from Nmap’s upstream repository and updates the shared cache with supported passive rules. `--details` and `-sV` use that cache. [Nmap data source](https://github.com/nmap/nmap/blob/master/nmap-service-probes) · [CLI reference and agent skill](.agents/skills/port/SKILL.md)
 
 ### Nmap reports
 

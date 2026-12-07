@@ -1,6 +1,55 @@
-use super::{MAX_FILE_BYTES, MAX_LINE_BYTES, MAX_RULES, Pattern, Rule, invalid, passive_header};
+use super::{
+    MAX_FILE_BYTES, MAX_LINE_BYTES, MAX_PROBE_FILE_BYTES, MAX_RULES, Pattern, Rule, RuleSet,
+    invalid, passive_header, persist_rules,
+};
 use crate::options::select;
 use std::io;
+use std::path::Path;
+use std::sync::Arc;
+use std::time::Duration;
+use ureq::tls::TlsConfig;
+
+const SERVICE_PROBES_URL: &str =
+    "https://raw.githubusercontent.com/nmap/nmap/master/nmap-service-probes";
+
+pub(super) fn update(cache: &Path) -> io::Result<(usize, usize)> {
+    #[allow(deprecated)]
+    let provider = rustls::crypto::ring::default_provider();
+    let tls = TlsConfig::builder()
+        .unversioned_rustls_crypto_provider(Arc::new(provider))
+        .build();
+    let agent = ureq::Agent::config_builder()
+        .timeout_global(Some(Duration::from_secs(30)))
+        .max_redirects(0)
+        .tls_config(tls)
+        .build()
+        .new_agent();
+    let mut response = agent
+        .get(SERVICE_PROBES_URL)
+        .call()
+        .map_err(download_error)?;
+    if response.status() != 200 {
+        return Err(download_error(response.status()));
+    }
+    let source = response
+        .body_mut()
+        .with_config()
+        .limit(MAX_PROBE_FILE_BYTES as u64)
+        .read_to_string()
+        .map_err(download_error)?;
+    install(&source, cache)
+}
+
+fn download_error(error: impl std::fmt::Display) -> io::Error {
+    io::Error::other(format!("could not download Nmap fingerprints: {error}"))
+}
+
+pub(super) fn install(source: &str, cache: &Path) -> io::Result<(usize, usize)> {
+    let (source, imported, unsupported) = passive_rules(source)?;
+    let rules = RuleSet::parse(source)?;
+    persist_rules(cache, &rules.source)?;
+    Ok((imported, unsupported))
+}
 
 enum Section {
     Global,
@@ -8,7 +57,7 @@ enum Section {
     Passive,
 }
 
-pub(super) fn passive_rules(source: &str) -> io::Result<(String, usize, usize)> {
+fn passive_rules(source: &str) -> io::Result<(String, usize, usize)> {
     let mut output = String::new();
     let mut section = Section::Global;
     let mut seen_passive = false;

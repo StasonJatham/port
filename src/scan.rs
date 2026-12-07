@@ -19,8 +19,7 @@ const REPORT_INTERVAL: Duration = Duration::from_millis(75);
 
 pub use crate::request::ScanRequest;
 
-const MISSING_FINGERPRINTS: &str =
-    "Service fingerprints are required. Run port update --service-probes <file>.";
+const MISSING_FINGERPRINTS: &str = "Service fingerprints are required. Run port -update.";
 
 pub async fn resolve(input: &str, mut options: Options) -> Result<ScanRequest, String> {
     if options.version && options.service_rules.is_none() {
