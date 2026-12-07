@@ -1,5 +1,37 @@
 # Benchmark methods and results
 
+## Revision-pinned Nmap catalog rollout
+
+`port update` fetched all three catalog files at [Nmap revision `049fc8a`](https://github.com/nmap/nmap/tree/049fc8a3ff9c36a6830f2edcc17f87bee7e9ae35). Independent counts and SHA-256 checks verified 27,461 services, 188 probe definitions, 12,172 match and soft-match records, and 6,108 OS references. The live projection contained 19 TCP sections, including the passive section, and seven UDP sections. The update printed the path to the saved report with source-line reasons for omissions. A forced refresh through an unavailable proxy preserved the previous revision and report.
+
+The CLI and API agreed on open ports, Ubuntu OpenSSH metadata, and BIND versions and CPEs over both TCP and UDP on the isolated fixtures. Nmap used the same pinned upstream data for the nonstandard SSH port and agreed on the service, product, version, and its reported CPEs. Port retained the additional Ubuntu OS CPE in the upstream match. API job reuse and cancellation passed. Windows Dev and two running Debian guests produced matching CLI and API results. A regression test switched the catalog pointer mid-scan and verified that all catalog readers stayed on the pinned revision. The same source passed release-profile compile checks for Windows x86-64 GNU, Linux x86-64 GNU, and Linux ARM64 GNU. A separate offline check identified published IPv4 subjects, kept ambiguous and IPv6 evidence unknown, and rejected input containing two scan headers. [Published Linux subject](https://www.os3.nl/_media/2013-2014/courses/rp1/p46_report.pdf#page=15) · [Published Windows subject](https://github.com/nmap/nmap/issues/2370)
+
+### Full-range discovery
+
+Three rotating rounds on Apple M4 covered 65,535 TCP ports on loopback. The reference set contained four dedicated and ten existing listeners. Version detection was disabled, and only exact open-set runs count toward the comparison.
+
+| Build | Median wall | p95 wall | Median CPU | Median peak RSS | Exact open set |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `port` `b185b51` | 0.930 s | 0.950 s | 0.819 s | 3.3 MiB | 3/3 |
+| `port` `2e727b9` | 1.039 s | 1.151 s | 0.905 s | 3.3 MiB | 3/3 |
+| Nmap 7.993 | 0.974 s | 1.133 s | 0.896 s | 13.3 MiB | 3/3 |
+| RustScan 2.4.1 | 0.847 s | 0.895 s | 0.841 s | 4.7 MiB | 3/3 |
+
+With three samples, p95 is the slowest run. Naabu returned the exact open set in two rounds and was excluded from the timing table.
+
+### Detailed TCP inventory
+
+Two rotating rounds after warmup covered 65,525 loopback ports. Ten unrelated listeners were excluded. All runs found the same three fixture services and matched the checked SSH product, version, and CPE, plus HTTP and HTTPS Server headers and titles. Native Port ran `-sV --script http-title`. Nmap 7.993 used version light and its two HTTP inventory scripts. RustScan 2.4.1 invoked the same Nmap configuration on its discovered ports. Nmap used the pinned upstream catalogs from the candidate cache.
+
+| Build | Median wall | p95 wall | Median CPU | Median peak RSS |
+| --- | ---: | ---: | ---: | ---: |
+| `port` `b185b51` | 2.455 s | 2.457 s | 0.887 s | 65.16 MiB |
+| `port` `2e727b9` | 2.506 s | 2.513 s | 0.911 s | 63.75 MiB |
+| Nmap 7.993 | 14.244 s | 14.247 s | 1.190 s | 185.34 MiB |
+| RustScan with Nmap follow-up | 12.496 s | 12.523 s | 1.032 s | 179.24 MiB |
+
+The candidate recorded 739 median context switches and zero filesystem input or output blocks. With two samples, p95 is the slowest run. The comparison covers the verified inventory fields on these three fixtures.
+
 ## TCP fixture
 
 The fixture opens and drains four owned TCP listeners on `127.0.0.1` at ports 18080, 18443, 31080, and 60221. An independent, sequential TCP connect pass checks all 65,535 ports before and after the benchmark. A run is comparable only if that reference set remains stable. Each tool's results are checked against the exact set, including existing listeners on the development machine.

@@ -89,6 +89,8 @@ Each snapshot includes `stats` with elapsed time, phase durations, scan rate, ou
 
 ## Benchmarks
 
+The current catalog build completed the matched detailed TCP inventory in 2.455 s, versus 14.244 s for Nmap and 12.496 s for RustScan with its Nmap follow-up. [Catalog rollout benchmarks and coverage checks](docs/BENCHMARKS.md#revision-pinned-nmap-catalog-rollout)
+
 These Apple M4 measurements cover discovery and service identification. [Methods, versions, and results](docs/BENCHMARKS.md)
 
 ### Service versions and web metadata
