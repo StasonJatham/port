@@ -522,6 +522,7 @@ mod tests {
             product: None,
             version: Some("9.6".into()),
             evidence: None,
+            fingerprint: None,
         });
         let view = activity.observe(&state).unwrap();
         let scope = Scope {

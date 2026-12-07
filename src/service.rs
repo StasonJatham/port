@@ -32,6 +32,7 @@ pub(crate) async fn identify(
 ) -> io::Result<Option<Service>> {
     let headers = version || checks.contains(&Check::HttpHeaders);
     let greetings = version || checks.contains(&Check::SshGreeting);
+    let mut hint = None;
     timeout(SERVICE_DEADLINE, async {
         let host = safe_host(host, address.ip());
         match address.port() {
@@ -55,37 +56,54 @@ pub(crate) async fn identify(
         };
         let mut stream = BufReader::new(stream);
         if version && tcp::has_check(address.port()) {
-            return Ok(tcp::identify(stream, address.port()).await.ok().flatten());
+            return Ok(tcp::identify(stream, address.port(), rules)
+                .await
+                .ok()
+                .flatten());
         }
-        let mut hint = None;
+        let mut banner = Vec::new();
+        let mut http_prefix: &[u8] = &[];
         if greetings {
-            let mut line = Vec::new();
             let mut limited = (&mut stream).take(GREETING_BYTES);
-            let _ = timeout(GREETING_WAIT, limited.read_until(b'\n', &mut line)).await;
-            if line.ends_with(b"\n") {
-                hint = rules.and_then(|rules| rules.identify_tcp(&line));
+            let line = if let Some(rules) = rules {
+                let _ = timeout(GREETING_WAIT, limited.read_to_end(&mut banner)).await;
+                if !banner.is_empty() {
+                    hint = rules.identify_tcp(&banner);
+                }
                 if hint
                     .as_ref()
                     .is_some_and(|service| service.confidence == Confidence::Observed)
                 {
-                    return Ok(hint);
+                    return Ok(hint.take());
                 }
-                if let Some(service) = parse_greeting(&line, version) {
-                    return Ok(Some(service));
-                }
+                let line_end = banner
+                    .iter()
+                    .position(|&byte| byte == b'\n')
+                    .map_or(banner.len(), |index| index + 1);
+                let (line, remaining) = banner.split_at(line_end);
+                http_prefix = remaining;
+                line
+            } else {
+                let _ = timeout(GREETING_WAIT, limited.read_until(b'\n', &mut banner)).await;
+                &banner
+            };
+            if line.ends_with(b"\n")
+                && let Some(service) = parse_greeting(line, version)
+            {
+                return Ok(Some(service));
             }
         }
         if http {
-            return Ok(read_http(stream, address, &host, "http")
+            return Ok(read_http(stream, address, &host, "http", http_prefix)
                 .await
                 .ok()
                 .flatten()
-                .or(hint));
+                .or_else(|| hint.take()));
         }
-        Ok(hint)
+        Ok(hint.take())
     })
     .await
-    .unwrap_or(Ok(None))
+    .unwrap_or(Ok(hint))
 }
 
 async fn open(address: SocketAddr) -> io::Result<Option<TcpStream>> {
@@ -135,6 +153,7 @@ fn observed(name: &str, evidence: String) -> Service {
         product: None,
         version: None,
         evidence: Some(evidence),
+        fingerprint: None,
     }
 }
 
@@ -189,6 +208,7 @@ async fn read_http(
     address: SocketAddr,
     host: &str,
     name: &str,
+    prefix: &[u8],
 ) -> io::Result<Option<Service>> {
     let authority = match host.parse::<IpAddr>() {
         Ok(ip) => SocketAddr::new(ip, address.port()).to_string(),
@@ -197,7 +217,7 @@ async fn read_http(
     let request = format!("HEAD / HTTP/1.1\r\nHost: {authority}\r\nConnection: close\r\n\r\n");
     stream.write_all(request.as_bytes()).await?;
     stream.flush().await?;
-    let mut buffer = stream.take(HEADER_BYTES);
+    let mut buffer = prefix.chain(stream).take(HEADER_BYTES);
     let mut response = Vec::new();
     loop {
         let n = buffer.read_until(b'\n', &mut response).await?;
@@ -292,7 +312,7 @@ async fn identify_tls(address: SocketAddr, host: &str, http: bool) -> io::Result
         return Ok(
             match timeout(
                 Duration::from_millis(750),
-                read_http(BufReader::new(stream), address, host, "https"),
+                read_http(BufReader::new(stream), address, host, "https", &[]),
             )
             .await
             {
@@ -345,6 +365,45 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn passive_rules_match_fragmented_binary_banners() {
+        use crate::options::Options;
+        use std::io::Write;
+
+        let mut rules = tempfile::NamedTempFile::new().unwrap();
+        rules
+            .write_all(
+                br"softmatch example m|^\x00\xff|
+match example m|^\x00\xffhello\r\nVersion ([0-9.]+)$| v/$1/",
+            )
+            .unwrap();
+        let mut options = Options::parse(&[]).unwrap();
+        options.load_service_matches(rules.path()).unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            stream.write_all(b"\0\xffhello\r\n").await.unwrap();
+            tokio::time::sleep(Duration::from_millis(5)).await;
+            stream.write_all(b"Version 1.23").await.unwrap();
+            assert_eq!(stream.read(&mut [0]).await.unwrap(), 0);
+        });
+        let service = identify(
+            address,
+            "localhost",
+            true,
+            &[],
+            options.service_rules.as_deref(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(service.confidence, Confidence::Observed);
+        assert_eq!(service.version.as_deref(), Some("1.23"));
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
     async fn http_collects_headers_with_one_head_request() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
@@ -355,15 +414,21 @@ mod tests {
             stream.read_line(&mut line).await.unwrap();
             assert_eq!(line, "HEAD / HTTP/1.1\r\n");
             stream
-                .write_all(b"HTTP/1.1 103 Early Hints\r\n\r\nHTTP/1.1 200 OK\r\nServer: example/1.5\r\n\r\n")
+                .write_all(b"\r\nHTTP/1.1 200 OK\r\nServer: example/1.5\r\n\r\n")
                 .await
                 .unwrap();
         });
         let client = TcpStream::connect(address).await.unwrap();
-        let service = read_http(BufReader::new(client), address, "localhost", "http")
-            .await
-            .unwrap()
-            .unwrap();
+        let service = read_http(
+            BufReader::new(client),
+            address,
+            "localhost",
+            "http",
+            b"HTTP/1.1 103 Early Hints\r\n",
+        )
+        .await
+        .unwrap()
+        .unwrap();
         assert_eq!(service.version.as_deref(), Some("1.5"));
         server.await.unwrap();
     }

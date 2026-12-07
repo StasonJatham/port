@@ -11,7 +11,7 @@ const HELP: &str = "port — TCP and UDP service inventory
 
 Usage:
   port [options] <host>
-  port serve --allow <ip> [--allow <ip> ...] [--bind <loopback:port>]
+  port serve --allow <ip> [--allow <ip> ...] [--bind <loopback:port>] [--service-matches <file>]
   port update <service-matches-file>
 
 Scan options:
@@ -61,11 +61,15 @@ fn command(args: &[OsString]) -> io::Result<ExitCode> {
                 Some("-h" | "--help")
             ) {
                 println!(
-                    "Usage: port serve --allow <ip> [--allow <ip> ...] [--bind <loopback:port>]"
+                    "Usage: port serve --allow <ip> [--allow <ip> ...] [--bind <loopback:port>] [--service-matches <file>]"
                 );
             } else {
-                let (bind, allow) = server_options(&args[1..])?;
-                runtime()?.block_on(api::serve(bind, allow))?;
+                let server = server_options(&args[1..])?;
+                runtime()?.block_on(api::serve_with_service_matches(
+                    server.bind,
+                    server.allow,
+                    server.service_matches.as_deref(),
+                ))?;
             }
         }
         Some(_)
@@ -124,26 +128,37 @@ fn update_cache(args: &[OsString]) -> io::Result<()> {
     Ok(())
 }
 
-fn server_options(args: &[OsString]) -> io::Result<(SocketAddr, Vec<IpAddr>)> {
+struct ServerOptions {
+    bind: SocketAddr,
+    allow: Vec<IpAddr>,
+    service_matches: Option<PathBuf>,
+}
+
+fn server_options(args: &[OsString]) -> io::Result<ServerOptions> {
     let mut args = args.iter();
     let mut bind = SocketAddr::from(([127, 0, 0, 1], 8080));
     let mut allow = Vec::new();
+    let mut service_matches = None;
     while let Some(flag) = args.next() {
-        let value = arg_text(
-            args.next()
-                .ok_or_else(|| invalid(format!("{flag:?} needs an address")))?,
-        )?;
+        let value = args
+            .next()
+            .ok_or_else(|| invalid(format!("{flag:?} needs a value")))?;
         match arg_text(flag)? {
             "--bind" => {
-                bind = value
+                bind = arg_text(value)?
                     .parse()
                     .map_err(|_| invalid("expected a loopback socket address"))?
             }
             "--allow" => allow.push(
-                value
+                arg_text(value)?
                     .parse()
                     .map_err(|_| invalid("expected an IP address for --allow"))?,
             ),
+            "--service-matches" => {
+                if service_matches.replace(PathBuf::from(value)).is_some() {
+                    return Err(invalid("--service-matches can only be specified once"));
+                }
+            }
             _ => return Err(invalid(format!("unknown server option {flag:?}"))),
         }
     }
@@ -153,7 +168,11 @@ fn server_options(args: &[OsString]) -> io::Result<(SocketAddr, Vec<IpAddr>)> {
     if allow.is_empty() {
         return Err(invalid("provide an explicit --allow IP address"));
     }
-    Ok((bind, allow))
+    Ok(ServerOptions {
+        bind,
+        allow,
+        service_matches,
+    })
 }
 
 async fn scan_command(args: &[OsString]) -> io::Result<ExitCode> {

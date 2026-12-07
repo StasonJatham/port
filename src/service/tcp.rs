@@ -1,5 +1,6 @@
 use super::{GREETING_WAIT, clean, observed};
-use crate::report::Service;
+use crate::report::{Confidence, Service};
+use crate::service_rules::RuleSet;
 use std::io;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
@@ -15,9 +16,10 @@ pub(super) fn has_check(port: u16) -> bool {
 pub(super) async fn identify(
     mut stream: BufReader<TcpStream>,
     port: u16,
+    rules: Option<&RuleSet>,
 ) -> io::Result<Option<Service>> {
     match port {
-        3306 | 3307 => mysql(&mut stream).await,
+        3306 | 3307 => mysql(&mut stream, rules).await,
         6379 => redis(&mut stream).await,
         11211 => memcached(&mut stream).await,
         _ => Ok(None),
@@ -105,16 +107,26 @@ fn mail_protocol(line: &str) -> Option<&'static str> {
         })
 }
 
-async fn mysql(stream: &mut BufReader<TcpStream>) -> io::Result<Option<Service>> {
-    let mut header = [0; 4];
-    stream.read_exact(&mut header).await?;
-    let size = u32::from_le_bytes([header[0], header[1], header[2], 0]) as usize;
-    if header[3] != 0 || !(17..=512).contains(&size) {
+async fn mysql(
+    stream: &mut BufReader<TcpStream>,
+    rules: Option<&RuleSet>,
+) -> io::Result<Option<Service>> {
+    let mut packet = [0; 516];
+    stream.read_exact(&mut packet[..4]).await?;
+    let size = u32::from_le_bytes([packet[0], packet[1], packet[2], 0]) as usize;
+    if packet[3] != 0 || !(1..=512).contains(&size) || (rules.is_none() && size < 17) {
         return Ok(None);
     }
-    let mut body = [0; 512];
-    stream.read_exact(&mut body[..size]).await?;
-    Ok(mysql_banner(&body[..size]))
+    let packet = &mut packet[..4 + size];
+    stream.read_exact(&mut packet[4..]).await?;
+    let hint = rules.and_then(|rules| rules.identify_tcp(packet));
+    if hint
+        .as_ref()
+        .is_some_and(|service| service.confidence == Confidence::Observed)
+    {
+        return Ok(hint);
+    }
+    Ok(mysql_banner(&packet[4..]).or(hint))
 }
 
 fn mysql_banner(body: &[u8]) -> Option<Service> {
@@ -249,6 +261,40 @@ mod tests {
             ("smtp", Some("Postfix"), None)
         );
         assert!(mail_banner("220 smtp.example service ready".into()).is_none());
+    }
+
+    #[tokio::test]
+    async fn mysql_rules_match_the_unsolicited_binary_packet() {
+        let matches = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(
+            matches.path(),
+            "Probe TCP NULL q||\nmatch fixture m|^\\x0a\\0\\000\\0\\xff\\x01\\0fixture$| p/Fixture DB/\n",
+        )
+        .unwrap();
+        let rules = RuleSet::read(matches.path()).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = async {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            stream
+                .write_all(b"\x0a\0\0\0\xff\x01\0fixture")
+                .await
+                .unwrap();
+        };
+        let client = async {
+            let stream = TcpStream::connect(address).await.unwrap();
+            mysql(&mut BufReader::new(stream), Some(&rules))
+                .await
+                .unwrap()
+                .unwrap()
+        };
+        let ((), service) = timeout(std::time::Duration::from_secs(1), async {
+            tokio::join!(server, client)
+        })
+        .await
+        .unwrap();
+        assert_eq!(service.product.as_deref(), Some("Fixture DB"));
+        assert_eq!(service.confidence, Confidence::Observed);
     }
 
     #[tokio::test]

@@ -305,6 +305,7 @@ mod tests {
                 product: Some("OpenSSH".into()),
                 version: None,
                 evidence: Some(format!("SSH-2.0-OpenSSH_9.6 {platform}")),
+                fingerprint: None,
             }),
         };
         let mut unobserved = finding(address, "Ubuntu");

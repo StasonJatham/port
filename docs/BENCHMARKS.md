@@ -132,6 +132,19 @@ Seven rounds compared `port` at `091ecbd`, the preceding build at `e4899b8`, and
 
 An initial three-round run favored the `port` baseline by 28 ms at the median. The elapsed-time ordering varied across the two runs. The seven-round median peak RSS was 0.08 MiB higher for `port` with optional fingerprint support.
 
+## Passive rule metadata discovery control
+
+Five alternating pairs per output mode compared `2ffd3cc` with the passive rule metadata build. Both executables scanned all 65,535 loopback TCP ports with `-sT -p- --json`. The open-only case added `--open`. All 20 runs completed the full range and matched the reference open set. The all-ports JSON runs also returned one row per port.
+
+| Output | Build | Median wall | p95 wall | Median CPU | Median peak RSS |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Open-only JSON | Baseline | 0.768 s | 0.838 s | 0.752 s | 3.05 MiB |
+| Open-only JSON | Passive metadata | 0.752 s | 0.777 s | 0.737 s | 3.03 MiB |
+| All-ports JSON | Baseline | 0.765 s | 0.820 s | 0.758 s | 13.27 MiB |
+| All-ports JSON | Passive metadata | 0.735 s | 0.788 s | 0.708 s | 13.84 MiB |
+
+Median peak RSS grew by 0.58 MiB in all-ports JSON. The finding layout has an extra optional metadata pointer, so retaining every closed port exposes that cost. Timing reflects five samples per build per output mode.
+
 ## Reproduce locally
 
 Start the four loopback listeners and run the standalone executables with their working directories free of scan configuration overrides. The Naabu run used an empty YAML configuration file. Rotate the command order between rounds and compare the reported open ports to the independent reference.

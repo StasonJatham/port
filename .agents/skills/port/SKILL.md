@@ -34,11 +34,14 @@ For automation, check the exit code and `status` and compare `coverage.completed
 `port update <file>` validates and caches an independently licensed passive TCP greeting file for CLI service identification. Each successful update replaces the cache. Use `--service-matches <file>` to override it for one scan or `PORT_CACHE_DIR` to relocate the cache.
 
 ```text
-match example m|^Example/([0-9.]+)| p/Example/ v/$1/
+Probe TCP NULL q||
+match example m|^Example/([0-9_]+)| p/Example/ v/$SUBST(1,"_",".")/ i/passive greeting/ cpe:/a:example:example:$SUBST(1,"_",".")/
 softmatch example m|^Example|
 ```
 
-Rules use Rust byte regexes with optional `i` and `s` flags after the closing delimiter. The optional `p` and `v` fields expand numbered captures into product and version. A `match` supplies observed evidence. A `softmatch` supplies a hint when built-in identification has no result. The format is limited to complete passive TCP greetings and supports up to 64 rules in a 32 KiB file. Built-in inventory checks and these passive rules define the supported compatibility scope. [Nmap Public Source License](https://nmap.org/npsl/npsl-annotated.html)
+The optional `Probe TCP NULL q||` header declares a passive rule set. Rules use Rust byte regexes with optional `i` and `s` flags and accept Nmap-style `\0` byte escapes. Generic TCP captures stop at 512 bytes, EOF, or 150 ms. The matcher also sees the initial bounded MySQL packet on ports 3306 and 3307. A `match` supplies observed evidence. A `softmatch` supplies a hint when built-in identification has no result. A file can contain up to 64 rules in 32 KiB. [Nmap service probe format](https://nmap.org/book/vscan-fileformat.html)
+
+Use `$1`, `$P(1)`, `$SUBST(1,"from","to")`, or `$I(1,">")` in metadata templates. The `p` and `v` fields set product and version. The `i`, `h`, `o`, and `d` fields set additional info, hostname, service OS, and device type in `service.fingerprint`. Repeat `cpe:` fields to report multiple CPE URIs. The service OS belongs to that service result. Host diagnostics report their own OS hint. [Nmap Public Source License](https://nmap.org/npsl/npsl-annotated.html)
 
 ## REST API
 
@@ -47,6 +50,8 @@ port serve --allow 127.0.0.1
 ```
 
 `serve` binds to `127.0.0.1:8080` by default. `--bind` accepts a loopback socket address. Repeat `--allow <ip>` to approve multiple addresses. All addresses selected for the supplied target must belong to that allowlist. Browser clients use the same origin. Use the [standalone web UI example](../../../examples/web-ui/README.md) for a same-origin proxy.
+
+Start `port serve --allow 127.0.0.1 --service-matches passive.rules` to load a local rule file for TCP service identification. The server validates the file at startup. Restart it to load an updated copy.
 
 | Endpoint | Use |
 | --- | --- |
@@ -60,4 +65,4 @@ curl -fsS http://127.0.0.1:8080/v1/scans \
   -d '{"target":"127.0.0.1","flags":["-sV","-p","22,80,443","--open"]}'
 ```
 
-The API always returns JSON scan snapshots. Send scan options only. Output, UI, and local-file flags belong to the CLI. The server runs one active scan and retains completed jobs for up to 60 seconds. A `409` means a different scan is active, and a `404` on a job endpoint means the ID is unknown or has expired or been evicted. Check authorization and origin for a `403`. [OpenAPI contract with request and response schemas](../../../docs/openapi.yaml)
+The API always returns JSON scan snapshots. Send scan options only. Configure local files when starting the CLI or server. The server runs one active scan and retains completed jobs for up to 60 seconds. A `409` means a different scan is active, and a `404` on a job endpoint means the ID is unknown or has expired or been evicted. Check authorization and origin for a `403`. [OpenAPI contract with request and response schemas](../../../docs/openapi.yaml)

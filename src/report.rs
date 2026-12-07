@@ -61,6 +61,22 @@ pub struct Service {
     pub version: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub evidence: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fingerprint: Option<Box<ServiceFingerprint>>,
+}
+
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct ServiceFingerprint {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub info: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hostname: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub os: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub device: Option<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub cpes: Vec<String>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -241,6 +257,25 @@ impl ScanReport {
                 row.address.to_string(),
                 row.state.label()
             )?;
+            if let Some(fingerprint) = row
+                .service
+                .as_ref()
+                .and_then(|service| service.fingerprint.as_deref())
+            {
+                for (label, value) in [
+                    ("Info", fingerprint.info.as_deref()),
+                    ("Hostname", fingerprint.hostname.as_deref()),
+                    ("Service OS", fingerprint.os.as_deref()),
+                    ("Device", fingerprint.device.as_deref()),
+                ] {
+                    if let Some(value) = value {
+                        writeln!(out, "  {label}  {}", display_safe(value))?;
+                    }
+                }
+                for cpe in &fingerprint.cpes {
+                    writeln!(out, "  CPE  {}", display_safe(cpe))?;
+                }
+            }
         }
         for diagnostic in &self.host_diagnostics {
             if let Some(tcp) = &diagnostic.tcp_fingerprint {
@@ -348,5 +383,6 @@ pub(crate) fn hint(protocol: Protocol, port: u16) -> Option<Service> {
         product: None,
         version: None,
         evidence: None,
+        fingerprint: None,
     })
 }

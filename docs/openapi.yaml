@@ -5,6 +5,7 @@ info:
   description: |
     Local API for authorized inventory of a single allowlisted target.
     Bind to loopback and pin the validated addresses for the duration of a scan.
+    The server can load passive TCP service match rules through its startup CLI.
 servers:
   - url: http://127.0.0.1:8080
     description: Example loopback listener
@@ -261,6 +262,17 @@ components:
             product: {type: string}
             version: {type: string}
             evidence: {type: string}
+            fingerprint:
+              type: object
+              description: Optional metadata supplied by a passive service match rule.
+              properties:
+                info: {type: string}
+                hostname: {type: string}
+                os: {type: string, description: Service OS from the match. Host stack diagnostics are reported separately.}
+                device: {type: string}
+                cpes:
+                  type: array
+                  items: {type: string}
     Error:
       type: object
       required: [message]

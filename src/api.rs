@@ -24,6 +24,7 @@ use crate::{
     options::Options,
     report::{ScanReport, Status},
     scan::{self, ScanRequest},
+    service_rules::RuleSet,
 };
 
 const RETENTION: Duration = Duration::from_secs(60);
@@ -188,23 +189,37 @@ impl Jobs {
 
 struct Api {
     allowed: Vec<IpAddr>,
+    service_rules: Option<Arc<RuleSet>>,
     address: SocketAddr,
     shutdown: CancellationToken,
     jobs: Mutex<Jobs>,
 }
 
 pub async fn serve(bind: SocketAddr, allowed: Vec<IpAddr>) -> io::Result<()> {
+    serve_with_service_matches(bind, allowed, None).await
+}
+
+pub async fn serve_with_service_matches(
+    bind: SocketAddr,
+    allowed: Vec<IpAddr>,
+    service_matches: Option<&std::path::Path>,
+) -> io::Result<()> {
     if !bind.ip().is_loopback() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "The API must bind to a loopback address",
         ));
     }
+    let service_rules = service_matches
+        .map(RuleSet::read)
+        .transpose()?
+        .map(Arc::new);
     let listener = TcpListener::bind(bind).await?;
     let address = listener.local_addr()?;
     let shutdown = CancellationToken::new();
     let api = Arc::new(Api {
         allowed: allowed.into_iter().map(|ip| ip.to_canonical()).collect(),
+        service_rules,
         address,
         shutdown: shutdown.clone(),
         jobs: Mutex::new(Jobs::default()),
@@ -292,8 +307,11 @@ async fn submit(
         };
         ApiError(status, error.body_text())
     })?;
-    let options = Options::parse(&body.flags)
+    let mut options = Options::parse(&body.flags)
         .map_err(|message| ApiError(StatusCode::BAD_REQUEST, message))?;
+    if options.version && !options.tcp.is_empty() {
+        options.service_rules = api.service_rules.clone();
+    }
     let request = scan::resolve(&body.target, options)
         .await
         .map_err(|message| ApiError(StatusCode::BAD_REQUEST, message))?;
