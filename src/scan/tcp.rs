@@ -311,3 +311,73 @@ impl Connection {
 fn poll_error(error: io::Error) -> String {
     format!("TCP readiness polling failed: {error}")
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{options::Options, report::ScanReport};
+    use std::sync::Mutex;
+
+    #[test]
+    fn tcp_deadline_retries_then_keeps_the_endpoint_inconclusive() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let request = Arc::new(ScanRequest {
+            target: address.ip().to_string(),
+            addresses: vec![address.ip()],
+            options: Options::parse(&[
+                format!("-p{}", address.port()),
+                "--tcp-timeout=10ms".into(),
+                "--max-retries=1".into(),
+            ])
+            .unwrap(),
+        });
+        let mut inventory = Inventory::new(Arc::clone(&request), 1, 1).unwrap();
+        inventory.endpoints.next().unwrap();
+        let mut progress = Discovery {
+            state: Arc::new(Mutex::new(ScanReport::new(&request))),
+            start: Instant::now(),
+            keep_closed: true,
+            open_only: false,
+            pending: Vec::new(),
+            attempted: 1,
+            completed: 0,
+            tcp_fingerprints: None,
+            pacing: None,
+        };
+        let add_expired_connection = |inventory: &mut Inventory, attempt| {
+            let stream = std::net::TcpStream::connect(address).unwrap();
+            stream.set_nonblocking(true).unwrap();
+            let slot = inventory.free.pop().unwrap();
+            inventory.slots[slot] = Some(Connection {
+                stream: TcpStream::from_std(stream),
+                attempt,
+                deadline: Instant::now() - request.options.tcp_timeout,
+            });
+        };
+        let stop = CancellationToken::new();
+        add_expired_connection(
+            &mut inventory,
+            Attempt {
+                address,
+                retries_left: request.options.max_retries,
+            },
+        );
+        assert!(!inventory.step(&mut progress, &stop, false).unwrap());
+        assert_eq!(progress.completed, 0);
+        let retry = inventory.retries.pop().unwrap();
+        assert_eq!(retry.retries_left, 0);
+
+        add_expired_connection(&mut inventory, retry);
+        assert!(inventory.step(&mut progress, &stop, false).unwrap());
+        progress.publish();
+        let report = progress.state.lock().unwrap();
+        assert_eq!(
+            (report.coverage.attempted, report.coverage.completed),
+            (1, 1)
+        );
+        assert_eq!(report.findings.len(), 1);
+        assert_eq!(report.findings[0].state, PortState::Inconclusive);
+        assert_eq!(report.findings[0].reason, "connection timed out");
+    }
+}
