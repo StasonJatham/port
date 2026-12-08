@@ -1,10 +1,10 @@
 /.references/
 /benchmarks/
-/target/
-/examples/web-ui/target/
+target/
 /inventory.json
 .DS_Store
 __pycache__/
+*.log
 .env
 .env.*
 !.env.example

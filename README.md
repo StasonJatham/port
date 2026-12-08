@@ -34,7 +34,7 @@ port -sV -p 22,80,443 --json 127.0.0.1
 port serve
 ```
 
-[CLI reference](.agents/skills/port/SKILL.md#cli) · [API examples](.agents/skills/port/SKILL.md#rest-api) · [OpenAPI](docs/openapi.yaml)
+[CLI reference](docs/USAGE.md#cli) · [API examples](docs/USAGE.md#rest-api) · [OpenAPI](docs/openapi.yaml)
 
 ### Configuration
 

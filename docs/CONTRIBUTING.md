@@ -4,24 +4,23 @@
 
 ```text
 .
-├── .agents/skills/port/   CLI and REST usage reference
 ├── .cargo/               Native dependency build settings
 ├── .github/workflows/    Change checks and tagged releases
 ├── assets/               Shared logo and terminal banner
-├── docs/                 OpenAPI contract, benchmark reports, and figures
+├── docs/                 Usage, OpenAPI, benchmarks, and project policies
 ├── examples/web-ui/      Standalone Axum example with its own lockfile
 ├── scripts/              Release verification
 ├── src/                  Rust library and port executable
 └── tests/                CLI and REST integration tests
 ```
 
-`src/main.rs` handles CLI arguments and output. `src/api.rs` handles the loopback HTTP server. Both use the scan engine in `src/scan.rs` and the report types in `src/report.rs`. Service inventory and upstream catalog handling live in `src/service/` and `src/service_rules/`. The standalone web example proxies the API and has no role in the scanner build. [OpenAPI contract](openapi.yaml) · [CLI and REST reference](../.agents/skills/port/SKILL.md)
+`src/main.rs` runs the CLI and `src/api.rs` serves the loopback HTTP API. Both use the shared options, scan engine, and report types. Port selection lives in `src/options/port_selection.rs`. Service inventory lives in `src/service/`. Fingerprint matching and upstream catalogs live in `src/service_rules/`. The standalone web example proxies the API and builds separately. [Usage guide](USAGE.md) · [OpenAPI contract](openapi.yaml)
 
 The root Cargo manifest builds the Rust library and the `port` binary. The root installers are public entry points used by the README and release checks. Keep generated output in Cargo's `target/` directories and local benchmark work in `benchmarks/`. Keep upstream reference checkouts under `.references/`.
 
 ## Local checks
 
-Use stable Rust from rustup, a system C toolchain, and Python 3 for the release smoke test. Install the Rustfmt and Clippy components. Run these commands from the repository root.
+Use stable Rust from rustup, a system C toolchain for the native dependencies, and Python 3 for the release smoke test. Install the Rustfmt and Clippy components. Run these commands from the repository root.
 
 ```sh
 rustup component add rustfmt clippy
