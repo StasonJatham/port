@@ -67,8 +67,12 @@ pub(crate) async fn resolve_target(input: &str, options: Options) -> Result<Scan
     } else {
         timeout(Duration::from_secs(3), lookup_host((input, 0)))
             .await
-            .map_err(|_| "name lookup timed out".to_string())?
-            .map_err(|err| format!("name lookup failed: {err}"))?
+            .map_err(|_| format!("DNS lookup for {input:?} timed out. Check your DNS connection."))?
+            .map_err(|_| {
+                format!(
+                    "Could not resolve hostname {input:?} to an IP address. Check the hostname and your DNS settings."
+                )
+            })?
             .map(|addr| addr.ip())
             .collect::<Vec<_>>()
     };

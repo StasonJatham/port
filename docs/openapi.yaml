@@ -48,7 +48,7 @@ paths:
               schema:
                 $ref: '#/components/schemas/ScanSnapshot'
         '400':
-          description: The target or CLI flag tokens are invalid.
+          description: The target or CLI flag tokens are invalid, or the hostname could not be resolved. DNS errors name the submitted hostname.
           content:
             application/json:
               schema:
