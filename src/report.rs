@@ -314,10 +314,27 @@ impl ScanReport {
             return writeln!(out);
         }
 
-        writeln!(out, "Scan for {}", self.target)?;
-        let visible = self.findings.iter().filter(|row| {
+        self.write_text(&mut out, text, performance, true)
+    }
+
+    pub(crate) fn visible_findings(
+        &self,
+        text: TextOutput,
+    ) -> impl Iterator<Item = &Finding> + Clone {
+        self.findings.iter().filter(move |row| {
             text.show_reasons || matches!(row.state, PortState::Open | PortState::Closed)
-        });
+        })
+    }
+
+    pub(crate) fn write_text(
+        &self,
+        out: &mut impl Write,
+        text: TextOutput,
+        performance: Option<&ScanPerformance>,
+        include_error: bool,
+    ) -> io::Result<()> {
+        writeln!(out, "Scan for {}", display_safe(&self.target))?;
+        let visible = self.visible_findings(text);
         let reason_width = text.show_reasons.then(|| {
             visible
                 .clone()
@@ -341,24 +358,7 @@ impl ScanReport {
         let width = width.unwrap_or_default().max("ADDRESS".len());
         for row in visible {
             let port = format!("{}/{}", row.port, row.protocol.label());
-            let mut service = String::new();
-            if let Some(detail) = &row.service {
-                service.push_str(&display_safe(&detail.name));
-                if detail.confidence == Confidence::Hint {
-                    service.push_str(" (hint)");
-                }
-                for value in [
-                    detail.product.as_ref(),
-                    detail.version.as_ref(),
-                    detail.evidence.as_ref(),
-                ]
-                .into_iter()
-                .flatten()
-                {
-                    service.push(' ');
-                    service.push_str(&display_safe(value));
-                }
-            }
+            let service = service_text(row);
             write!(
                 out,
                 "{:<width$} {port:<10} {:<14} ",
@@ -369,57 +369,31 @@ impl ScanReport {
                 write!(out, "{:<width$} ", row.reason)?;
             }
             writeln!(out, "{service}")?;
-            if let Some(fingerprint) = row
-                .service
-                .as_ref()
-                .and_then(|service| service.fingerprint.as_deref())
-            {
-                for (label, value) in [
-                    ("Info", fingerprint.info.as_deref()),
-                    ("Hostname", fingerprint.hostname.as_deref()),
-                    ("Service OS", fingerprint.os.as_deref()),
-                    ("Device", fingerprint.device.as_deref()),
-                    (
-                        "HTTP server",
-                        fingerprint.http_server.as_deref().filter(|header| {
-                            row.service
-                                .as_ref()
-                                .and_then(|service| service.product.as_deref())
-                                != Some(*header)
-                        }),
-                    ),
-                    ("HTTP title", fingerprint.http_title.as_deref()),
-                ] {
-                    if let Some(value) = value {
-                        writeln!(out, "  {label}  {}", display_safe(value))?;
-                    }
+            finding_details(row, |label, value| {
+                if label.is_empty() {
+                    writeln!(out, "    {}", display_safe(value))
+                } else {
+                    writeln!(out, "  {}  {}", display_safe(label), display_safe(value))
                 }
-                for cpe in &fingerprint.cpes {
-                    writeln!(out, "  CPE  {}", display_safe(cpe))?;
-                }
-                for (id, script) in &fingerprint.scripts {
-                    let mut lines = script.error.as_deref().unwrap_or(&script.text).split('\n');
-                    writeln!(
-                        out,
-                        "  {}  {}",
-                        display_safe(id),
-                        display_safe(lines.next().unwrap_or_default())
-                    )?;
-                    for line in lines {
-                        writeln!(out, "    {}", display_safe(line))?;
-                    }
-                }
-            }
+            })?;
         }
-        self.write_footer(&mut out, text, performance)
+        let (summary, stats) = self.summary(performance);
+        writeln!(out, "\n{summary}")?;
+        if let Some(stats) = stats {
+            writeln!(out, "{stats}")?;
+        }
+        if include_error && let Some(error) = &self.error {
+            writeln!(out, "  {}", display_safe(&error.message))?;
+        }
+        self.write_host_diagnostics(out, text)
     }
 
-    fn write_footer(
+    pub(crate) fn summary(
         &self,
-        out: &mut impl Write,
-        text: TextOutput,
         performance: Option<&ScanPerformance>,
-    ) -> io::Result<()> {
+    ) -> (String, Option<String>) {
+        use std::fmt::Write as _;
+
         let open = performance.map_or_else(
             || {
                 self.findings
@@ -433,22 +407,18 @@ impl ScanReport {
             .and_then(|stats| stats.elapsed_us)
             .map(Duration::from_micros)
             .unwrap_or_else(|| Duration::from_millis(self.elapsed_ms));
-        write!(
-            out,
-            "\n{:?} · {} · {}/{} ports checked · {open} open",
+        let mut summary = format!(
+            "{:?} · {} · {}/{} ports checked · {open} open",
             self.status,
             compact_duration(elapsed),
             self.coverage.completed,
             self.coverage.total,
-        )?;
-        if let Some(stats) = performance {
-            write!(out, " · {} closed", stats.outcomes.closed)?;
+        );
+        let performance = performance.and_then(|stats| {
+            let _ = write!(summary, " · {} closed", stats.outcomes.closed);
             if stats.outcomes.uncertain > 0 {
-                write!(out, " · {} uncertain", stats.outcomes.uncertain)?;
+                let _ = write!(summary, " · {} uncertain", stats.outcomes.uncertain);
             }
-        }
-        writeln!(out)?;
-        if let Some(stats) = performance {
             let mut measures = Vec::new();
             if let Some(rate) = self.discovery_rate(stats) {
                 measures.push(format!("{rate:.1} ports/s discovery"));
@@ -465,13 +435,16 @@ impl ScanReport {
                     bytes as f64 / (1024.0 * 1024.0)
                 ));
             }
-            if !measures.is_empty() {
-                writeln!(out, "Performance · {}", measures.join(" · "))?;
-            }
-        }
-        if let Some(error) = &self.error {
-            writeln!(out, "  {}", display_safe(&error.message))?;
-        }
+            (!measures.is_empty()).then(|| format!("Performance · {}", measures.join(" · ")))
+        });
+        (summary, performance)
+    }
+
+    pub(crate) fn write_host_diagnostics(
+        &self,
+        out: &mut impl Write,
+        text: TextOutput,
+    ) -> io::Result<()> {
         if !text.verbose {
             return Ok(());
         }
@@ -599,6 +572,71 @@ impl ScanReport {
         temp.persist(path)?;
         Ok(())
     }
+}
+
+pub(crate) fn service_text(row: &Finding) -> String {
+    let mut service = String::new();
+    if let Some(detail) = &row.service {
+        service.push_str(&display_safe(&detail.name));
+        if detail.confidence == Confidence::Hint {
+            service.push_str(" (hint)");
+        }
+        for value in [
+            detail.product.as_ref(),
+            detail.version.as_ref(),
+            detail.evidence.as_ref(),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            service.push(' ');
+            service.push_str(&display_safe(value));
+        }
+    }
+    service
+}
+
+pub(crate) fn finding_details(
+    row: &Finding,
+    mut visit: impl FnMut(&str, &str) -> io::Result<()>,
+) -> io::Result<()> {
+    if let Some(fingerprint) = row
+        .service
+        .as_ref()
+        .and_then(|service| service.fingerprint.as_deref())
+    {
+        for (label, value) in [
+            ("Info", fingerprint.info.as_deref()),
+            ("Hostname", fingerprint.hostname.as_deref()),
+            ("Service OS", fingerprint.os.as_deref()),
+            ("Device", fingerprint.device.as_deref()),
+            (
+                "HTTP server",
+                fingerprint.http_server.as_deref().filter(|header| {
+                    row.service
+                        .as_ref()
+                        .and_then(|service| service.product.as_deref())
+                        != Some(*header)
+                }),
+            ),
+            ("HTTP title", fingerprint.http_title.as_deref()),
+        ] {
+            if let Some(value) = value {
+                visit(label, value)?;
+            }
+        }
+        for cpe in &fingerprint.cpes {
+            visit("CPE", cpe)?;
+        }
+        for (id, script) in &fingerprint.scripts {
+            let mut lines = script.error.as_deref().unwrap_or(&script.text).split('\n');
+            visit(id, lines.next().unwrap_or_default())?;
+            for line in lines {
+                visit("", line)?;
+            }
+        }
+    }
+    Ok(())
 }
 
 fn compact_duration(duration: Duration) -> String {

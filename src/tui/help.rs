@@ -1,9 +1,9 @@
-use crossterm::style::{PrintStyledContent, Stylize};
+use super::theme::{Theme, Tone, width, wrap, write_buffer, write_line};
 use ratatui::buffer::Buffer;
 use ratatui::layout::{Constraint, Rect};
 use ratatui::text::{Line, Text};
 use ratatui::widgets::{Row, Table, Widget};
-use std::io::{self, BufWriter, IsTerminal, Write};
+use std::io::{self, BufWriter, Write};
 
 type Section = (&'static str, &'static [(&'static str, &'static str)]);
 
@@ -22,7 +22,8 @@ const SCAN_SECTIONS: &[Section] = &[
             ("-h, --help", "Show help"),
             ("-V, --version", "Show version"),
             ("--json, -oJ <file>", "Write JSON to stdout or a file"),
-            ("--plain", "Disable the live display"),
+            ("--plain", "Use plain output and disable live progress"),
+            ("--no-progress", "Disable live progress"),
             (
                 "--verbose",
                 "Show collected host diagnostics in text output",
@@ -116,7 +117,7 @@ impl Help {
         match self {
             Self::Scan => "port [options] <host>",
             Self::Serve => "port serve [--bind <loopback:port>] [--allow <ip> ...]",
-            Self::Update => "port update [--verbose]",
+            Self::Update => "port update [--verbose] [--no-progress]",
         }
     }
 
@@ -133,33 +134,42 @@ impl Help {
                     ("--allow <ip>", "Allow this target IP (repeatable)"),
                 ],
             )],
-            Self::Update => &[("Options", &[("--verbose", "Show the coverage report path")])],
+            Self::Update => &[(
+                "Options",
+                &[
+                    ("--verbose", "Show the coverage report path"),
+                    ("--no-progress", "Disable live progress"),
+                ],
+            )],
         }
     }
 }
 
 pub fn show_help(help: Help) -> io::Result<()> {
+    show_help_plain(help, false)
+}
+
+pub fn show_help_plain(help: Help, plain: bool) -> io::Result<()> {
     let stdout = io::stdout();
-    let width = if stdout.is_terminal() {
-        crossterm::terminal::size().map_or(88, |(width, _)| width)
-    } else {
-        88
-    };
-    let color = super::terminal_updates(&stdout) && std::env::var_os("NO_COLOR").is_none();
+    let width = width(&stdout, 88).min(104);
+    let mut theme = Theme::detect(&stdout);
+    theme.color &= !plain;
     let mut output = BufWriter::new(stdout.lock());
-    write_help(&mut output, help, width.clamp(12, 104), color)?;
+    write_help(&mut output, help, width, theme)?;
     output.flush()
 }
 
-fn write_help(out: &mut impl Write, help: Help, width: u16, color: bool) -> io::Result<()> {
+fn write_help(out: &mut impl Write, help: Help, width: u16, theme: Theme) -> io::Result<()> {
     let title = match help {
         Help::Scan => "port  |  TCP and UDP service inventory",
         _ => help.usage(),
     };
-    heading(out, title, width, color)?;
+    heading(out, title, width, theme)?;
 
     let sections = help.sections();
-    let content_width = width - 2;
+    let indent = if width >= 8 { "  " } else { "" };
+    let content_width = width - indent.len() as u16;
+    let offset = if content_width >= 6 { 2 } else { 0 };
     let label_width = sections
         .iter()
         .flat_map(|(_, entries)| entries.iter())
@@ -170,7 +180,7 @@ fn write_help(out: &mut impl Write, help: Help, width: u16, color: bool) -> io::
 
     for (name, entries) in sections {
         writeln!(out)?;
-        heading(out, name, width, color)?;
+        heading(out, name, width, theme)?;
         let mut height = 0;
         let rows =
             entries
@@ -178,16 +188,23 @@ fn write_help(out: &mut impl Write, help: Help, width: u16, color: bool) -> io::
                 .map(|(label, description)| {
                     let cells = if columns {
                         vec![
-                            wrap(label, label_width),
-                            wrap(description, content_width - label_width - 3),
+                            wrap(label, label_width)
+                                .into_iter()
+                                .map(str::to_owned)
+                                .collect(),
+                            wrap(description, content_width - label_width - 3)
+                                .into_iter()
+                                .map(str::to_owned)
+                                .collect(),
                         ]
                     } else {
-                        let mut lines = wrap(label, content_width);
-                        lines.extend(
-                            wrap(description, content_width - 2)
-                                .into_iter()
-                                .map(|line| format!("  {line}")),
-                        );
+                        let mut lines: Vec<String> = wrap(label, content_width)
+                            .into_iter()
+                            .map(str::to_owned)
+                            .collect();
+                        lines.extend(wrap(description, content_width - offset).into_iter().map(
+                            |line| format!("{:indent$}{line}", "", indent = usize::from(offset)),
+                        ));
                         vec![lines]
                     };
                     let row_height = cells.iter().map(Vec::len).max().unwrap_or_default() as u16;
@@ -208,43 +225,23 @@ fn write_help(out: &mut impl Write, help: Help, width: u16, color: bool) -> io::
         Table::new(rows, widths)
             .column_spacing(3)
             .render(area, &mut buffer);
-        for row in buffer.content().chunks_exact(usize::from(content_width)) {
-            let text = row.iter().map(|cell| cell.symbol()).collect::<String>();
-            writeln!(out, "  {}", text.trim_end())?;
-        }
+        write_buffer(out, &buffer, indent)?;
     }
     Ok(())
 }
 
-fn heading(out: &mut impl Write, text: &str, width: u16, color: bool) -> io::Result<()> {
+fn heading(out: &mut impl Write, text: &str, width: u16, theme: Theme) -> io::Result<()> {
+    let ascii;
+    let text = if theme.unicode {
+        text
+    } else {
+        ascii = text.replace(" · ", " | ");
+        &ascii
+    };
     for line in wrap(text, width) {
-        if color {
-            crossterm::queue!(out, PrintStyledContent(line.cyan().bold()))?;
-            writeln!(out)?;
-        } else {
-            writeln!(out, "{line}")?;
-        }
+        write_line(out, Line::styled(line, theme.style(Tone::Heading)))?;
     }
     Ok(())
-}
-
-fn wrap(mut text: &str, width: u16) -> Vec<String> {
-    let mut lines = Vec::new();
-    while let Some((end, _)) = text.char_indices().nth(usize::from(width)) {
-        let split = if text.as_bytes()[end] == b' ' {
-            end
-        } else {
-            text[..end]
-                .rfind(' ')
-                .filter(|&index| index > 0)
-                .unwrap_or(end)
-        };
-        let (line, rest) = text.split_at(split);
-        lines.push(line.trim_end().to_owned());
-        text = rest.trim_start();
-    }
-    lines.push(text.to_owned());
-    lines
 }
 
 #[cfg(test)]
@@ -255,7 +252,16 @@ mod tests {
     fn aligns_groups_at_wide_and_narrow_widths() {
         let render = |width| {
             let mut output = Vec::new();
-            write_help(&mut output, Help::Scan, width, false).unwrap();
+            write_help(
+                &mut output,
+                Help::Scan,
+                width,
+                Theme {
+                    color: false,
+                    unicode: true,
+                },
+            )
+            .unwrap();
             String::from_utf8(output).unwrap()
         };
         let wide = render(88);

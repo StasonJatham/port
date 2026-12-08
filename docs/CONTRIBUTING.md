@@ -6,7 +6,7 @@
 .
 ├── .cargo/               Native dependency build settings
 ├── .github/workflows/    Change checks and tagged releases
-├── assets/               Shared logo and terminal banner
+├── assets/               Shared logo
 ├── docs/                 Usage, OpenAPI, benchmarks, and project policies
 ├── examples/web-ui/      Standalone Axum example with its own lockfile
 ├── scripts/              Installers and release verification
@@ -29,10 +29,11 @@ cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
 cargo test --workspace --all-features --locked
 cargo build --workspace --release --locked
 python3 scripts/release_smoke.py target/release/port
+python3 scripts/cli_terminal.py target/release/port
 cargo test --manifest-path examples/web-ui/Cargo.toml --locked
 ```
 
-Use `target/release/port.exe` for the smoke test on Windows. The smoke test uses temporary loopback fixtures, checks TCP service matching and UDP discovery, and compares CLI and REST findings. Run `cargo package --locked` from a clean checkout to verify the source package. GitHub releases publish binaries. [Cargo package reference](https://doc.rust-lang.org/cargo/commands/cargo-package.html)
+Use `target/release/port.exe` for the smoke test on Windows. The smoke test compares CLI and REST results on loopback. The terminal checks exercise a POSIX pseudo-terminal on macOS and Linux. Run `cargo package --locked` from a clean checkout to verify the source package. [Cargo package reference](https://doc.rust-lang.org/cargo/commands/cargo-package.html)
 
 ## Dependencies and releases
 

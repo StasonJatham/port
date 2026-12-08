@@ -1,6 +1,6 @@
 # Benchmarks
 
-[Release results](#v060-verification) · [Named port selection](#named-port-selection) · [UDP discovery](#udp-discovery) · [Reproduce TCP tests](#reproduce-tcp-tests)
+[Release results](#v060-verification) · [CLI rendering](#cli-rendering) · [Named port selection](#named-port-selection) · [UDP discovery](#udp-discovery) · [Reproduce TCP tests](#reproduce-tcp-tests)
 
 ## v0.6.0 verification
 
@@ -30,6 +30,23 @@ Two rounds scanned 128 ports. Every run found the same three open endpoints and 
 | Port baseline `245779b` | 1.779 s | 1.790 s | 0.160 s | 63.86 MiB |
 | Nmap 7.993 | 14.037 s | 14.275 s | 0.173 s | 176.74 MiB |
 | RustScan 2.4.1 with Nmap follow-up | 11.725 s | 11.781 s | 0.171 s | 179.20 MiB |
+
+## CLI rendering
+
+Eleven alternating pairs on Apple M4 compared release builds at baseline `c2c619a` and with inline rendering. JSON, plain text, and the 80-column terminal table each checked 4,096 loopback TCP ports. The terminal progress fixture checked one silent UDP port with a 450 ms deadline. Values are medians, baseline → inline.
+
+| Output | Wall time | CPU time | Peak RSS | Endpoints/s |
+| --- | ---: | ---: | ---: | ---: |
+| JSON | 56.15 → 52.14 ms | 53.94 → 50.00 ms | 4.06 → 4.00 MiB | 72,953 → 78,564 |
+| Plain text | 68.56 → 69.34 ms | 62.94 → 65.03 ms | 4.06 → 4.08 MiB | 59,744 → 59,075 |
+| Terminal table | 67.69 → 62.81 ms | 58.68 → 56.35 ms | 4.09 → 4.47 MiB | 60,507 → 65,208 |
+| Terminal progress | 465.41 → 465.78 ms | 12.08 → 11.71 ms | 4.12 → 3.88 MiB | 2 → 2 |
+
+The progress fixture wrote 2,157 bytes before the change and 818 bytes with inline rendering. The terminal table used 0.38 MiB more peak memory. These are end-to-end measurements, including discovery, process startup, and output.
+
+```sh
+python3 scripts/cli_bench.py /path/to/baseline/port target/release/port --rounds 11
+```
 
 ## Named port selection
 

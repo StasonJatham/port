@@ -46,7 +46,7 @@ impl Release {
     }
 }
 
-pub(super) fn executable() -> io::Result<Option<Version>> {
+pub(super) fn executable(cancelled: impl Fn() -> bool) -> io::Result<Option<Version>> {
     #[allow(deprecated)]
     let provider = rustls::crypto::ring::default_provider();
     let tls = TlsConfig::builder()
@@ -62,7 +62,7 @@ pub(super) fn executable() -> io::Result<Option<Version>> {
         .build()
         .new_agent();
     let executable = std::env::current_exe()?.canonicalize()?;
-    update_from(&agent, LATEST, DOWNLOADS, &executable)
+    update_from(&agent, LATEST, DOWNLOADS, &executable, cancelled)
 }
 
 fn update_from(
@@ -70,6 +70,7 @@ fn update_from(
     latest: &str,
     downloads: &str,
     executable: &Path,
+    cancelled: impl Fn() -> bool,
 ) -> io::Result<Option<Version>> {
     let current = Version::parse(env!("CARGO_PKG_VERSION")).map_err(io::Error::other)?;
     let original = executable.metadata()?;
@@ -129,6 +130,12 @@ fn update_from(
         .limit(asset.size + 1)
         .reader();
     let staged = stage(executable, body, asset.size, digest)?;
+    if cancelled() {
+        return Err(io::Error::new(
+            io::ErrorKind::Interrupted,
+            "update cancelled",
+        ));
+    }
     let installed = executable.metadata()?;
     if installed.len() != original.len() || installed.modified()? != original.modified()? {
         return Err(io::Error::other("Port changed on disk during the update"));
@@ -277,13 +284,13 @@ mod tests {
             .iter()
             .map(|byte| format!("{byte:02x}"))
             .collect::<String>();
-        let dir = tempfile::tempdir().unwrap();
-        let executable = dir.path().join("port");
         for (api_digest, intact, bytes) in [
             (true, false, b"modified binary".as_slice()),
             (true, true, b"verified binary".as_slice()),
             (false, true, b"verified binary".as_slice()),
         ] {
+            let dir = tempfile::tempdir().unwrap();
+            let executable = dir.path().join("port");
             fs::write(&executable, b"old binary").unwrap();
             let path = format!("/download/v{version}/{asset}");
             let metadata = serde_json::json!({
@@ -328,6 +335,7 @@ mod tests {
                 &format!("{base}/latest"),
                 &format!("{base}/download"),
                 &executable,
+                || false,
             );
             if intact {
                 assert_eq!(result.unwrap(), Some(version.clone()));

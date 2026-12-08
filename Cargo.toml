@@ -30,12 +30,16 @@ tempfile = "3"
 tokio = { version = "1", features = ["io-util", "macros", "net", "rt", "signal", "sync", "time"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
 tokio-util = "0.7"
+unicode-segmentation = "1"
+unicode-width = "0.2"
 ureq = { version = "3.6", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots"] }
 uuid = { version = "1", features = ["v4"] }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 rlimit = "0.10"
+rustix = { version = "1", features = ["event", "termios"] }
+signal-hook = "0.3"
 
 [target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
 hoptrace = "0.1.0"

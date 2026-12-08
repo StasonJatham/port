@@ -356,7 +356,7 @@ pub async fn serve(bind: SocketAddr, allowed: Vec<IpAddr>) -> io::Result<()> {
         ))
         .with_state(Arc::clone(&api));
 
-    eprintln!("port API listening on http://{address}");
+    let _ = crate::tui::serve_ready(address);
     let mut result = axum::serve(listener, app)
         .with_graceful_shutdown(async move {
             shutdown_signal().await;

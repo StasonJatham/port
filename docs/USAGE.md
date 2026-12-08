@@ -36,7 +36,7 @@ port -sV -p 8000 -oJ inventory.json -oN inventory.txt 127.0.0.1
 port --http-ports 8000 --script http-headers -p 8000 127.0.0.1
 ```
 
-`--json` writes JSON to stdout. `-oJ` saves JSON and `-oN` saves text. Add `--plain` to turn off the live terminal display.
+`--json` writes JSON to stdout. `-oJ` saves JSON and `-oN` saves text. Use `--plain` for unstyled text or `--no-progress` to keep styled results without live updates. Port uses plain text when you pipe scan output. Set `NO_COLOR=1` to disable color.
 
 ### Inspect host diagnostics
 
@@ -53,7 +53,7 @@ port --traceroute --verbose -p 8000 127.0.0.1
 port update
 ```
 
-This refreshes the service catalogs and reviewed scripts. Set `PORT_CACHE_DIR` to change the cache location. Use `port update --verbose` to find the coverage report.
+This refreshes the service catalogs and reviewed scripts. Set `PORT_CACHE_DIR` to change the cache location. Use `port update --verbose` to find the coverage report or `port update --no-progress` to skip live updates.
 
 Builds with self-update support also verify and install newer stable GitHub releases. The published `v0.6.0` release refreshes catalogs only.
 

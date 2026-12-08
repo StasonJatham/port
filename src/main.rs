@@ -8,6 +8,7 @@ use std::io::{self, IsTerminal, Write};
 use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 use tokio_util::sync::CancellationToken;
 
@@ -19,7 +20,11 @@ fn main() -> ExitCode {
         Ok(code) => code,
         Err(err) if err.kind() == io::ErrorKind::BrokenPipe => ExitCode::SUCCESS,
         Err(err) => {
-            eprintln!("port: {err}");
+            let plain = args.iter().any(|arg| arg == "--plain" || arg == "--json")
+                || args
+                    .windows(2)
+                    .any(|pair| pair[0] == "-oJ" && pair[1] == "-");
+            let _ = tui::diagnostic_plain(&err.to_string(), plain);
             ExitCode::FAILURE
         }
     }
@@ -28,8 +33,8 @@ fn main() -> ExitCode {
 fn command(args: &[OsString]) -> io::Result<ExitCode> {
     match args.first().map(|arg| arg_text(arg)).transpose()? {
         None | Some("-h" | "--help") => tui::show_help(tui::Help::Scan)?,
-        Some("-V" | "--version") => println!("port {}", env!("CARGO_PKG_VERSION")),
-        Some("-update" | "update") => update_command(&args[1..])?,
+        Some("-V" | "--version") => tui::version()?,
+        Some("-update" | "update") => return update_command(&args[1..]),
         Some("serve") => {
             if matches!(
                 args.get(1).and_then(|arg| arg.to_str()),
@@ -46,7 +51,7 @@ fn command(args: &[OsString]) -> io::Result<ExitCode> {
                 .iter()
                 .any(|arg| matches!(arg.to_str(), Some("-h" | "--help"))) =>
         {
-            tui::show_help(tui::Help::Scan)?;
+            tui::show_help_plain(tui::Help::Scan, args.iter().any(|arg| arg == "--plain"))?;
         }
         Some(_) => return runtime()?.block_on(scan_command(args)),
     }
@@ -59,19 +64,34 @@ fn runtime() -> io::Result<tokio::runtime::Runtime> {
         .build()
 }
 
-fn update_command(args: &[OsString]) -> io::Result<()> {
-    let verbose = match args {
-        [help] if matches!(help.to_str(), Some("-h" | "--help")) => {
-            return tui::show_help(tui::Help::Update);
+fn update_command(args: &[OsString]) -> io::Result<ExitCode> {
+    let mut verbose = false;
+    let mut progress = true;
+    for arg in args {
+        match arg_text(arg)? {
+            "-h" | "--help" => {
+                tui::show_help(tui::Help::Update)?;
+                return Ok(ExitCode::SUCCESS);
+            }
+            "--verbose" => verbose = true,
+            "--no-progress" => progress = false,
+            _ => return Err(invalid(format!("Usage: {}", tui::Help::Update.usage()))),
         }
-        [flag] if flag == "--verbose" => true,
-        [] => false,
-        _ => return Err(invalid(format!("Usage: {}", tui::Help::Update.usage()))),
-    };
-    let (binary, catalog) = tui::with_update_spinner(|| {
+    }
+    let interrupt = tui::UpdateInterrupt::new()?;
+    let (binary, catalog) = tui::with_update_progress(progress, &interrupt, |stage| {
+        stage(tui::UpdateStage::Catalogs);
         let catalog = options::Options::update_catalogs_with_summary();
-        (update::executable(), catalog)
+        if interrupt.code().is_some() {
+            return (Ok(None), catalog);
+        }
+        stage(tui::UpdateStage::Executable);
+        (update::executable(|| interrupt.code().is_some()), catalog)
     });
+    if let Some(code) = interrupt.code() {
+        tui::diagnostic("update cancelled")?;
+        return Ok(ExitCode::from(code));
+    }
     let binary = binary
         .map_err(|error| io::Error::other(format!("executable update failed: {error}")))
         .and_then(|version| match version {
@@ -87,7 +107,8 @@ fn update_command(args: &[OsString]) -> io::Result<()> {
     match (binary, catalog) {
         (Err(binary), Err(catalog)) => Err(io::Error::other(format!("{binary}. {catalog}"))),
         (binary, catalog) => binary.and(catalog),
-    }
+    }?;
+    Ok(ExitCode::SUCCESS)
 }
 
 fn show_catalog_update(update: options::CatalogUpdate, verbose: bool) -> io::Result<()> {
@@ -156,39 +177,55 @@ async fn scan_command(args: &[OsString]) -> io::Result<ExitCode> {
             .as_ref()
             .is_some_and(|p| p.as_os_str() == "-");
     let options = options::Options::parse(&command.flags).map_err(invalid)?;
-    let request = scan::resolve(&command.target, options)
-        .await
-        .map_err(invalid)?;
-    let state = Arc::new(Mutex::new(ScanReport::new(&request)));
     let cancel = CancellationToken::new();
+    let exit_signal = Arc::new(AtomicU8::new(130));
     let sigint = tokio::spawn({
         let cancel = cancel.clone();
+        let exit_signal = exit_signal.clone();
         async move {
-            if tokio::signal::ctrl_c().await.is_ok() {
-                cancel.cancel();
-            }
+            exit_signal.store(tui::interrupt_signal().await, Ordering::Relaxed);
+            cancel.cancel();
         }
     });
     let interactive = !stdout_is_json && io::stderr().is_terminal() && io::stdout().is_terminal();
-    let live =
-        interactive && !command.plain && std::env::var_os("TERM").is_none_or(|term| term != "dumb");
-    if interactive && !command.plain {
-        tui::banner(live);
-    }
+    let live = interactive && !command.plain && command.progress;
     let display = live.then(|| {
-        let state = state.clone();
+        let progress = Arc::new(tui::ScanProgress::default());
         let monochrome = std::env::var_os("NO_COLOR").is_some();
         let done = CancellationToken::new();
-        let task = tokio::spawn(tui::watch_scan(
-            state,
+        let task = tokio::spawn(tui::watch_scan_setup(
+            command.target.clone(),
+            progress.clone(),
             monochrome,
             done.clone(),
-            tui::Scope::from(&request.options),
         ));
-        (done.drop_guard(), task)
+        (progress, done.drop_guard(), task)
     });
+    let resolved = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => None,
+        result = scan::resolve(&command.target, options) => Some(result),
+    };
+    let request = match resolved {
+        Some(Ok(request)) => request,
+        result => {
+            if let Some((_, done, task)) = display {
+                drop(done);
+                let _ = task.await;
+            }
+            sigint.abort();
+            return match result {
+                Some(Err(error)) => Err(invalid(error)),
+                _ => Ok(ExitCode::from(exit_signal.load(Ordering::Relaxed))),
+            };
+        }
+    };
+    let state = Arc::new(Mutex::new(ScanReport::new(&request)));
+    if let Some((progress, _, _)) = &display {
+        progress.discover(state.clone(), tui::Scope::from(&request.options));
+    }
     let performance = scan::run_with_performance(request, state.clone(), cancel).await;
-    if let Some((done, task)) = display {
+    if let Some((_, done, task)) = display {
         drop(done);
         let _ = task.await;
     }
@@ -201,16 +238,24 @@ async fn scan_command(args: &[OsString]) -> io::Result<ExitCode> {
         }
     }
     let mut stdout = io::BufWriter::new(io::stdout().lock());
-    report.write_with_options(
-        &mut stdout,
-        stdout_is_json,
-        command.text,
-        Some(&performance),
-    )?;
+    if stdout_is_json {
+        report.write_with_options(&mut stdout, true, command.text, Some(&performance))?;
+    } else {
+        tui::write_scan(
+            &mut stdout,
+            &report,
+            command.text,
+            &performance,
+            command.plain,
+        )?;
+    }
     std::io::Write::flush(&mut stdout)?;
+    if !stdout_is_json && let Some(error) = &report.error {
+        tui::diagnostic_plain(&error.message, command.plain)?;
+    }
     Ok(match report.status {
         Status::Completed => ExitCode::SUCCESS,
-        Status::Cancelled => ExitCode::from(130),
+        Status::Cancelled => ExitCode::from(exit_signal.load(Ordering::Relaxed)),
         _ => ExitCode::FAILURE,
     })
 }
@@ -219,6 +264,7 @@ struct ScanCommand {
     target: String,
     flags: Vec<String>,
     plain: bool,
+    progress: bool,
     json: bool,
     text: TextOutput,
     text_file: Option<PathBuf>,
@@ -231,6 +277,7 @@ impl ScanCommand {
             target: String::new(),
             flags: Vec::new(),
             plain: false,
+            progress: true,
             json: false,
             text: TextOutput {
                 show_reasons: false,
@@ -247,6 +294,7 @@ impl ScanCommand {
                 "--reason" => command.text.show_reasons = true,
                 "--verbose" => command.text.verbose = true,
                 "--plain" => command.plain = true,
+                "--no-progress" => command.progress = false,
                 "-oN" | "-oJ" => {
                     let path = args
                         .next()
