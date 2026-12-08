@@ -33,7 +33,7 @@ paths:
               $ref: '#/components/schemas/ScanRequest'
             example:
               target: 127.0.0.1
-              flags: ['-sT', '-p', '8080,8443']
+              flags: ['-sT', '-p', '8000']
       responses:
         '202':
           description: A new job was accepted.
@@ -101,11 +101,25 @@ paths:
                   schema_version: 1
                   target: 127.0.0.1
                   addresses: [127.0.0.1]
-                  status: running
-                  elapsed_ms: 12
-                  coverage: {total: 2, attempted: 2, completed: 1}
+                  status: completed
+                  elapsed_ms: 0
+                  coverage: {total: 1, attempted: 1, completed: 1}
                   findings:
-                    - {address: 127.0.0.1, protocol: tcp, port: 8080, state: open, reason: connected}
+                    - {address: 127.0.0.1, protocol: tcp, port: 8000, state: open, reason: connected}
+                stats:
+                  elapsed_us: 133
+                  discovery_us: 132
+                  service_us: null
+                  diagnostics_us: null
+                  discovery_ports_per_second: 7575.8
+                  outcomes: {open: 1, closed: 0, uncertain: 0}
+                  process_cpu_us: 144
+                  process_peak_rss_bytes: 3997696
+                  probe_bytes_sent: 0
+                  probe_bytes_received: 0
+                  probe_bytes_per_second: 0
+                port_timings:
+                  - {endpoint: '127.0.0.1:8000', protocol: tcp, discovery_us: 105, attempts: 1}
         '403':
           $ref: '#/components/responses/RestrictedOrigin'
         '404':
@@ -167,28 +181,14 @@ components:
             type: string
           default: []
           description: |
-            Individual CLI tokens. Supported scan options include `-p`, `-p-`, `-F`, `-r`, `--top-ports`, `--port-ratio`,
-            `--exclude-ports`, `-sT`, `-sU`, `-6`, `-sV`, `--details`, and `--open`.
-            Version scans use cached TCP fingerprints and reviewed web, Redis, Remote Desktop, DNS, NTP, SIP, CoAP, rpcbind, XDMCP, and OpenAFS inventory probes.
-            `--http-ports` and `--https-ports` select an explicit web probe on open ports within the TCP scan scope.
-            Ranked scans use cached Nmap service frequencies. Exclusions apply before ranking.
-            HTTP and HTTPS fingerprints can include the Server header and page title.
-            Version detection uses reviewed TCP queries with upstream port registration, rarity, and fallback rules. Intensity defaults to 9.
-            Registered TCP version probes start eligible at every intensity. Below intensity 9, a soft match narrows follow-up probes to those that can identify the tentative service.
-            Reviewed UDP probes use upstream port registrations and fallback rules for reply matching.
-            Open endpoints without a match can be labeled with an upstream service-catalog hint.
-            Port selections and exclusions accept cached service names, `*` and `?` wildcards, and bracketed service ranges such as `[1-1024]`.
-            `--allports` overrides exclusions from the service match rules.
-            `--tcp-timeout`, `--udp-timeout`, `--max-retries`, and `--max-rate`
-            control discovery. `--scan-delay` sets the minimum spacing between discovery attempts.
-            `--host-timeout` caps scanning work on the resolved target. A timeout preserves partial findings in a `failed` report.
-            Both timing flags accept seconds or an `ms`, `s`, `m`, or `h` suffix.
-            `-O` adds TCP fingerprints, local OS identification on loopback, and service-derived OS evidence on other hosts.
-            `-sC` and `--script http-title` run the reviewed upstream title script on the captured HTTP response.
-            `--script http-headers` runs the reviewed headers script on the captured GET response.
-            `--traceroute` adds native ICMP route diagnostics. `-A` combines service detection, the title script, OS evidence, and route diagnostics.
-            `-n` and `-Pn` are accepted because reverse DNS and host discovery are already disabled.
-            Use a separate array item for values. Omit flags to use scan defaults.
+            Supply each scan flag and its value as separate array items. Omit flags to use the scan defaults.
+
+            - Discovery options include `-sT`, `-sU`, `-6`, `-p`, `-F`, `--top-ports`, `--port-ratio`, and `--exclude-ports`.
+            - Use `-sV` for service inventory. `--http-ports` and `--https-ports` select web probes within the TCP scan scope.
+            - The reviewed script names are `http-title` and `http-headers`. `-sC` runs the title script. Both scripts require TCP.
+            - Use `-O` for OS evidence and `--traceroute` for ICMP route diagnostics. `-A` combines both with service detection and adds the title script for TCP scans.
+            - Use `--host-timeout` to cap work on the target. A timeout ends with a `failed` report and retains partial findings.
+            - Use `--open` to keep confirmed open findings. The API always uses its JSON response format. Options such as `--json`, `-oJ`, `-oN`, `--plain`, and `--verbose` are CLI-only.
     ScanSnapshot:
       type: object
       required: [id, report, stats, port_timings]
@@ -239,7 +239,7 @@ components:
         service_us: {type: integer, minimum: 0, description: Time spent in separate TCP service probes or completed UDP response matching.}
     ScanReport:
       type: object
-      description: The same report model used by CLI JSON output.
+      description: The shared scan report. The API returns metrics beside it in the snapshot.
       required: [schema_version, target, addresses, status, elapsed_ms, coverage, findings]
       properties:
         schema_version: {type: integer, const: 1}
@@ -250,7 +250,7 @@ components:
         status:
           type: string
           enum: [running, completed, failed, cancelled]
-        elapsed_ms: {type: integer, minimum: 0}
+        elapsed_ms: {type: integer, minimum: 0, description: Final elapsed milliseconds. Read stats.elapsed_us for live elapsed time.}
         coverage:
           type: object
           description: Counts refer to address, transport, and port combinations.
@@ -266,7 +266,7 @@ components:
             $ref: '#/components/schemas/Finding'
         host_diagnostics:
           type: array
-          description: Optional TCP fingerprints, OS hints, and route diagnostics for the pinned addresses.
+          description: OS hints, Nmap family references, and ICMP route diagnostics for the pinned addresses, when collected.
           items:
             $ref: '#/components/schemas/HostDiagnostic'
         error:
@@ -333,7 +333,7 @@ components:
               properties:
                 info: {type: string}
                 hostname: {type: string}
-                os: {type: string, description: Service OS from the match. Host stack diagnostics are reported separately.}
+                os: {type: string, description: OS label from the service match.}
                 device: {type: string}
                 http_server: {type: string, description: Server header from a parsed HTTP or HTTPS response.}
                 http_title: {type: string, description: Title from the bounded HTML response.}

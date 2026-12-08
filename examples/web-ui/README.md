@@ -1,23 +1,36 @@
-# port web UI example
+# Port web UI example
 
-This standalone Axum app serves a small browser UI for `port`. Start a scan with a target, a protocol, and an optional port list. The page shows live coverage, timing, throughput, process resources, probe traffic, and confirmed open ports with per-port timings.
+The browser UI uses the local Port API to show scan progress, open ports, service details, and host diagnostics.
 
-From the repository root, start the scanner API in one terminal.
+## Run locally
 
-```sh
-port serve
-```
+1. Start Port in one terminal.
 
-In a second terminal, start the example.
+   ```sh
+   port serve
+   ```
 
-```sh
-cargo run --locked --manifest-path examples/web-ui/Cargo.toml
-```
+2. From the repository root, start the example in a second terminal.
 
-Open [http://127.0.0.1:8081](http://127.0.0.1:8081). Leave **Ports** blank to scan ports 1–65,535 on the selected protocol, or enter a list or range such as `22,80,8000-8100`. The form uses `-A --version-all --open` to request the supported service probes, reviewed HTTP title script, OS references, and route diagnostics.
+   ```sh
+   cargo run --locked --manifest-path examples/web-ui/Cargo.toml
+   ```
 
-Select **Ignore cached results** to run a fresh scan when the API has a completed result for the same target and settings.
+3. Open the dashboard and try `127.0.0.1` with the TCP protocol and ports `22,80,8000`. [Local dashboard](http://127.0.0.1:8081)
 
-Expand **Details** on an open port to see the observed fingerprints, HTTP metadata, script output, and probe evidence. Expand an address under **Host diagnostics** to see its TCP fingerprint, OS evidence, and route when available.
+## Read the results
 
-The browser sends scan requests to the example server. The server forwards submit, status, and cancel requests to the loopback `port` API, which validates targets and deduplicates jobs. To restrict scans to specific IP addresses, start the API with `--allow <ip>` for each one. Set `PORT_API_ADDR` or `PORT_UI_ADDR` to override either loopback address and port. The UI assets are embedded in the example binary.
+- **Details** shows service evidence and per-port timings for a confirmed open port.
+- **Host diagnostics** shows OS evidence and route hops when available.
+- **Ignore cached results** requests a fresh scan. Equivalent active requests still share a job.
+
+Leave **Ports** blank to check all 65,535 ports per selected protocol. The UI requests service inventory and host diagnostics.
+
+## Change the listener
+
+| Environment variable | Default | Purpose |
+| --- | --- | --- |
+| `PORT_API_ADDR` | `127.0.0.1:8080` | Port API address used by the example |
+| `PORT_UI_ADDR` | `127.0.0.1:8081` | Browser UI listener |
+
+Both addresses use loopback. To restrict scan targets, pass `--allow <ip>` when starting Port. [API usage](../../docs/USAGE.md#rest-api)

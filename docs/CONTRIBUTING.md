@@ -40,4 +40,4 @@ Keep both lockfiles committed. For a dependency update, review the upstream rele
 
 A matching `v*` tag starts the separate release workflow. It builds the platform matrix, smoke-tests runnable targets, writes SHA-256 files, publishes the assets, and verifies the public installers. Update the version in the root manifest and lockfile before tagging. [CI workflow](../.github/workflows/ci.yml) · [Release workflow](../.github/workflows/release.yml)
 
-Record performance results with fixture scope and coverage in the benchmark documentation. Keep private targets and captured responses out of commits. [Benchmarks](BENCHMARKS.md) · [Performance audit](PERFORMANCE.md)
+Record performance results with fixture scope and coverage in the benchmark documentation. Keep private targets and captured responses out of commits. [Benchmarks](BENCHMARKS.md)
