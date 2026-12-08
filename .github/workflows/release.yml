@@ -31,7 +31,7 @@ jobs:
           - target: i686-pc-windows-msvc
             runner: windows-2025
     steps:
-      - uses: actions/checkout@v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
       - name: Build full executable
@@ -41,9 +41,10 @@ jobs:
         run: |
           rustup target add "$TARGET"
           if [[ "$RUNNER_OS" == Linux ]]; then
-            curl -fsSL --retry 2 -o cross.tar.gz https://github.com/cross-rs/cross/releases/download/v0.2.5/cross-x86_64-unknown-linux-musl.tar.gz
-            printf '%s  cross.tar.gz\n' a486cefa6cb486971b97be321ea9dfc2e90c1979550295314a368f53fab6d588 | sha256sum -c -
-            tar -xzf cross.tar.gz -C "$RUNNER_TEMP" cross
+            archive="$RUNNER_TEMP/cross.tar.gz"
+            curl -fsSL --retry 2 -o "$archive" https://github.com/cross-rs/cross/releases/download/v0.2.5/cross-x86_64-unknown-linux-musl.tar.gz
+            printf '%s  %s\n' a486cefa6cb486971b97be321ea9dfc2e90c1979550295314a368f53fab6d588 "$archive" | sha256sum -c -
+            tar -xzf "$archive" -C "$RUNNER_TEMP" cross
             "$RUNNER_TEMP/cross" build --release --locked --target "$TARGET"
           else
             cargo build --release --locked --target "$TARGET"
@@ -70,6 +71,7 @@ jobs:
           printf '%s\n' "${digest%% *}" > "$asset.sha256"
       - name: Verify release executable on loopback
         if: matrix.target != 'aarch64-unknown-linux-musl' && matrix.target != 'armv7-unknown-linux-musleabihf'
+        timeout-minutes: 2
         shell: bash
         env:
           TARGET: ${{ matrix.target }}
@@ -77,57 +79,8 @@ jobs:
           binary="target/dist/port-$TARGET"
           python=python3
           if [[ "$RUNNER_OS" == Windows ]]; then binary="$binary.exe"; python=python; fi
-          "$python" - "$binary" <<'PY'
-          import json, os, socketserver, subprocess, sys, tempfile, threading, time
-          from pathlib import Path
-          from urllib.request import ProxyHandler, Request, build_opener
-
-          class Banner(socketserver.BaseRequestHandler):
-              def handle(self):
-                  try:
-                      self.request.sendall(b"Port release fixture 1.2.3\r\n")
-                  except OSError:
-                      pass
-
-          class Echo(socketserver.BaseRequestHandler):
-              def handle(self):
-                  _, sock = self.request
-                  sock.sendto(b"Port release fixture", self.client_address)
-
-          host = "127.0.0.1"
-          with tempfile.TemporaryDirectory() as cache, socketserver.TCPServer((host, 0), Banner) as tcp, socketserver.UDPServer((host, 0), Echo) as udp:
-              Path(cache, "service-matches").write_text("match fixture m|^Port release fixture ([0-9.]+)| v/$1/\n", encoding="utf-8")
-              Path(cache, "nmap-services").write_text(f"fixture {tcp.server_address[1]}/tcp 0.1\nfixture {udp.server_address[1]}/udp 0.1\n", encoding="utf-8")
-              for server in (tcp, udp):
-                  threading.Thread(target=server.serve_forever, daemon=True).start()
-              selection = f"T:{tcp.server_address[1]},U:{udp.server_address[1]}"
-              flags = ["--open", "-sT", "-sU", "-sV", "-p", selection]
-              env = {**os.environ, "PATH": "", "PORT_CACHE_DIR": cache}
-              result = subprocess.check_output([sys.argv[1], "--json", *flags, host], env=env, timeout=15)
-              report = json.loads(result)
-              assert report["status"] == "completed" and report["coverage"]["completed"] == 2, report
-              opened = {(finding["protocol"], finding["port"]): finding for finding in report["findings"] if finding["state"] == "open"}
-              assert set(opened) == {("tcp", tcp.server_address[1]), ("udp", udp.server_address[1])}, report
-              assert opened["tcp", tcp.server_address[1]]["service"]["version"] == "1.2.3", report
-              api = subprocess.Popen([sys.argv[1], "serve", "--bind", host + ":0"], env=env, stderr=subprocess.PIPE, text=True)
-              try:
-                  base = api.stderr.readline().strip().removeprefix("port API listening on ") + "/v1/scans"
-                  opener = build_opener(ProxyHandler({}))
-                  payload = json.dumps({"target": host, "flags": flags}).encode()
-                  with opener.open(Request(base, data=payload, headers={"Content-Type": "application/json"}), timeout=5) as reply:
-                      scan_id = json.load(reply)["id"]
-                  for _ in range(100):
-                      with opener.open(base + "/" + scan_id, timeout=5) as reply:
-                          current = json.load(reply)["report"]
-                      if current["status"] != "running":
-                          break
-                      time.sleep(0.025)
-                  assert current["status"] == "completed" and current["findings"] == report["findings"], current
-              finally:
-                  api.terminate()
-                  api.wait(timeout=5)
-          PY
-      - uses: actions/upload-artifact@v7.0.2
+          "$python" scripts/release_smoke.py "$binary"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: port-${{ matrix.target }}
           path: target/dist/
@@ -137,7 +90,7 @@ jobs:
     needs: build
     runs-on: ubuntu-24.04-arm
     steps:
-      - uses: actions/download-artifact@v8.0.2
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
         with:
           name: port-aarch64-unknown-linux-musl
       - name: Run the Linux ARM64 executable on loopback
@@ -155,10 +108,10 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/checkout@v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
-      - uses: actions/download-artifact@v8.0.2
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
         with:
           path: assets
           pattern: port-*

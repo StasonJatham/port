@@ -1,6 +1,6 @@
 # Benchmark methods and results
 
-The [performance audit](../PERFORMANCE.md) records the release baseline, optimization trials, and reproduction steps for saved OS matching.
+The [performance audit](PERFORMANCE.md) records the release baseline, optimization trials, and reproduction steps for saved OS matching.
 
 ## Inventory and cache lifecycle verification
 
@@ -139,6 +139,8 @@ Nine rotating rounds on Apple M4 scanned all 65,535 TCP ports with a 512-socket 
 | `port` v0.4.0 release | 0.766 s | 0.879 s | 0.747 s | 3.38 MiB |
 | RustScan 2.4.1 | 0.823 s | 0.891 s | 0.783 s | 4.73 MiB |
 
+![Wall time, CPU time, and peak RSS for the v0.5.0 loopback benchmark.](figures/benchmark-loopback-v0.5.0.png)
+
 ### v0.4.0 verification
 
 Nine rotating rounds on Apple M4 scanned all 65,535 TCP ports with a 512-socket budget and a 500 ms deadline. All runs matched the independent loopback open set, and both `port` builds reported complete coverage. Service identification and route diagnostics were disabled.
@@ -225,9 +227,13 @@ The published macOS ARM build of `port` v0.5.0 ran against RustScan 2.4.1 (`b46f
 
 Timing and resource summaries use the 31 runs that matched the reference. Naabu reported two extra ports in its seventh run. An initial attempt stopped before the final reference check after Naabu missed one reference port. The table uses the slowest validated run as p95 for these sample sizes. Process block I/O counters were zero in every run.
 
+![Four-scanner loopback comparison, with a logarithmic peak-memory scale.](figures/benchmark-loopback-four-way.png)
+
 ## Native web and DNS version inventory
 
 Five paired runs on Apple M4 scanned 65,527 TCP ports after excluding unrelated loopback listeners. Native `port -sV` used cached upstream fingerprint rules. RustScan 2.4.1 launched Nmap 7.993 with `-sV --version-light` and the `http-server-header` and `http-title` scripts on the discovered ports. Each run matched the reference open set, OpenSSH and HTTPS product versions and CPEs, and both HTTP and HTTPS `Server` headers and titles. CPU includes child processes. Peak RSS is the highest process peak within each run. Both tools produced their own reports.
+
+![Wall time, CPU time, and peak RSS for Port and RustScan with Nmap follow-up.](figures/benchmark-service-inventory.png)
 
 | Scanner | Median wall | p95 wall | Median CPU | Median peak RSS |
 | --- | ---: | ---: | ---: | ---: |
@@ -365,6 +371,8 @@ These runs measured the route from the same Mac to an anonymous public IPv4 endp
 
 The 4,096-port findings matched in all three pairs. Full-range findings matched in two of three pairs. A separate full-range diagnostic classified 61 ports as closed and 65,474 as inconclusive after their deadlines expired. Both full-range wall times were close to the roughly 64 seconds required for 128 waves of 500 ms timeouts.
 
+![Port and RustScan resource measurements for the routed TCP comparison.](figures/benchmark-routed.png)
+
 ## UDP loopback comparison
 
 Seven rounds compared `port` at `091ecbd`, RustScan 2.4.1, and Naabu 2.8.0 on the same macOS ARM host. Each round rotated the scanner order. A fixture bound 128 UDP ports on loopback. Four returned a datagram regardless of the probe payload and 124 stayed silent. The fixture recorded exactly one datagram per endpoint in every run. All 21 runs reported the exact four-port open set, and `port` recorded 128/128 completed probes each time.
@@ -447,4 +455,4 @@ The previous report records startup and short-scan measurements, feature overhea
 
 ## Named port selection audit
 
-The 128-range loopback fixture completed the same 131 endpoints with both builds. Warm REST resubmission median latency fell from 10.98 to 8.40 ms. [Measurements and reproduction](PORT-SELECTION-PERFORMANCE.md)
+The named-port selection audit compares coverage and warm REST resubmission latency. [Measurements and reproduction](PORT-SELECTION-PERFORMANCE.md)

@@ -2,7 +2,7 @@
 
 The audit compared release commit `3d560b8` with the optimized build on Apple M4 using Rust 1.96.0. It covered TCP discovery, HTTP inventory, the saved OS matcher, and its REST endpoint. The same pinned catalog and six saved IPv4 captures were used on both sides. The 16-subject workload cycles through those six captures.
 
-A separate named-port selection comparison reduced warm REST resubmission median latency from 10.98 to 8.40 ms with identical coverage. [Named port selection measurements and reproduction](docs/PORT-SELECTION-PERFORMANCE.md)
+The named-port selection audit has its own fixture and results. [Named port selection measurements and reproduction](PORT-SELECTION-PERFORMANCE.md)
 
 ## What changed
 

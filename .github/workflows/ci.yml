@@ -1,0 +1,52 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Check Port and the web UI example
+        run: |
+          rustup component add rustfmt clippy
+          rustc --version
+          cargo fmt --all -- --check
+          cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
+          cargo test --workspace --all-features --locked
+          cargo build --workspace --release --locked
+          cargo package --locked
+          cargo fmt --manifest-path examples/web-ui/Cargo.toml -- --check
+          cargo clippy --manifest-path examples/web-ui/Cargo.toml --all-targets --locked -- -D warnings
+          cargo test --manifest-path examples/web-ui/Cargo.toml --locked
+      - name: Verify the release binary and shell installer syntax
+        timeout-minutes: 2
+        run: |
+          python3 scripts/release_smoke.py target/release/port
+          sh -n install.sh
+      - name: Audit locked dependencies
+        working-directory: ${{ runner.temp }}
+        run: |
+          archive=cargo-audit-x86_64-unknown-linux-gnu-v0.23.0
+          curl -fsSL --retry 2 -o "$archive.tgz" "https://github.com/rustsec/rustsec/releases/download/cargo-audit/v0.23.0/$archive.tgz"
+          printf '%s  %s\n' b77993532b253fcbf550996d7716465ec3d734d4e74e7f87bfb65a19add0fb59 "$archive.tgz" | sha256sum -c -
+          tar -xzf "$archive.tgz" "$archive/cargo-audit"
+          "./$archive/cargo-audit" audit --file "$GITHUB_WORKSPACE/Cargo.lock"
+          "./$archive/cargo-audit" audit --no-fetch --file "$GITHUB_WORKSPACE/examples/web-ui/Cargo.lock"
+      - name: Scan Git history for secrets
+        working-directory: ${{ runner.temp }}
+        run: |
+          curl -fsSL --retry 2 -o gitleaks.tar.gz https://github.com/gitleaks/gitleaks/releases/download/v8.30.1/gitleaks_8.30.1_linux_x64.tar.gz
+          printf '%s  gitleaks.tar.gz\n' 551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb | sha256sum -c -
+          tar -xzf gitleaks.tar.gz gitleaks
+          ./gitleaks git --log-opts=--all --redact=100 "$GITHUB_WORKSPACE"

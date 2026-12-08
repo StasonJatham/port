@@ -2,3 +2,9 @@
 /benchmarks/
 /target/
 /examples/web-ui/target/
+/inventory.json
+.DS_Store
+__pycache__/
+.env
+.env.*
+!.env.example

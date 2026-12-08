@@ -6,7 +6,7 @@
 
 `port` is a fast Rust port scanner for macOS, Linux, and Windows. Discover open TCP and UDP ports, identify services and versions, and watch findings appear in the terminal. Report in text or JSON, or submit scans through the local REST API.
 
-![Finished detailed scan of scanme.nmap.org, showing four open TCP ports, the observed Apache version, and a service-derived Linux hint.](assets/scanme-detailed-scan.png)
+![Finished detailed scan of scanme.nmap.org, showing four open TCP ports, the observed Apache version, and a service-derived Linux hint.](docs/figures/scanme-detailed-scan.png)
 
 Run the examples on loopback or use a target you have permission to scan.
 
@@ -36,6 +36,10 @@ port serve
 
 [CLI reference](.agents/skills/port/SKILL.md#cli) · [API examples](.agents/skills/port/SKILL.md#rest-api) · [OpenAPI](docs/openapi.yaml)
 
+### Configuration
+
+Set `PORT_CACHE_DIR` to choose where Port stores upstream fingerprint data. Run `port update` to refresh it. The API defaults to `127.0.0.1:8080`. Use `port serve --bind` to set its loopback address and `--allow <ip>` to restrict scan targets. [Web UI example](examples/web-ui/README.md)
+
 ## Benchmarks
 
 Median wall time across three runs scanning all 65,535 TCP ports on Apple M4 loopback. Each build listed here found the reference open set in every run.
@@ -47,6 +51,10 @@ Median wall time across three runs scanning all 65,535 TCP ports on Apple M4 loo
 | Nmap 7.993 | 1.062 s |
 
 [Methods, CPU, memory, and service inventory results](docs/BENCHMARKS.md#v060-verification)
+
+## Development
+
+Use stable Rust and run `cargo test --locked` from the checkout. [Project layout and verification](docs/CONTRIBUTING.md) · [Security reporting](docs/SECURITY.md)
 
 ## License
 
