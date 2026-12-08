@@ -190,7 +190,7 @@ pub(super) fn request(probe: &str, index: usize) -> Option<Vec<u8>> {
     let verified = digest(&SHA256, &request)
         .as_ref()
         .iter()
-        .zip(REVIEWED[index].1.as_bytes().chunks_exact(2))
+        .zip(REVIEWED[index].1.as_bytes().as_chunks::<2>().0)
         .all(|(&byte, hex)| {
             std::str::from_utf8(hex)
                 .ok()

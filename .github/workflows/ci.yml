@@ -35,6 +35,7 @@ jobs:
           python3 scripts/release_smoke.py target/release/port
           sh -n install.sh
       - name: Audit locked dependencies
+        if: ${{ !cancelled() }}
         working-directory: ${{ runner.temp }}
         run: |
           archive=cargo-audit-x86_64-unknown-linux-gnu-v0.23.0
@@ -44,6 +45,7 @@ jobs:
           "./$archive/cargo-audit" audit --file "$GITHUB_WORKSPACE/Cargo.lock"
           "./$archive/cargo-audit" audit --no-fetch --file "$GITHUB_WORKSPACE/examples/web-ui/Cargo.lock"
       - name: Scan Git history for secrets
+        if: ${{ !cancelled() }}
         working-directory: ${{ runner.temp }}
         run: |
           curl -fsSL --retry 2 -o gitleaks.tar.gz https://github.com/gitleaks/gitleaks/releases/download/v8.30.1/gitleaks_8.30.1_linux_x64.tar.gz
