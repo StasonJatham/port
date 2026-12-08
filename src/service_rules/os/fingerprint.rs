@@ -478,11 +478,6 @@ mod tests {
         assert_eq!(matched.candidates[0].reference, "Alpha fixture");
         assert_eq!(matched.candidates[0].score.matched_points, 360);
         assert_eq!(matched.candidates[1].family, "Windows");
-        let xml = r#"<nmaprun><host><os><osfingerprint fingerprint="SCAN(E=4)SEQ(SP=15%GCD=02)OPS(O1=M180NW4ST11)WIN(W1=10000)"/></os></host></nmaprun>"#;
-        let input = super::super::xml_subject(xml).unwrap();
-        let from_xml = Subject::parse(&input).unwrap().classify(DATABASE).unwrap();
-        assert_eq!(from_xml.family, "Linux");
-        assert_eq!(from_xml.score.unwrap().matched_points, score.matched_points);
         assert_eq!(
             Subject::parse("SEQ(SP=21%GCD=3)OPS(O1=M100ST11)WIN(W1=FFFF)")
                 .unwrap()

@@ -55,7 +55,7 @@ The installed build from `e32c70b` repeated the catalog checks. An isolated cach
 
 Guest-agent OS information and `/etc/os-release` established ground truth for all 14 running, owned guests. The installed OS family was Linux for 13 guests and Windows for one. Port's CLI and REST API scanned the same 27 TCP ports from macOS and agreed on the open ports, service results, and OS evidence for all 14. Live `-O` reported the correct family from service evidence for eight guests and returned `unknown` for six. It did not identify exact OS releases.
 
-A root Nmap 7.95 reference run from the hypervisor saved six usable IPv4 subjects. On three, the highest-scoring OS matches named Linux only. On the other three, the highest-scoring matches included both Linux and RouterOS. All six had a best score of 97%. The other eight lacked the confirmed open and closed TCP ports required for this reference run. Port accepted all six XML subjects and returned `unknown` because competing families fell within its confidence margin. It identified the separate published Linux and Windows subjects. Saved IPv6 subjects require a different model and return `unknown`. A reference label identifies a network stack and can cover multiple OS releases. [Nmap OS detection](https://nmap.org/book/man-os-detection.html)
+A root Nmap 7.95 reference run from the hypervisor saved six usable IPv4 subjects. On three, the highest-scoring OS matches named Linux only. On the other three, the highest-scoring matches included both Linux and RouterOS. All six had a best score of 97%. The other eight lacked the confirmed open and closed TCP ports required for this reference run. Port returned `unknown` for all six subjects because competing families fell within its confidence margin. It identified the separate published Linux and Windows subjects. Saved IPv6 subjects require a different model and return `unknown`. A reference label identifies a network stack and can cover multiple OS releases. [Nmap OS detection](https://nmap.org/book/man-os-detection.html)
 
 ### Discovery after OS and UDP changes
 
@@ -431,7 +431,7 @@ After removal of the legacy detectors, an Apple M4 compared the release with `70
 
 The median paired full-range difference was 21 ms slower, and peak RSS fell from 3.17 MiB to 3.02 MiB. All 14 runs completed 65,535 probes and matched the reference open set.
 
-Five full-range TCP pairs compared the Nmap report import build with `bdc9f2a`. Median wall times were 0.760 s and 0.724 s respectively. The new build's median paired difference was 3 ms slower. Both used 3.19 MiB median peak RSS. All ten discovery runs completed 65,535 probes and matched the reference open set.
+Five full-range TCP pairs compared `3d560b8` with `bdc9f2a`. Median wall times were 0.760 s and 0.724 s respectively. The new build's median paired difference was 3 ms slower. Both used 3.19 MiB median peak RSS. All ten discovery runs completed 65,535 probes and matched the reference open set.
 
 The indexed passive-rule build was compared with `52f206b` on macOS ARM. A one-port greeting scan with the same 64 synthetic rules had a median wall time of 5.25 ms versus 5.09 ms across seven pairs. Three scans with 4,096 generated rules completed in 117.3 ms median and used 46.33 MiB median peak RSS, including rule loading and validation. All reported the expected product and version.
 

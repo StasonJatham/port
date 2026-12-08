@@ -201,7 +201,7 @@ fn saved_os_api_uses_the_cli_matcher() {
         .timeout_global(Some(Duration::from_secs(3)))
         .build()
         .new_agent();
-    let source = r#"<osfingerprint fingerprint="SCAN(E=4)SEQ(SP=15)OPS(O1=M180)WIN(W1=8000)"/>"#;
+    let source = "SCAN(E=4)SEQ(SP=15)OPS(O1=M180)WIN(W1=8000)";
     let mut cli = Command::new(binary)
         .env("PORT_CACHE_DIR", cache.path())
         .args(["match-os", "-"])
@@ -223,10 +223,15 @@ fn saved_os_api_uses_the_cli_matcher() {
         request(&agent, "POST", &endpoint, json!({"fingerprint": source})),
         (200, expected)
     );
-    assert_eq!(
-        request(&agent, "POST", &endpoint, json!({"fingerprint": "invalid"})).0,
-        400
-    );
+    for invalid in [
+        "invalid",
+        r#"<nmaprun><host><os><osfingerprint fingerprint="SCAN(E=4)SEQ(SP=15)OPS(O1=M180)WIN(W1=8000)"/></os></host></nmaprun>"#,
+    ] {
+        assert_eq!(
+            request(&agent, "POST", &endpoint, json!({"fingerprint": invalid})).0,
+            400
+        );
+    }
     std::fs::write(cache.path().join("nmap-os-db"), "invalid").unwrap();
     assert_eq!(
         request(&agent, "POST", &endpoint, json!({"fingerprint": source})).0,

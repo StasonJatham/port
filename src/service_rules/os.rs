@@ -4,7 +4,6 @@ use super::{
 };
 use crate::options::Options;
 use crate::report::NmapOsReference;
-use roxmltree::{Document, ParsingOptions};
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
@@ -99,81 +98,18 @@ fn subject_text(input: &str) -> io::Result<Cow<'_, str>> {
         return Err(invalid("OS subject fingerprint exceeds 64 KiB"));
     }
     let input = input.strip_prefix('\u{feff}').unwrap_or(input);
-    let input = if input.trim_start().starts_with('<') {
-        Cow::Owned(xml_subject(input)?)
-    } else {
-        Cow::Borrowed(input)
-    };
-    let wrapped: String = input
+    if input.trim_start().starts_with('<') {
+        return Err(invalid("provide an OS fingerprint as plain text"));
+    }
+    let wrapped: Option<String> = input
         .lines()
-        .filter_map(|line| line.trim().strip_prefix("OS:"))
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .map(|line| line.strip_prefix("OS:"))
         .collect();
-    Ok(if wrapped.is_empty() {
-        input
-    } else {
-        Cow::Owned(wrapped)
-    })
-}
-
-fn xml_subject(input: &str) -> io::Result<String> {
-    const STOCK_DOCTYPE: &str = "<!DOCTYPE nmaprun>";
-    let stripped;
-    let document = match parse_subject_xml(input) {
-        Err(roxmltree::Error::DtdDetected) if input.contains(STOCK_DOCTYPE) => {
-            stripped = input.replacen(STOCK_DOCTYPE, "", 1);
-            parse_subject_xml(&stripped).and_then(|document| {
-                if document.root_element().has_tag_name("nmaprun") {
-                    Ok(document)
-                } else {
-                    Err(roxmltree::Error::DtdDetected)
-                }
-            })
-        }
-        result => result,
-    }
-    .map_err(|error| invalid(format!("invalid Nmap OS fingerprint XML: {error}")))?;
-    let root = document.root_element();
-    let mut subjects = root
-        .descendants()
-        .filter(|node| node.has_tag_name("osfingerprint"));
-    let subject = subjects
-        .next()
-        .filter(|_| subjects.next().is_none())
-        .ok_or_else(|| invalid("expected one Nmap XML OS fingerprint"))?;
-    if subject != root {
-        let mut hosts = root.descendants().filter(|node| node.has_tag_name("host"));
-        let host = hosts
-            .next()
-            .filter(|host| host.parent() == Some(root) && hosts.next().is_none())
-            .ok_or_else(|| invalid("expected one host in Nmap OS fingerprint XML"))?;
-        if !root.has_tag_name("nmaprun")
-            || root.attribute("scanner").is_some_and(|name| name != "nmap")
-            || !subject
-                .parent()
-                .is_some_and(|os| os.has_tag_name("os") && os.parent() == Some(host))
-        {
-            return Err(invalid("invalid Nmap XML OS fingerprint location"));
-        }
-    }
-    if subject.first_element_child().is_some() {
-        return Err(invalid("invalid Nmap XML OS fingerprint element"));
-    }
-    subject
-        .attribute("fingerprint")
-        .filter(|value| !value.trim().is_empty())
-        .map(str::to_owned)
-        .ok_or_else(|| invalid("Nmap XML OS fingerprint has no subject data"))
-}
-
-fn parse_subject_xml(input: &str) -> Result<Document<'_>, roxmltree::Error> {
-    Document::parse_with_options(
-        input,
-        ParsingOptions {
-            allow_dtd: false,
-            nodes_limit: 16_384,
-            ..ParsingOptions::default()
-        },
-    )
+    Ok(wrapped
+        .filter(|text| !text.is_empty())
+        .map_or(Cow::Borrowed(input), Cow::Owned))
 }
 
 pub(crate) fn load(catalog_directory: Option<&Path>) -> io::Result<OsCatalog> {
@@ -317,35 +253,30 @@ mod tests {
     use super::*;
 
     #[test]
-    fn reads_one_xml_subject_and_rejects_ambiguous_documents() {
-        let fragment = r#"<osfingerprint fingerprint="SCAN(E=4%P=a&gt;b)&#xA;SEQ(GCD=1)"/>"#;
-        let host = format!("<host><os>{fragment}</os></host>");
-        let report = format!(r#"<nmaprun scanner="nmap">{host}</nmaprun>"#);
-        let stock_report =
-            format!("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE nmaprun>\n{report}");
-        for xml in [fragment, &report, &stock_report] {
-            assert_eq!(xml_subject(xml).unwrap(), "SCAN(E=4%P=a>b)\nSEQ(GCD=1)");
-        }
+    fn accepts_fingerprint_text_and_rejects_scan_reports() {
+        let subject = "SCAN(E=4)SEQ(GCD=1)";
+        assert_eq!(subject_text(subject).unwrap(), subject);
+        assert_eq!(
+            subject_text("\u{feff}OS:SCAN(E=4)\nOS:SEQ(GCD=1)\n").unwrap(),
+            subject
+        );
         for xml in [
-            format!("<!DOCTYPE nmaprun><nmaprun>{host}<host/></nmaprun>"),
-            format!("<nmaprun><host><os>{fragment}{fragment}</os></host></nmaprun>"),
-            format!("<nmaprun>{host}{fragment}</nmaprun>"),
-            format!(r#"<!DOCTYPE nmaprun SYSTEM "nmap.dtd">{report}"#),
-            format!(r#"<!DOCTYPE nmaprun PUBLIC "-//Nmap//DTD" "nmap.dtd">{report}"#),
-            format!(r#"<!DOCTYPE nmaprun [<!ENTITY fp "SCAN(E=4)">]>{report}"#),
-            format!("<!DOCTYPE nmaprun><!DOCTYPE nmaprun>{report}"),
-            format!("<!DOCTYPE nmaprun>{fragment}"),
-            "<osfingerprint/>".to_owned(),
-            "<osfingerprint fingerprint=\"SCAN(E=4)\">".to_owned(),
+            r#"<osfingerprint fingerprint="SCAN(E=4)SEQ(GCD=1)"/>"#,
+            "<nmaprun>\nOS:SCAN(E=4)SEQ(GCD=1)\n</nmaprun>",
         ] {
-            assert!(xml_subject(&xml).is_err(), "{xml}");
+            assert_eq!(
+                subject_text(xml).unwrap_err().to_string(),
+                "provide an OS fingerprint as plain text"
+            );
         }
+        let report = "Nmap scan report for localhost\nOS:SCAN(E=6)S1(P=0)";
+        assert!(Options::match_os_fingerprint(report).is_err());
     }
 
     #[test]
-    fn xml_ipv6_subject_returns_unknown_before_reading_catalog() {
-        let xml = "\u{feff}<nmaprun><host><os><osfingerprint fingerprint=\"SCAN(E=6)S1(P=0)\"/></os></host></nmaprun>";
-        let result = serde_json::to_value(Options::match_os_fingerprint(xml).unwrap()).unwrap();
+    fn ipv6_subject_returns_unknown_before_reading_catalog() {
+        let subject = "SCAN(E=6)S1(P=0)";
+        let result = serde_json::to_value(Options::match_os_fingerprint(subject).unwrap()).unwrap();
         assert_eq!(result["family"], "unknown");
         assert_eq!(
             result["evidence"],

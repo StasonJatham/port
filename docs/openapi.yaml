@@ -141,7 +141,7 @@ paths:
               required: [fingerprint]
               additionalProperties: false
               properties:
-                fingerprint: {type: string, description: One saved text subject or one-host Nmap XML containing an OS fingerprint.}
+                fingerprint: {type: string, description: One saved OS fingerprint in plain text.}
       responses:
         '200':
           description: The same result model as port match-os.

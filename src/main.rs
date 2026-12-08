@@ -1,4 +1,4 @@
-use port::{api, nmap_report, options, report::ScanReport, report::Status, scan, tui};
+use port::{api, options, report::ScanReport, report::Status, scan, tui};
 use std::ffi::{OsStr, OsString};
 use std::io::{self, IsTerminal, Read, Write};
 use std::net::{IpAddr, SocketAddr};
@@ -14,7 +14,6 @@ Usage:
   port serve [--bind <loopback:port>] [--allow <ip> ...]
   port update
   port match-os <fingerprint|-> [fingerprint|-> ...]
-  port import-nmap [--json] <report.xml|->
 
 Scan options:
   -p <ports>, -p-             Port numbers, ranges, cached service names, or all ports
@@ -69,7 +68,6 @@ fn command(args: &[OsString]) -> io::Result<ExitCode> {
         Some("-V" | "--version") => println!("port {}", env!("CARGO_PKG_VERSION")),
         Some("-update" | "update") => update_cache(&args[1..])?,
         Some("match-os") => match_os(&args[1..])?,
-        Some("import-nmap") => import_nmap(&args[1..])?,
         Some("serve") => {
             if matches!(
                 args.get(1).and_then(|arg| arg.to_str()),
@@ -149,26 +147,6 @@ fn write_json(value: &impl serde::Serialize) -> io::Result<()> {
     let mut output = io::stdout().lock();
     serde_json::to_writer(&mut output, value)?;
     writeln!(output)
-}
-
-fn import_nmap(args: &[OsString]) -> io::Result<()> {
-    const USAGE: &str = "Usage: port import-nmap [--json] <report.xml|->";
-    let (path, json) = match args {
-        [help] if matches!(help.to_str(), Some("-h" | "--help")) => {
-            println!("{USAGE}");
-            return Ok(());
-        }
-        [path] if path != "--json" => (path, false),
-        [flag, path] if flag == "--json" && path != "--json" => (path, true),
-        [path, flag] if flag == "--json" && path != "--json" => (path, true),
-        _ => return Err(invalid(USAGE)),
-    };
-    let out = io::stdout().lock();
-    if path == "-" {
-        nmap_report::write(io::stdin().lock(), out, json)
-    } else {
-        nmap_report::write(std::fs::File::open(path)?, out, json)
-    }
 }
 
 fn update_cache(args: &[OsString]) -> io::Result<()> {

@@ -56,7 +56,7 @@ Forty serial API requests for the same saved subject produced a p50 of 218.79 â†
      --script http-headers 127.0.0.1
    ```
 
-3. Keep the saved captures fixed across runs. Supply one, six, or sixteen capture paths to `"$BIN" match-os "$@"`. Use captured Nmap XML containing one host and one OS fingerprint per file, or the equivalent fingerprint text. Compare the complete result JSON. Scan coverage, open sets, and inventory findings must agree after excluding runtime fields.
+3. Keep the saved captures fixed across runs. Supply one, six, or sixteen plain-text fingerprint paths to `"$BIN" match-os "$@"`. Compare the complete result JSON. Scan coverage, open sets, and inventory findings must agree after excluding runtime fields.
 4. Warm up each workload once and alternate the executable order between rounds. On macOS, collect wall time and process resource counters with `os.wait4` or `/usr/bin/time -lp`. Derive throughput from completed ports or subjects divided by median elapsed time. The p95 and p99 are nearest-rank observations from the recorded sample.
 5. To repeat CPU and allocation attribution, start a separate local `port serve` process and POST the same saved subject to `/v1/os/match`. Use `sample <pid> 3 1` during serial requests for CPU stacks. Start a fresh server with `MallocStackLogging=full MallocStackLoggingNoCompact=1`, submit three serial requests, and count lines starting with `ALLOC ` from `malloc_history <pid> -allEvents -noContent`. Keep allocation instrumentation out of timed runs. [Apple malloc history documentation](https://developer.apple.com/library/archive/documentation/Performance/Conceptual/ManagingMemory/Articles/FindingPatterns.html)
 
