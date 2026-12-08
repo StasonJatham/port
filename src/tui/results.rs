@@ -44,8 +44,17 @@ fn write_report(
     width: u16,
     theme: Theme,
 ) -> io::Result<()> {
-    let heading = format!("Scan for {}", display_safe(&report.target));
-    styled_lines(out, &heading, width, theme, Tone::Heading)?;
+    let prefix = "Scan for ";
+    let target = display_safe(&report.target);
+    let subject = Span::styled(target.as_str(), theme.style(Tone::Heading));
+    if prefix.len() + subject.width() <= usize::from(width) {
+        write_line(out, Line::from(vec![Span::raw(prefix), subject]))?;
+    } else {
+        for line in wrap(prefix.trim_end(), width) {
+            writeln!(out, "{line}")?;
+        }
+        styled_lines(out, &target, width, theme, Tone::Heading)?;
+    }
     let mut findings = report.visible_findings(text).peekable();
     if findings.peek().is_none() {
         styled_lines(out, "No findings to display", width, theme, Tone::Muted)?;

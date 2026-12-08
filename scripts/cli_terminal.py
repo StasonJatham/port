@@ -32,7 +32,9 @@ def terminal_run(binary, flags, *, resize=False, stop=None, reply=True, override
     master, slave = pty.openpty()
     dimensions(slave, 80, 24)
     attributes = terminal_attributes(slave)
-    env = {**os.environ, "TERM": "xterm-256color", "LC_ALL": "C", **(overrides or {})}
+    env = {**os.environ, "TERM": "xterm-256color", "LC_ALL": "C"}
+    env.pop("NO_COLOR", None)
+    env.update(overrides or {})
     command = subprocess.Popen(
         [binary, *flags], stdin=slave, stdout=slave, stderr=slave, env=env
     )
@@ -114,6 +116,7 @@ def verify(binary):
     short_scan = ["-p", "1", "127.0.0.1"]
     status, output, queries = terminal_run(binary, short_scan)
     assert status == 0 and queries == 0 and b"Completed" in output, output
+    assert b"Scan for \x1b[1m127.0.0.1\x1b[0m" in output, output
 
     status, output, _ = terminal_run(
         binary, [*short_scan, "--no-progress"], overrides={"NO_COLOR": "1"}
