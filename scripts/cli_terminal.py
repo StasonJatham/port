@@ -51,8 +51,7 @@ def terminal_run(binary, flags, *, resize=False, stop=None, reply=True, override
                         raise
                 count = output.count(CURSOR_QUERY)
                 if reply and count > queries:
-                    row = 2 if resized else 1
-                    os.write(master, f"\x1b[{row};1R".encode())
+                    os.write(master, b"\x1b[1;1R")
                 queries = count
                 visible = CSI.sub(b"", output)
                 if resize and not resized and b"Checking" in visible:
@@ -88,7 +87,8 @@ def verify(binary):
         assert status == 0 and queries >= 2, output
         assert b"Checking" in visible and b"Completed" in visible, visible
         assert b"open|filtered" in visible and b"Performance" in visible, visible
-        assert b"Scan | 127.0.0.1" in visible, visible
+        assert visible.count(b"Scan for 127.0.0.1") == 1, visible
+        assert b"Scan | 127.0.0.1" not in visible, visible
 
         for interrupt in (signal.SIGINT, signal.SIGTERM):
             status, output, queries = terminal_run(binary, scan, stop=interrupt)
@@ -98,6 +98,7 @@ def verify(binary):
         for options in (["--plain"], ["--no-progress"]):
             status, output, queries = terminal_run(binary, [*scan, *options])
             assert status == 0 and queries == 0 and b"Completed" in output, output
+            assert CSI.sub(b"", output).count(b"Scan for 127.0.0.1") == 1, output
             if options == ["--plain"]:
                 assert b"\x1b" not in output, output
         status, output, queries = terminal_run(binary, scan, overrides={"TERM": "dumb"})

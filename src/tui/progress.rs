@@ -273,10 +273,7 @@ fn render_scan(
         return Ok(());
     }
     let mut terminal = Inline::new()?;
-    terminal.insert(Line::styled(
-        format!("Scan {} {}", theme.symbol("·", "|"), display_safe(target)),
-        theme.style(Tone::Heading),
-    ))?;
+    let target = display_safe(target);
     let mut counts = Activity::default();
     let runtime = Handle::current();
     for index in 0.. {
@@ -306,7 +303,8 @@ fn render_scan(
                 let mut line = format!("{} {title}", theme.spinner(index));
                 if area.width >= 26 {
                     line.push_str(&format!(
-                        " {} {:.1}s",
+                        " {} {target} {} {:.1}s",
+                        theme.symbol("·", "|"),
                         theme.symbol("·", "|"),
                         started.elapsed().as_secs_f64()
                     ));
