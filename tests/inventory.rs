@@ -279,13 +279,15 @@ fn cli_text_displays_confirmed_states_and_can_show_uncertain_results() {
     assert!(text.contains(&format!("{open}/tcp")));
     assert!(text.contains(&format!("{closed}/tcp")) && text.contains("closed"));
     assert!(!text.contains(&format!("{udp}/udp")));
-    assert!(text.contains("3/3 ports completed, 1 open."));
+    assert!(text.contains("3/3 ports checked · 1 open · 1 closed · 1 uncertain"));
+    assert!(text.contains("Performance ·") && text.contains("ports/s discovery"));
 
     let reasons = scan(&["--reason"]);
     assert!(reasons.contains("open|filtered") && reasons.contains("no matching reply"));
     let open_only = scan(&["--open", "--reason"]);
     assert!(!open_only.contains(&format!("{closed}/tcp")));
     assert!(!open_only.contains(&format!("{udp}/udp")));
+    assert!(open_only.contains("1 open · 1 closed · 1 uncertain"));
     let json: Value = serde_json::from_str(&scan(&["--json"])).unwrap();
     assert_eq!(json["findings"].as_array().unwrap().len(), 3);
     assert_eq!(json["findings"][2]["state"], "open|filtered");

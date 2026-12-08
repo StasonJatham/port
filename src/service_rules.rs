@@ -284,6 +284,11 @@ impl Options {
     }
 
     pub fn update_catalogs_with_report() -> io::Result<(usize, usize, PathBuf)> {
+        let update = Self::update_catalogs_with_summary()?;
+        Ok((update.imported, update.unsupported, update.report_path()))
+    }
+
+    pub fn update_catalogs_with_summary() -> io::Result<catalog::CatalogUpdate> {
         let cache = Self::service_match_cache()
             .ok_or_else(|| invalid("could not find the Nmap catalog cache directory"))?;
         catalog::update(&cache)

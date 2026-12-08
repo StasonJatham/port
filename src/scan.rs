@@ -1,7 +1,11 @@
 use crate::diagnostics::{TcpFingerprints, tcp_fingerprint};
-use crate::metrics::{Outcomes, PortTiming, ScanMetrics, Traffic, UdpTiming, micros};
+use crate::metrics::{
+    Outcomes, PortTiming, ScanMetrics, Traffic, UdpTiming, micros, process_usage,
+};
 use crate::options::{DEFAULT_VERSION_INTENSITY, Options};
-use crate::report::{Confidence, Finding, PortState, Protocol, ScanReport, Service};
+use crate::report::{
+    Confidence, Finding, PortState, Protocol, ScanPerformance, ScanReport, Service,
+};
 use crate::service;
 use crate::service_rules::{RuleSet, catalog::Snapshot, ports, udp::Inventory as UdpInventory};
 use futures_util::{StreamExt, stream};
@@ -139,6 +143,27 @@ pub async fn run_with_closed(
     keep_closed: bool,
 ) {
     run_job(request, state, cancel, keep_closed, None, 1).await;
+}
+
+pub async fn run_with_performance(
+    request: ScanRequest,
+    state: Arc<Mutex<ScanReport>>,
+    cancel: CancellationToken,
+) -> ScanPerformance {
+    let metrics = Arc::new(ScanMetrics::summary_only());
+    let cpu_start = process_usage().cpu_us;
+    run_job(request, state, cancel, true, Some(metrics.clone()), 1).await;
+    let usage = process_usage();
+    let progress = metrics.progress();
+    ScanPerformance {
+        outcomes: progress.outcomes,
+        discovery_us: progress.discovery_us,
+        cpu_us: usage
+            .cpu_us
+            .zip(cpu_start)
+            .map(|(now, start)| now.saturating_sub(start)),
+        peak_rss_bytes: usage.peak_rss_bytes,
+    }
 }
 
 pub(crate) async fn run_job(
@@ -353,7 +378,10 @@ async fn discover(
     let attempted = AtomicUsize::new(progress.attempted);
     let ports = &request.options.udp;
     let options = &request.options;
-    let traffic = metrics.as_ref().map(|metrics| &metrics.traffic);
+    let traffic = metrics
+        .as_ref()
+        .filter(|metrics| !metrics.summary_only)
+        .map(|metrics| &metrics.traffic);
     let pacing = progress.pacing.take().map(tokio::sync::Mutex::new);
     let endpoints = (0..request.addresses.len() * ports.len()).map(|index| {
         SocketAddr::new(
@@ -673,6 +701,7 @@ async fn enrich(
     budget: usize,
     metrics: Option<&ScanMetrics>,
 ) -> Result<(), String> {
+    let metrics = metrics.filter(|metrics| !metrics.summary_only);
     let target = request.target.as_str();
     let open = {
         let report = state.lock().unwrap_or_else(|e| e.into_inner());

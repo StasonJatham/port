@@ -9,9 +9,17 @@ use std::time::{Duration, Instant};
 pub(crate) struct ScanMetrics {
     progress: Mutex<Progress>,
     pub traffic: Traffic,
+    pub summary_only: bool,
 }
 
 impl ScanMetrics {
+    pub fn summary_only() -> Self {
+        Self {
+            summary_only: true,
+            ..Self::default()
+        }
+    }
+
     pub fn progress(&self) -> MutexGuard<'_, Progress> {
         self.progress.lock().unwrap_or_else(PoisonError::into_inner)
     }

@@ -1,3 +1,4 @@
+use crate::metrics::Outcomes;
 use crate::request::ScanRequest;
 pub use crate::service_rules::nse::Output as NseHttpTitle;
 use serde::Serialize;
@@ -187,6 +188,13 @@ pub struct ScanReport {
     pub error: Option<ReportError>,
 }
 
+pub struct ScanPerformance {
+    pub(crate) outcomes: Outcomes,
+    pub(crate) discovery_us: Option<u64>,
+    pub(crate) cpu_us: Option<u64>,
+    pub(crate) peak_rss_bytes: Option<u64>,
+}
+
 impl ScanReport {
     pub fn new(request: &ScanRequest) -> Self {
         Self {
@@ -230,9 +238,19 @@ impl ScanReport {
 
     pub fn write_with_reasons(
         &self,
+        out: impl Write,
+        json: bool,
+        show_reasons: bool,
+    ) -> io::Result<()> {
+        self.write_with_performance(out, json, show_reasons, None)
+    }
+
+    pub fn write_with_performance(
+        &self,
         mut out: impl Write,
         json: bool,
         show_reasons: bool,
+        performance: Option<&ScanPerformance>,
     ) -> io::Result<()> {
         if json {
             serde_json::to_writer(&mut out, self)?;
@@ -337,69 +355,129 @@ impl ScanReport {
                 }
             }
         }
-        for diagnostic in &self.host_diagnostics {
-            if let Some(tcp) = &diagnostic.tcp_fingerprint {
-                write!(
-                    out,
-                    "TCP fingerprint for {}  {}/tcp, send MSS {}, timestamps {}",
-                    diagnostic.address, tcp.port, tcp.send_mss, tcp.timestamps
-                )?;
-                if let Some(sack) = tcp.sack {
-                    write!(out, ", SACK {sack}")?;
-                }
-                if let Some(scale) = tcp.window_scale {
-                    write!(out, ", window scale {scale}")?;
-                }
-                writeln!(out)?;
+        self.write_footer(&mut out, show_reasons, performance)
+    }
+
+    fn write_footer(
+        &self,
+        out: &mut impl Write,
+        show_reasons: bool,
+        performance: Option<&ScanPerformance>,
+    ) -> io::Result<()> {
+        let open = performance.map_or_else(
+            || {
+                self.findings
+                    .iter()
+                    .filter(|row| row.state == PortState::Open)
+                    .count()
+            },
+            |stats| stats.outcomes.open,
+        );
+        write!(
+            out,
+            "\n{:?} · {} · {}/{} ports checked · {open} open",
+            self.status,
+            compact_duration(Duration::from_millis(self.elapsed_ms)),
+            self.coverage.completed,
+            self.coverage.total,
+        )?;
+        if let Some(stats) = performance {
+            write!(out, " · {} closed", stats.outcomes.closed)?;
+            if stats.outcomes.uncertain > 0 {
+                write!(out, " · {} uncertain", stats.outcomes.uncertain)?;
             }
+        }
+        writeln!(out)?;
+        if let Some(stats) = performance {
+            let mut measures = Vec::new();
+            if let Some(discovery_us) = stats.discovery_us {
+                let rate =
+                    self.coverage.completed as f64 * 1_000_000.0 / discovery_us.max(1) as f64;
+                measures.push(format!("{rate:.1} ports/s discovery"));
+            }
+            if let Some(cpu_us) = stats.cpu_us {
+                measures.push(format!(
+                    "CPU {}",
+                    compact_duration(Duration::from_micros(cpu_us))
+                ));
+            }
+            if let Some(bytes) = stats.peak_rss_bytes {
+                measures.push(format!(
+                    "Peak RSS {:.1} MiB",
+                    bytes as f64 / (1024.0 * 1024.0)
+                ));
+            }
+            if !measures.is_empty() {
+                writeln!(out, "Performance · {}", measures.join(" · "))?;
+            }
+        }
+        if let Some(error) = &self.error {
+            writeln!(out, "  {}", display_safe(&error.message))?;
+        }
+
+        for diagnostic in &self.host_diagnostics {
+            if diagnostic.os.is_none()
+                && diagnostic.nmap_os_reference.is_none()
+                && diagnostic.tcp_fingerprint.is_none()
+                && diagnostic.route.is_none()
+            {
+                continue;
+            }
+            writeln!(out, "\nHost {}", diagnostic.address)?;
             if let Some(os) = &diagnostic.os {
+                let mut evidence = os.evidence.split(". ");
                 writeln!(
                     out,
-                    "OS for {}  {} ({})",
-                    diagnostic.address,
+                    "  OS hint          {} · {}",
                     display_safe(&os.family),
-                    display_safe(&os.evidence),
+                    display_safe(evidence.next().unwrap_or_default()),
                 )?;
+                if show_reasons {
+                    for observation in evidence {
+                        writeln!(out, "    {}", display_safe(observation))?;
+                    }
+                }
             }
             if let Some(reference) = &diagnostic.nmap_os_reference {
                 writeln!(
                     out,
-                    "Nmap OS reference  {}",
+                    "  Nmap reference   {}",
                     display_safe(&reference.family)
                 )?;
             }
+            if let Some(tcp) = &diagnostic.tcp_fingerprint {
+                write!(
+                    out,
+                    "  TCP fingerprint  {}/tcp · send MSS {} · timestamps {}",
+                    tcp.port,
+                    tcp.send_mss,
+                    on_off(tcp.timestamps)
+                )?;
+                if let Some(sack) = tcp.sack {
+                    write!(out, " · SACK {}", on_off(sack))?;
+                }
+                if let Some(scale) = tcp.window_scale {
+                    write!(out, " · scale {scale}")?;
+                }
+                writeln!(out)?;
+            }
             if let Some(route) = &diagnostic.route {
-                writeln!(out, "Trace to {}", diagnostic.address)?;
+                writeln!(out, "  Route")?;
                 for hop in &route.hops {
                     if let Some(address) = hop.address {
-                        write!(out, "  {:>2}  {address}", hop.number)?;
+                        write!(out, "    {:>2}  {address}", hop.number)?;
                         if let Some(rtt) = hop.rtt_ms {
                             write!(out, "  {rtt:.3} ms")?;
                         }
                         writeln!(out)?;
                     } else {
-                        writeln!(out, "  {:>2}  *", hop.number)?;
+                        writeln!(out, "    {:>2}  *", hop.number)?;
                     }
                 }
                 if let Some(notice) = &route.notice {
-                    writeln!(out, "  {}", display_safe(notice))?;
+                    writeln!(out, "    {}", display_safe(notice))?;
                 }
             }
-        }
-        writeln!(
-            out,
-            "{:?} in {} ms. {}/{} ports completed, {} open.",
-            self.status,
-            self.elapsed_ms,
-            self.coverage.completed,
-            self.coverage.total,
-            self.findings
-                .iter()
-                .filter(|row| row.state == PortState::Open)
-                .count(),
-        )?;
-        if let Some(error) = &self.error {
-            writeln!(out, "{}", display_safe(&error.message))?;
         }
         Ok(())
     }
@@ -414,18 +492,42 @@ impl ScanReport {
         json: bool,
         show_reasons: bool,
     ) -> io::Result<()> {
+        self.write_file_with_performance(path, json, show_reasons, None)
+    }
+
+    pub fn write_file_with_performance(
+        &self,
+        path: &Path,
+        json: bool,
+        show_reasons: bool,
+        performance: Option<&ScanPerformance>,
+    ) -> io::Result<()> {
         let parent = path
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
             .unwrap_or_else(|| Path::new("."));
         let mut temp = tempfile::NamedTempFile::new_in(parent)?;
         let mut out = io::BufWriter::new(temp.as_file_mut());
-        self.write_with_reasons(&mut out, json, show_reasons)?;
+        self.write_with_performance(&mut out, json, show_reasons, performance)?;
         out.flush()?;
         drop(out);
         temp.persist(path)?;
         Ok(())
     }
+}
+
+fn compact_duration(duration: Duration) -> String {
+    if duration.as_secs() > 0 {
+        format!("{}.{:03} s", duration.as_secs(), duration.subsec_millis())
+    } else if duration.as_millis() > 0 {
+        format!("{} ms", duration.as_millis())
+    } else {
+        format!("{} µs", duration.as_micros())
+    }
+}
+
+fn on_off(enabled: bool) -> &'static str {
+    if enabled { "on" } else { "off" }
 }
 
 pub(crate) fn display_safe(value: &str) -> String {
@@ -435,4 +537,71 @@ pub(crate) fn display_safe(value: &str) -> String {
             !ch.is_control() && !matches!(ch, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn text_footer_groups_performance_and_host_evidence() {
+        let address = IpAddr::from([127, 0, 0, 1]);
+        let mut report = ScanReport::new(&ScanRequest {
+            target: address.to_string(),
+            addresses: vec![address],
+            options: crate::options::Options::parse(&[]).unwrap(),
+        });
+        report.finish(Ok(()), false, Duration::from_millis(4824));
+        report.coverage = Coverage {
+            total: 34,
+            attempted: 34,
+            completed: 34,
+        };
+        let evidence = "OS metadata from Nmap service fingerprints. 22/tcp reported Linux";
+        report.host_diagnostics.push(HostDiagnostic {
+            address,
+            os: Some(OsHint {
+                family: "Linux".into(),
+                evidence: evidence.into(),
+            }),
+            nmap_os_reference: None,
+            tcp_fingerprint: Some(TcpFingerprint {
+                port: 22,
+                send_mss: 1440,
+                timestamps: true,
+                sack: Some(true),
+                window_scale: Some(9),
+            }),
+            route: None,
+        });
+        let performance = ScanPerformance {
+            outcomes: Outcomes {
+                open: 2,
+                closed: 32,
+                uncertain: 0,
+            },
+            discovery_us: Some(4_000_000),
+            cpu_us: Some(127_000),
+            peak_rss_bytes: Some(6 * 1024 * 1024),
+        };
+        let render = |json, reasons| {
+            let mut output = Vec::new();
+            report
+                .write_with_performance(&mut output, json, reasons, Some(&performance))
+                .unwrap();
+            String::from_utf8(output).unwrap()
+        };
+        let text = render(false, false);
+        assert!(text.contains(concat!(
+            "\nCompleted · 4.824 s · 34/34 ports checked · 2 open · 32 closed\n",
+            "Performance · 8.5 ports/s discovery · CPU 127 ms · Peak RSS 6.0 MiB\n",
+            "\nHost 127.0.0.1\n",
+            "  OS hint          Linux · OS metadata from Nmap service fingerprints\n",
+            "  TCP fingerprint  22/tcp · send MSS 1440 · timestamps on · SACK on · scale 9\n"
+        )));
+        assert!(render(false, true).contains("\n    22/tcp reported Linux\n"));
+        let json: serde_json::Value = serde_json::from_str(&render(true, false)).unwrap();
+        assert_eq!(json["host_diagnostics"][0]["os"]["evidence"], evidence);
+        assert!(json.get("performance").is_none());
+    }
 }

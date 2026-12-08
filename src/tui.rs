@@ -3,6 +3,7 @@ use crate::report::{
     Confidence, Coverage, Finding, PortState, Protocol, ScanReport, Status, display_safe,
 };
 use crossterm::cursor::{MoveTo, Show};
+use crossterm::style::{Print, PrintStyledContent, Stylize};
 use crossterm::terminal::{Clear, ClearType, EnterAlternateScreen, LeaveAlternateScreen, size};
 use ratatui::backend::CrosstermBackend;
 use ratatui::layout::{Constraint, Layout, Rect};
@@ -11,8 +12,10 @@ use ratatui::text::{Line, Span, Text};
 use ratatui::widgets::{Block, BorderType, Cell, LineGauge, Paragraph, Row, Table};
 use ratatui::{Frame, Terminal};
 use std::collections::VecDeque;
-use std::io::{self, BufWriter};
+use std::fmt;
+use std::io::{self, BufWriter, IsTerminal, Write};
 use std::net::IpAddr;
+use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 use tokio::runtime::Handle;
@@ -21,6 +24,7 @@ use tokio_util::sync::CancellationToken;
 const LOGO: &str = include_str!("../assets/port-banner.txt");
 const START_DELAY: Duration = Duration::from_millis(100);
 const FRAME_INTERVAL: Duration = Duration::from_millis(125);
+const SPINNER: [char; 8] = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧'];
 const MAX_ROWS: usize = 14;
 
 pub fn banner(live: bool) {
@@ -29,6 +33,59 @@ pub fn banner(live: bool) {
     } else {
         eprintln!("port");
     }
+}
+
+pub fn with_update_spinner<T>(update: impl FnOnce() -> T) -> T {
+    let mut output = io::stderr();
+    if !terminal_updates(&output) || !size().is_ok_and(|(width, _)| width >= 21) {
+        return update();
+    }
+    let color = std::env::var_os("NO_COLOR").is_none();
+    std::thread::scope(|scope| {
+        let (stop, finished) = mpsc::channel::<()>();
+        scope.spawn(move || {
+            if finished.recv_timeout(START_DELAY) != Err(RecvTimeoutError::Timeout) {
+                return;
+            }
+            for frame in SPINNER.into_iter().cycle() {
+                let frame = if color { frame.cyan() } else { frame.stylize() };
+                if crossterm::execute!(
+                    output,
+                    Print('\r'),
+                    PrintStyledContent(frame),
+                    Print(" Updating catalogs…")
+                )
+                .is_err()
+                    || finished.recv_timeout(FRAME_INTERVAL) != Err(RecvTimeoutError::Timeout)
+                {
+                    break;
+                }
+            }
+            let _ = crossterm::execute!(output, Print('\r'), Clear(ClearType::UntilNewLine));
+        });
+        let result = update();
+        drop(stop);
+        result
+    })
+}
+
+pub fn update_complete(message: fmt::Arguments<'_>) -> io::Result<()> {
+    let stdout = io::stdout();
+    let mut output = stdout.lock();
+    if terminal_updates(&stdout) {
+        let check = if std::env::var_os("NO_COLOR").is_none() {
+            '✓'.green().bold()
+        } else {
+            '✓'.stylize()
+        };
+        crossterm::queue!(output, PrintStyledContent(check), Print(' '))?;
+    }
+    writeln!(output, "{message}")
+}
+
+fn terminal_updates(output: &impl IsTerminal) -> bool {
+    output.is_terminal()
+        && std::env::var_os("TERM").as_deref() != Some(std::ffi::OsStr::new("dumb"))
 }
 
 #[derive(Clone, Copy, Default)]
@@ -101,7 +158,6 @@ fn render(
         MoveTo(0, 0)
     )?;
     let mut terminal = Terminal::new(CrosstermBackend::new(BufWriter::new(io::stderr())))?;
-    let spinner = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧'];
     let mut ticks = 0;
     loop {
         let frame_start = Instant::now();
@@ -111,7 +167,7 @@ fn render(
                 &view,
                 scope,
                 started.elapsed(),
-                spinner[ticks % spinner.len()],
+                SPINNER[ticks % SPINNER.len()],
                 monochrome,
             )
         })?;

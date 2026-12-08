@@ -133,7 +133,11 @@ impl Inventory {
                         ports[index % ports.len()],
                     ),
                     retries_left: self.request.options.max_retries,
-                    started: progress.metrics.is_some().then(Instant::now),
+                    started: progress
+                        .metrics
+                        .as_ref()
+                        .is_some_and(|metrics| !metrics.summary_only)
+                        .then(Instant::now),
                     attempts: 1,
                 }
             };

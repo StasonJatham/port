@@ -1,3 +1,4 @@
+pub use crate::service_rules::catalog::CatalogUpdate;
 use crate::service_rules::{
     HttpTransport, catalog,
     nse::{Kind, Script},

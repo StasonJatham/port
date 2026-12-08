@@ -12,7 +12,7 @@ const HELP: &str = "port — TCP and UDP service inventory
 Usage:
   port [options] <host>
   port serve [--bind <loopback:port>] [--allow <ip> ...]
-  port update
+  port update [--verbose]
   port match-os <fingerprint|-> [fingerprint|-> ...]
 
 Scan options:
@@ -150,20 +150,38 @@ fn write_json(value: &impl serde::Serialize) -> io::Result<()> {
 }
 
 fn update_cache(args: &[OsString]) -> io::Result<()> {
-    const USAGE: &str = "Usage: port update";
-    match args {
+    const USAGE: &str = "Usage: port update [--verbose]";
+    let verbose = match args {
         [help] if matches!(help.to_str(), Some("-h" | "--help")) => {
-            println!("{USAGE}");
+            println!("{USAGE}\n\n  --verbose  Show the coverage report path");
             return Ok(());
         }
-        [] => {}
+        [flag] if flag == "--verbose" => true,
+        [] => false,
         _ => return Err(invalid(USAGE)),
+    };
+    let update = tui::with_update_spinner(options::Options::update_catalogs_with_summary)?;
+    let status = if update.files_changed == 0 {
+        "Catalog up to date"
+    } else {
+        "Catalog updated"
+    };
+    let unsupported = if update.unsupported > 0 {
+        format!(" ({} unsupported)", update.unsupported)
+    } else {
+        String::new()
+    };
+    tui::update_complete(format_args!(
+        "{status} · {} fingerprints{unsupported} · {}/{} files changed",
+        update.imported, update.files_changed, update.files_total
+    ))?;
+    if verbose {
+        writeln!(
+            io::stdout().lock(),
+            "Coverage report saved to {}",
+            update.report_path().display()
+        )?;
     }
-    let (imported, unsupported, report) = options::Options::update_catalogs_with_report()?;
-    println!(
-        "Updated service probes, port frequencies, OS reference data, and the reviewed NSE scripts. Imported {imported} passive fingerprints ({unsupported} unsupported)."
-    );
-    println!("Catalog coverage report saved to {}", report.display());
     Ok(())
 }
 
@@ -239,7 +257,12 @@ async fn scan_command(args: &[OsString]) -> io::Result<ExitCode> {
         ));
         (done.drop_guard(), task)
     });
-    scan::run(request, state.clone(), cancel.clone()).await;
+    let performance = if !stdout_is_json || command.text_file.is_some() {
+        Some(scan::run_with_performance(request, state.clone(), cancel).await)
+    } else {
+        scan::run(request, state.clone(), cancel).await;
+        None
+    };
     if let Some((done, task)) = display {
         drop(done);
         let _ = task.await;
@@ -249,11 +272,21 @@ async fn scan_command(args: &[OsString]) -> io::Result<ExitCode> {
     let report = state.lock().unwrap_or_else(|e| e.into_inner());
     for (path, json) in [(command.text_file, false), (command.json_file, true)] {
         if let Some(path) = path.filter(|p| p.as_os_str() != "-") {
-            report.write_file_with_reasons(&path, json, command.show_reasons)?;
+            report.write_file_with_performance(
+                &path,
+                json,
+                command.show_reasons,
+                performance.as_ref(),
+            )?;
         }
     }
     let mut stdout = io::BufWriter::new(io::stdout().lock());
-    report.write_with_reasons(&mut stdout, stdout_is_json, command.show_reasons)?;
+    report.write_with_performance(
+        &mut stdout,
+        stdout_is_json,
+        command.show_reasons,
+        performance.as_ref(),
+    )?;
     std::io::Write::flush(&mut stdout)?;
     Ok(match report.status {
         Status::Completed => ExitCode::SUCCESS,

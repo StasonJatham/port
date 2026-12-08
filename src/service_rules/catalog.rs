@@ -29,6 +29,20 @@ const OS_DB: &str = "nmap-os-db";
 const PROJECTION: &str = "service-matches";
 const MAX_REPORT_BYTES: usize = 512 * 1024;
 
+pub struct CatalogUpdate {
+    directory: PathBuf,
+    pub imported: usize,
+    pub unsupported: usize,
+    pub files_changed: usize,
+    pub files_total: usize,
+}
+
+impl CatalogUpdate {
+    pub fn report_path(&self) -> PathBuf {
+        self.directory.join(REPORT)
+    }
+}
+
 #[derive(Clone, Debug)]
 pub(crate) struct Snapshot {
     directory: PathBuf,
@@ -148,17 +162,11 @@ pub(crate) fn snapshot_directory(path: &Path) -> io::Result<Option<Snapshot>> {
     }
 }
 
-pub(super) fn update(path: &Path) -> io::Result<(usize, usize, PathBuf)> {
+pub(super) fn update(path: &Path) -> io::Result<CatalogUpdate> {
     let pointer = cache_directory(path).join(POINTER);
     let lock = refresh_lock(&pointer)?;
     mark_attempt(&lock)?;
-    let snapshot = download_snapshot(&pointer, UPDATE_TIMEOUT)?;
-    let coverage = read_coverage(&snapshot)?;
-    Ok((
-        coverage.passive_imported,
-        coverage.passive_unsupported,
-        snapshot.join(REPORT),
-    ))
+    download_snapshot(&pointer, UPDATE_TIMEOUT)
 }
 
 pub(super) fn report_path(path: &Path) -> io::Result<PathBuf> {
@@ -304,7 +312,7 @@ fn read_coverage(snapshot: &Path) -> io::Result<Coverage> {
     serde_json::from_str(&source).map_err(io::Error::other)
 }
 
-fn download_snapshot(pointer: &Path, timeout: Duration) -> io::Result<PathBuf> {
+fn download_snapshot(pointer: &Path, timeout: Duration) -> io::Result<CatalogUpdate> {
     let revision: UpstreamCommit =
         serde_json::from_str(&import::download(REVISION_URL, 128 * 1024, timeout)?)
             .map_err(io::Error::other)?;
@@ -342,7 +350,7 @@ fn publish(
     probes: &str,
     os: &str,
     scripts: &[nse::Script],
-) -> io::Result<PathBuf> {
+) -> io::Result<CatalogUpdate> {
     ports::validate_snapshot(services)?;
     os::validate_snapshot(os)?;
     let (runtime, (passive_imported, passive_unsupported)) = import::compile(probes, false)?;
@@ -384,7 +392,33 @@ fn publish(
     });
     let runtime_sha256 = sha256(&runtime.source);
     let _publication = refresh_lock(&pointer.with_file_name(PUBLICATION_LOCK))?;
-    if let Ok(previous) = current(pointer)
+    let active = current(pointer).ok();
+    let previous = active
+        .clone()
+        .or_else(|| current(&pointer.with_file_name(LEGACY_POINTER)).ok());
+    let files_total = sources.clone().count();
+    let files_changed = sources
+        .clone()
+        .filter(|&(name, data)| {
+            previous.as_ref().is_none_or(|directory| {
+                !read_source(
+                    &directory.join(name),
+                    data.len(),
+                    "invalid cached catalog data",
+                )
+                .is_ok_and(|contents| contents == data)
+            })
+        })
+        .count();
+    let outcome = |directory| CatalogUpdate {
+        directory,
+        imported: passive_imported,
+        unsupported: passive_unsupported,
+        files_changed,
+        files_total,
+    };
+    if files_changed == 0
+        && let Some(previous) = active
         && let Ok(old) = read_coverage(&previous)
         && previous.file_name().and_then(|name| name.to_str()) == Some(old.generation.as_str())
         && old.upstream_revision == revision
@@ -392,6 +426,8 @@ fn publish(
         && old.reviewed_script == reviewed_script
         && old.reviewed_scripts == reviewed_scripts
         && old.runtime_projection_sha256 == runtime_sha256
+        && old.passive_imported == passive_imported
+        && old.passive_unsupported == passive_unsupported
         && old.service_table_runtime_omissions == service_table_runtime_omissions
         && old.os_fingerprint_coverage == os_fingerprint_coverage
         && let Ok(existing) = read_source(
@@ -400,18 +436,10 @@ fn publish(
             "invalid cached service projection",
         )
         && existing == runtime.source
-        && sources.clone().all(|(name, data)| {
-            read_source(
-                &previous.join(name),
-                data.len(),
-                "invalid cached catalog data",
-            )
-            .is_ok_and(|contents| contents == data)
-        })
     {
         persist_rules(pointer, &old.generation)?;
         cleanup_obsolete(&previous);
-        return Ok(previous);
+        return Ok(outcome(previous));
     }
 
     let staging = tempfile::Builder::new()
@@ -450,7 +478,7 @@ fn publish(
     persist_rules(pointer, generation)?;
     let snapshot = staging.keep();
     cleanup_obsolete(&snapshot);
-    Ok(snapshot)
+    Ok(outcome(snapshot))
 }
 
 fn sha256(source: &str) -> String {
@@ -628,8 +656,18 @@ mod tests {
         let os = "MatchPoints\nFingerprint Fixture\nClass Vendor | FixtureOS | 1 | server\n";
         let scripts = scripts();
         let first = publish(&pointer, "fixture", services, probes, os, &scripts).unwrap();
+        assert_eq!(
+            (first.files_changed, first.files_total, first.imported),
+            (5, 5, 1)
+        );
         let unchanged = publish(&pointer, "fixture", services, probes, os, &scripts).unwrap();
-        assert_eq!(first, unchanged);
+        assert_eq!(unchanged.directory, first.directory);
+        assert_eq!(unchanged.files_changed, 0);
+        persist_rules(&first.directory.join(SERVICES), "corrupted").unwrap();
+        let repaired = publish(&pointer, "fixture", services, probes, os, &scripts).unwrap();
+        assert_eq!(repaired.files_changed, 1);
+        assert_ne!(repaired.directory, first.directory);
+        let first = repaired.directory;
         fs::rename(&first, &legacy).unwrap();
         fs::remove_file(&pointer).unwrap();
         fs::remove_file(legacy.join(LEASE)).unwrap();
@@ -658,6 +696,8 @@ mod tests {
                 .is_none()
         );
         let upgraded = publish(&pointer, "fixture", services, probes, os, &scripts).unwrap();
+        assert_eq!(upgraded.files_changed, 2);
+        let upgraded = upgraded.directory;
         assert!(publish(&pointer, "invalid", services, probes, "broken", &scripts).is_err());
         assert_eq!(current(&pointer).unwrap(), upgraded);
         assert_eq!(current(&legacy_pointer).unwrap(), legacy);
@@ -717,7 +757,8 @@ mod tests {
             "MatchPoints\nFingerprint Fixture\nClass Vendor | OldOS | 1 | server\n",
             &scripts,
         )
-        .unwrap();
+        .unwrap()
+        .directory;
         let mut options = Options::parse(&["-O".into(), "-p".into(), "example".into()]).unwrap();
         options.pin_catalog(|| Some(cache.clone())).await.unwrap();
         let saved_os = cached_directory(&cache).unwrap().unwrap();
@@ -731,6 +772,7 @@ mod tests {
                 &scripts,
             )
             .unwrap()
+            .directory
         };
         let new = publish_next();
         assert_eq!(current(&pointer).unwrap(), new);
