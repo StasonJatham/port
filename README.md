@@ -24,7 +24,7 @@ port_installer=$(curl -fsSL https://raw.githubusercontent.com/StasonJatham/port/
 & ([scriptblock]::Create((irm https://raw.githubusercontent.com/StasonJatham/port/main/scripts/install.ps1)))
 ```
 
-`port` is available immediately in the same shell and in new terminals. Use the same installer to upgrade. [GitHub releases](https://github.com/StasonJatham/port/releases)
+`port` is available immediately in the same shell and in new terminals. Run `port update` to upgrade Port and refresh its catalogs. [GitHub releases](https://github.com/StasonJatham/port/releases)
 
 ## Usage
 

@@ -11,6 +11,8 @@ use std::process::ExitCode;
 use std::sync::{Arc, Mutex};
 use tokio_util::sync::CancellationToken;
 
+mod update;
+
 fn main() -> ExitCode {
     let args = std::env::args_os().skip(1).collect::<Vec<_>>();
     match command(&args) {
@@ -27,7 +29,7 @@ fn command(args: &[OsString]) -> io::Result<ExitCode> {
     match args.first().map(|arg| arg_text(arg)).transpose()? {
         None | Some("-h" | "--help") => tui::show_help(tui::Help::Scan)?,
         Some("-V" | "--version") => println!("port {}", env!("CARGO_PKG_VERSION")),
-        Some("-update" | "update") => update_cache(&args[1..])?,
+        Some("-update" | "update") => update_command(&args[1..])?,
         Some("serve") => {
             if matches!(
                 args.get(1).and_then(|arg| arg.to_str()),
@@ -57,7 +59,7 @@ fn runtime() -> io::Result<tokio::runtime::Runtime> {
         .build()
 }
 
-fn update_cache(args: &[OsString]) -> io::Result<()> {
+fn update_command(args: &[OsString]) -> io::Result<()> {
     let verbose = match args {
         [help] if matches!(help.to_str(), Some("-h" | "--help")) => {
             return tui::show_help(tui::Help::Update);
@@ -66,7 +68,29 @@ fn update_cache(args: &[OsString]) -> io::Result<()> {
         [] => false,
         _ => return Err(invalid(format!("Usage: {}", tui::Help::Update.usage()))),
     };
-    let update = tui::with_update_spinner(options::Options::update_catalogs_with_summary)?;
+    let (binary, catalog) = tui::with_update_spinner(|| {
+        let catalog = options::Options::update_catalogs_with_summary();
+        (update::executable(), catalog)
+    });
+    let binary = binary
+        .map_err(|error| io::Error::other(format!("executable update failed: {error}")))
+        .and_then(|version| match version {
+            Some(version) => tui::update_complete(format_args!("Port updated to v{version}")),
+            None => tui::update_complete(format_args!(
+                "Port up to date · v{}",
+                env!("CARGO_PKG_VERSION")
+            )),
+        });
+    let catalog = catalog
+        .map_err(|error| io::Error::other(format!("catalog update failed: {error}")))
+        .and_then(|update| show_catalog_update(update, verbose));
+    match (binary, catalog) {
+        (Err(binary), Err(catalog)) => Err(io::Error::other(format!("{binary}. {catalog}"))),
+        (binary, catalog) => binary.and(catalog),
+    }
+}
+
+fn show_catalog_update(update: options::CatalogUpdate, verbose: bool) -> io::Result<()> {
     let status = if update.files_changed == 0 {
         "Catalog up to date"
     } else {

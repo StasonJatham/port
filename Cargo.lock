@@ -843,6 +843,7 @@ dependencies = [
  "ring",
  "rlimit",
  "rustls",
+ "semver",
  "serde",
  "serde_json",
  "tempfile",

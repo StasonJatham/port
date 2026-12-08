@@ -52,3 +52,13 @@ jobs:
           printf '%s  gitleaks.tar.gz\n' 551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb | sha256sum -c -
           tar -xzf gitleaks.tar.gz gitleaks
           ./gitleaks git --log-opts=--all --redact=100 "$GITHUB_WORKSPACE"
+
+  windows-update:
+    runs-on: windows-2025
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Test replacement of a running Windows executable
+        run: cargo test --locked --bin port update::tests

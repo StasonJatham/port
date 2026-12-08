@@ -56,7 +56,7 @@ pub fn with_update_spinner<T>(update: impl FnOnce() -> T) -> T {
                     output,
                     Print('\r'),
                     PrintStyledContent(frame),
-                    Print(" Updating catalogs…")
+                    Print(" Updating Port…")
                 )
                 .is_err()
                     || finished.recv_timeout(FRAME_INTERVAL) != Err(RecvTimeoutError::Timeout)

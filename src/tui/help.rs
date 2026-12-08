@@ -13,7 +13,7 @@ const SCAN_SECTIONS: &[Section] = &[
         &[
             ("port [options] <host>", "Scan a host"),
             ("port serve", "Start the local REST API"),
-            ("port update", "Refresh catalog data"),
+            ("port update", "Update Port and its catalogs"),
         ],
     ),
     (

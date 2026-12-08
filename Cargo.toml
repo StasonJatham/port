@@ -23,6 +23,7 @@ regex-automata = { version = "0.4", default-features = false, features = ["synta
 regex-syntax = { version = "0.8", default-features = false, features = ["std"] }
 ring = "0.17"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+semver = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tempfile = "3"
