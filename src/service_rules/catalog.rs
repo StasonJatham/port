@@ -385,8 +385,8 @@ fn publish(
             .get("Fingerprint")
             .copied()
             .unwrap_or_default(),
-        offline_ipv4: "Scores saved IPv4 subject fingerprints using upstream MatchPoints".into(),
-        offline_ipv6: "Unsupported: Nmap uses a separate IPv6 model".into(),
+        offline_ipv4: "The archived IPv4 catalog includes upstream MatchPoints".into(),
+        offline_ipv6: "The upstream catalog contains IPv4 references".into(),
         live: "Remote OS hints use observed service evidence; no live stack fingerprint scoring"
             .into(),
     });

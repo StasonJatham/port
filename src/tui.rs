@@ -21,6 +21,9 @@ use std::time::{Duration, Instant};
 use tokio::runtime::Handle;
 use tokio_util::sync::CancellationToken;
 
+mod help;
+pub use help::{Help, show_help};
+
 const LOGO: &str = include_str!("../assets/port-banner.txt");
 const START_DELAY: Duration = Duration::from_millis(100);
 const FRAME_INTERVAL: Duration = Duration::from_millis(125);

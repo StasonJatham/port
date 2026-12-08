@@ -127,38 +127,6 @@ paths:
           $ref: '#/components/responses/UnknownScan'
         '503':
           $ref: '#/components/responses/ShuttingDown'
-  /v1/os/match:
-    post:
-      operationId: matchSavedOs
-      summary: Score a saved Nmap OS fingerprint
-      description: Compares one saved IPv4 subject with the installed upstream weights. Ambiguous, insufficient, and IPv6 subjects return unknown.
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema:
-              type: object
-              required: [fingerprint]
-              additionalProperties: false
-              properties:
-                fingerprint: {type: string, description: One saved OS fingerprint in plain text.}
-      responses:
-        '200':
-          description: The same result model as port match-os.
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/OsMatch'
-        '400':
-          description: Invalid JSON or OS subject.
-        '403':
-          $ref: '#/components/responses/RestrictedOrigin'
-        '409':
-          description: Another offline fingerprint match is active.
-        '413':
-          description: Request body exceeds 16 KiB.
-        '503':
-          description: Matching data is unavailable or the API is shutting down.
 components:
   responses:
     RestrictedOrigin:
@@ -180,34 +148,6 @@ components:
           schema:
             $ref: '#/components/schemas/Error'
   schemas:
-    OsScore:
-      type: object
-      required: [matched_points, compared_points, observed_points, compared_groups]
-      properties:
-        matched_points: {type: integer, minimum: 0}
-        compared_points: {type: integer, minimum: 0}
-        observed_points: {type: integer, minimum: 0}
-        compared_groups: {type: integer, minimum: 0}
-    OsMatch:
-      type: object
-      required: [family, evidence]
-      properties:
-        family: {type: string}
-        evidence: {type: string}
-        reference: {type: string}
-        score:
-          $ref: '#/components/schemas/OsScore'
-        candidates:
-          type: array
-          maxItems: 5
-          items:
-            type: object
-            required: [family, reference, score]
-            properties:
-              family: {type: string}
-              reference: {type: string}
-              score:
-                $ref: '#/components/schemas/OsScore'
     ScanRequest:
       type: object
       additionalProperties: false
@@ -355,16 +295,6 @@ components:
             device_types:
               type: array
               items: {type: string}
-        tcp_fingerprint:
-          type: object
-          description: Kernel-reported TCP characteristics from one successful connection to the address.
-          required: [port, send_mss, timestamps]
-          properties:
-            port: {type: integer, minimum: 1, maximum: 65535}
-            send_mss: {type: integer, minimum: 1, description: Effective send maximum segment size in bytes.}
-            timestamps: {type: boolean}
-            sack: {type: boolean, description: Negotiated selective acknowledgment when the kernel reports it.}
-            window_scale: {type: integer, minimum: 0, maximum: 14, description: Negotiated peer window scale when available.}
         route:
           type: object
           required: [hops]

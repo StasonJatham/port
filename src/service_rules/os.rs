@@ -4,17 +4,13 @@ use super::{
 };
 use crate::options::Options;
 use crate::report::NmapOsReference;
-use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-mod fingerprint;
-
 const DATABASE_URL: &str = "https://raw.githubusercontent.com/nmap/nmap/master/nmap-os-db";
 const MAX_DATABASE_BYTES: usize = 8 * 1024 * 1024;
-const IPV6_UNSUPPORTED: &str = "IPv6 fingerprints require Nmap's separate IPv6 model";
 
 #[derive(Debug, Eq, PartialEq)]
 pub(crate) struct OsCatalog {
@@ -35,81 +31,6 @@ impl OsCatalog {
                 .as_deref()?,
         )
     }
-}
-
-impl Options {
-    pub const MAX_OS_MATCH_SUBJECTS: usize = 16;
-    pub const MAX_OS_SUBJECT_BYTES: usize = 64 * 1024;
-
-    pub fn match_os_fingerprint(input: &str) -> io::Result<impl serde::Serialize> {
-        Ok(match_os_inputs(&[input])?.remove(0))
-    }
-
-    pub fn match_os_fingerprints(inputs: &[impl AsRef<str>]) -> io::Result<impl serde::Serialize> {
-        match_os_inputs(inputs)
-    }
-}
-
-fn match_os_inputs(inputs: &[impl AsRef<str>]) -> io::Result<Vec<fingerprint::OsMatch>> {
-    if !(1..=Options::MAX_OS_MATCH_SUBJECTS).contains(&inputs.len()) {
-        return Err(invalid(format!(
-            "expected 1 to {} OS subject fingerprints",
-            Options::MAX_OS_MATCH_SUBJECTS
-        )));
-    }
-    let text = inputs
-        .iter()
-        .map(|input| subject_text(input.as_ref()))
-        .collect::<io::Result<Vec<_>>>()?;
-    let subjects = text
-        .iter()
-        .map(|input| fingerprint::Subject::parse(input))
-        .collect::<io::Result<Vec<_>>>()?;
-    if subjects.iter().all(|subject| subject.ipv6) {
-        return Ok(subjects
-            .iter()
-            .map(|_| fingerprint::OsMatch::unknown(IPV6_UNSUPPORTED))
-            .collect());
-    }
-    let database_error = |error: io::Error| match error.kind() {
-        io::ErrorKind::InvalidInput => io::Error::new(io::ErrorKind::InvalidData, error),
-        io::ErrorKind::NotFound => io::Error::new(
-            io::ErrorKind::NotFound,
-            "No cached Nmap OS database. Run port update.",
-        ),
-        _ => error,
-    };
-    let path = cache().map_err(database_error)?;
-    let directory = super::catalog::cached_directory(&path).map_err(database_error)?;
-    let database_path = directory
-        .as_deref()
-        .map_or_else(|| path, |snapshot| snapshot.join("nmap-os-db"));
-    let database = read_source(
-        &database_path,
-        MAX_DATABASE_BYTES,
-        "Nmap OS database exceeds 8 MiB",
-    )
-    .map_err(database_error)?;
-    fingerprint::classify(&subjects, &database).map_err(database_error)
-}
-
-fn subject_text(input: &str) -> io::Result<Cow<'_, str>> {
-    if input.len() > Options::MAX_OS_SUBJECT_BYTES {
-        return Err(invalid("OS subject fingerprint exceeds 64 KiB"));
-    }
-    let input = input.strip_prefix('\u{feff}').unwrap_or(input);
-    if input.trim_start().starts_with('<') {
-        return Err(invalid("provide an OS fingerprint as plain text"));
-    }
-    let wrapped: Option<String> = input
-        .lines()
-        .map(str::trim)
-        .filter(|line| !line.is_empty())
-        .map(|line| line.strip_prefix("OS:"))
-        .collect();
-    Ok(wrapped
-        .filter(|text| !text.is_empty())
-        .map_or(Cow::Borrowed(input), Cow::Owned))
 }
 
 pub(crate) fn load(catalog_directory: Option<&Path>) -> io::Result<OsCatalog> {
@@ -251,53 +172,6 @@ fn os_product(cpe: &str) -> Option<&str> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn accepts_fingerprint_text_and_rejects_scan_reports() {
-        let subject = "SCAN(E=4)SEQ(GCD=1)";
-        assert_eq!(subject_text(subject).unwrap(), subject);
-        assert_eq!(
-            subject_text("\u{feff}OS:SCAN(E=4)\nOS:SEQ(GCD=1)\n").unwrap(),
-            subject
-        );
-        for xml in [
-            r#"<osfingerprint fingerprint="SCAN(E=4)SEQ(GCD=1)"/>"#,
-            "<nmaprun>\nOS:SCAN(E=4)SEQ(GCD=1)\n</nmaprun>",
-        ] {
-            assert_eq!(
-                subject_text(xml).unwrap_err().to_string(),
-                "provide an OS fingerprint as plain text"
-            );
-        }
-        let report = "Nmap scan report for localhost\nOS:SCAN(E=6)S1(P=0)";
-        assert!(Options::match_os_fingerprint(report).is_err());
-    }
-
-    #[test]
-    fn ipv6_subject_returns_unknown_before_reading_catalog() {
-        let subject = "SCAN(E=6)S1(P=0)";
-        let result = serde_json::to_value(Options::match_os_fingerprint(subject).unwrap()).unwrap();
-        assert_eq!(result["family"], "unknown");
-        assert_eq!(
-            result["evidence"],
-            "IPv6 fingerprints require Nmap's separate IPv6 model"
-        );
-    }
-
-    #[test]
-    fn batch_match_preserves_result_shape_and_enforces_input_limits() {
-        let subject = "SCAN(E=6)S1(P=0)";
-        let inputs = [subject; Options::MAX_OS_MATCH_SUBJECTS];
-        let single = serde_json::to_value(Options::match_os_fingerprint(subject).unwrap()).unwrap();
-        let batch = serde_json::to_value(Options::match_os_fingerprints(&inputs).unwrap()).unwrap();
-        assert_eq!(batch.as_array().unwrap(), &vec![single; inputs.len()]);
-        assert!(
-            Options::match_os_fingerprints(&[subject; Options::MAX_OS_MATCH_SUBJECTS + 1]).is_err()
-        );
-        assert!(Options::match_os_fingerprints(&inputs[..0]).is_err());
-        let oversized = " ".repeat(Options::MAX_OS_SUBJECT_BYTES + 1);
-        assert!(Options::match_os_fingerprints(&[subject, &oversized]).is_err());
-    }
 
     #[test]
     fn publishes_exact_catalog_classes_without_comparing_missing_packet_fields() {

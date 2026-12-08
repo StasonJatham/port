@@ -127,7 +127,7 @@ pub struct HostDiagnostic {
     pub os: Option<OsHint>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub nmap_os_reference: Option<NmapOsReference>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing)]
     pub tcp_fingerprint: Option<TcpFingerprint>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub route: Option<TraceRoute>,
@@ -196,6 +196,22 @@ pub struct ScanPerformance {
     pub(crate) peak_rss_bytes: Option<u64>,
 }
 
+#[derive(Serialize)]
+struct CliStats {
+    outcomes: Outcomes,
+    discovery_us: Option<u64>,
+    discovery_ports_per_second: Option<f64>,
+    process_cpu_us: Option<u64>,
+    process_peak_rss_bytes: Option<u64>,
+}
+
+#[derive(Serialize)]
+struct CliReport<'a> {
+    #[serde(flatten)]
+    report: &'a ScanReport,
+    stats: CliStats,
+}
+
 impl ScanReport {
     pub fn new(request: &ScanRequest) -> Self {
         Self {
@@ -254,7 +270,23 @@ impl ScanReport {
         performance: Option<&ScanPerformance>,
     ) -> io::Result<()> {
         if json {
-            serde_json::to_writer(&mut out, self)?;
+            if let Some(performance) = performance {
+                serde_json::to_writer(
+                    &mut out,
+                    &CliReport {
+                        report: self,
+                        stats: CliStats {
+                            outcomes: performance.outcomes,
+                            discovery_us: performance.discovery_us,
+                            discovery_ports_per_second: self.discovery_rate(performance),
+                            process_cpu_us: performance.cpu_us,
+                            process_peak_rss_bytes: performance.peak_rss_bytes,
+                        },
+                    },
+                )?;
+            } else {
+                serde_json::to_writer(&mut out, self)?;
+            }
             return writeln!(out);
         }
 
@@ -395,9 +427,7 @@ impl ScanReport {
         writeln!(out)?;
         if let Some(stats) = performance {
             let mut measures = Vec::new();
-            if let Some(discovery_us) = stats.discovery_us {
-                let rate =
-                    self.coverage.completed as f64 * 1_000_000.0 / discovery_us.max(1) as f64;
+            if let Some(rate) = self.discovery_rate(stats) {
                 measures.push(format!("{rate:.1} ports/s discovery"));
             }
             if let Some(cpu_us) = stats.cpu_us {
@@ -485,6 +515,12 @@ impl ScanReport {
             }
         }
         Ok(())
+    }
+
+    fn discovery_rate(&self, performance: &ScanPerformance) -> Option<f64> {
+        performance
+            .discovery_us
+            .map(|elapsed| self.coverage.completed as f64 * 1_000_000.0 / elapsed.max(1) as f64)
     }
 
     pub fn write_file(&self, path: &Path, json: bool) -> io::Result<()> {
@@ -608,7 +644,10 @@ mod tests {
         assert!(render(false, true).contains("\n    22/tcp reported Linux\n"));
         let json: serde_json::Value = serde_json::from_str(&render(true, false)).unwrap();
         assert_eq!(json["host_diagnostics"][0]["os"]["evidence"], evidence);
-        assert!(json.get("performance").is_none());
+        assert!(json["host_diagnostics"][0].get("tcp_fingerprint").is_none());
+        assert_eq!(json["stats"]["outcomes"]["closed"], 32);
+        assert_eq!(json["stats"]["discovery_ports_per_second"], 8.5);
+        assert_eq!(json["stats"]["process_cpu_us"], 127_000);
         let fast = ScanPerformance {
             elapsed_us: Some(419),
             discovery_us: Some(376),

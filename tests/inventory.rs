@@ -181,65 +181,6 @@ fn local_api_runs_distinct_jobs_and_cancels_only_the_requested_job() {
 }
 
 #[test]
-fn saved_os_api_uses_the_cli_matcher() {
-    let binary = env!("CARGO_BIN_EXE_port");
-    let cache = tempfile::tempdir().unwrap();
-    std::fs::write(
-        cache.path().join("nmap-os-db"),
-        "MatchPoints\nSEQ(SP=100)\nOPS(O1=80)\nWIN(W1=80)\n\nFingerprint Fixture\nClass Vendor | Linux | 1 | server\nSEQ(SP=15)\nOPS(O1=M180)\nWIN(W1=8000)\n",
-    )
-    .unwrap();
-    let (_server, scans) = Server::start(
-        Command::new(binary)
-            .env("PORT_CACHE_DIR", cache.path())
-            .args(["serve", "--bind", "127.0.0.1:0"]),
-    );
-    let endpoint = scans.strip_suffix("/scans").unwrap().to_owned() + "/os/match";
-    let agent = ureq::Agent::config_builder()
-        .proxy(None)
-        .http_status_as_error(false)
-        .timeout_global(Some(Duration::from_secs(3)))
-        .build()
-        .new_agent();
-    let source = "SCAN(E=4)SEQ(SP=15)OPS(O1=M180)WIN(W1=8000)";
-    let mut cli = Command::new(binary)
-        .env("PORT_CACHE_DIR", cache.path())
-        .args(["match-os", "-"])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .spawn()
-        .unwrap();
-    cli.stdin
-        .take()
-        .unwrap()
-        .write_all(source.as_bytes())
-        .unwrap();
-    let output = cli.wait_with_output().unwrap();
-    assert!(output.status.success());
-    let expected: Value = serde_json::from_slice(&output.stdout).unwrap();
-    assert_eq!(expected["family"], "Linux");
-    assert_eq!(expected["candidates"][0]["reference"], "Fixture");
-    assert_eq!(
-        request(&agent, "POST", &endpoint, json!({"fingerprint": source})),
-        (200, expected)
-    );
-    for invalid in [
-        "invalid",
-        r#"<nmaprun><host><os><osfingerprint fingerprint="SCAN(E=4)SEQ(SP=15)OPS(O1=M180)WIN(W1=8000)"/></os></host></nmaprun>"#,
-    ] {
-        assert_eq!(
-            request(&agent, "POST", &endpoint, json!({"fingerprint": invalid})).0,
-            400
-        );
-    }
-    std::fs::write(cache.path().join("nmap-os-db"), "invalid").unwrap();
-    assert_eq!(
-        request(&agent, "POST", &endpoint, json!({"fingerprint": source})).0,
-        503
-    );
-}
-
-#[test]
 fn cli_text_displays_confirmed_states_and_can_show_uncertain_results() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let transient = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -291,6 +232,21 @@ fn cli_text_displays_confirmed_states_and_can_show_uncertain_results() {
     let json: Value = serde_json::from_str(&scan(&["--json"])).unwrap();
     assert_eq!(json["findings"].as_array().unwrap().len(), 3);
     assert_eq!(json["findings"][2]["state"], "open|filtered");
+    assert_eq!(
+        json["stats"]["outcomes"],
+        json!({"open": 1, "closed": 1, "uncertain": 1})
+    );
+    assert!(
+        json["stats"]["discovery_ports_per_second"]
+            .as_f64()
+            .unwrap()
+            > 0.0
+    );
+    let json_file = directory.path().join("scan.json");
+    scan(&["--open", "-oJ", json_file.to_str().unwrap()]);
+    let json: Value = serde_json::from_slice(&std::fs::read(json_file).unwrap()).unwrap();
+    assert_eq!(json["findings"].as_array().unwrap().len(), 1);
+    assert_eq!(json["stats"]["outcomes"]["closed"], 1);
 }
 
 #[test]

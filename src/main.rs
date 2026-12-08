@@ -1,54 +1,11 @@
 use port::{api, options, report::ScanReport, report::Status, scan, tui};
 use std::ffi::{OsStr, OsString};
-use std::io::{self, IsTerminal, Read, Write};
+use std::io::{self, IsTerminal, Write};
 use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::{Arc, Mutex};
 use tokio_util::sync::CancellationToken;
-
-const HELP: &str = "port — TCP and UDP service inventory
-
-Usage:
-  port [options] <host>
-  port serve [--bind <loopback:port>] [--allow <ip> ...]
-  port update [--verbose]
-  port match-os <fingerprint|-> [fingerprint|-> ...]
-
-Scan options:
-  -p <ports>, -p-             Port numbers, ranges, cached service names, or all ports
-  -F                          Scan the 100 most common ports per protocol
-  --top-ports <count>          Scan the most common ports per protocol
-  --port-ratio <ratio>         Scan ports at or above a frequency between 0 and 1
-  -r                          Scan in ascending port order, the default
-  --exclude-ports <ports>     Omit these ports
-  -sT / -sU                   TCP connect / UDP discovery (TCP by default)
-  -6                          Use IPv6
-  -sV                         Use cached TCP, web, and UDP service probes
-  --version-intensity <0-9>   Reviewed TCP probe intensity (default 9)
-  --version-light / --version-all   Set version intensity to 2 / 9
-  --allports                  Override service match port exclusions
-  --http-ports <ports>         Probe HTTP on these selected TCP ports
-  --https-ports <ports>        Probe HTTPS on these selected TCP ports
-  -O                          Report OS evidence with Nmap family references
-  -sC / --script http-title   Run the reviewed upstream HTTP title inventory script
-  --script http-headers      Show the headers from the captured HTTP or HTTPS response
-  --traceroute                Trace the route to the resolved target using native ICMP
-  -A                          Combine version detection, reviewed scripts, and diagnostics
-  --details                   Enable service detection
-  --tcp-timeout <duration>    TCP deadline per attempt
-  --udp-timeout <duration>    UDP deadline per attempt
-  --host-timeout <time>       Stop target work at this deadline and keep partial results
-  --scan-delay <time>         Minimum spacing between discovery attempts
-  --max-retries <count>       Retry timed-out discovery probes
-  --max-rate <probes/s>       Limit discovery starts per second
-  --open                      Include only confirmed open ports
-  --reason                    Include uncertain port states and reasons in text output
-  --plain                     Disable the live terminal view
-  --json                      Print a JSON report to stdout
-  -oN <file> / -oJ <file>      Write native text / JSON to a file
-  -h, --help                  Show help
-  -V, --version               Show version";
 
 fn main() -> ExitCode {
     let args = std::env::args_os().skip(1).collect::<Vec<_>>();
@@ -64,16 +21,15 @@ fn main() -> ExitCode {
 
 fn command(args: &[OsString]) -> io::Result<ExitCode> {
     match args.first().map(|arg| arg_text(arg)).transpose()? {
-        None | Some("-h" | "--help") => println!("{HELP}"),
+        None | Some("-h" | "--help") => tui::show_help(tui::Help::Scan)?,
         Some("-V" | "--version") => println!("port {}", env!("CARGO_PKG_VERSION")),
         Some("-update" | "update") => update_cache(&args[1..])?,
-        Some("match-os") => match_os(&args[1..])?,
         Some("serve") => {
             if matches!(
                 args.get(1).and_then(|arg| arg.to_str()),
                 Some("-h" | "--help")
             ) {
-                println!("Usage: port serve [--bind <loopback:port>] [--allow <ip> ...]");
+                tui::show_help(tui::Help::Serve)?;
             } else {
                 let server = server_options(&args[1..])?;
                 runtime()?.block_on(api::serve(server.bind, server.allow))?;
@@ -84,7 +40,7 @@ fn command(args: &[OsString]) -> io::Result<ExitCode> {
                 .iter()
                 .any(|arg| matches!(arg.to_str(), Some("-h" | "--help"))) =>
         {
-            println!("{HELP}")
+            tui::show_help(tui::Help::Scan)?;
         }
         Some(_) => return runtime()?.block_on(scan_command(args)),
     }
@@ -97,68 +53,14 @@ fn runtime() -> io::Result<tokio::runtime::Runtime> {
         .build()
 }
 
-fn match_os(args: &[OsString]) -> io::Result<()> {
-    const USAGE: &str = "Usage: port match-os <fingerprint|-> [fingerprint|-> ...]";
-    if matches!(args, [help] if matches!(help.to_str(), Some("-h" | "--help"))) {
-        println!("{USAGE}");
-        return Ok(());
-    }
-    if args.is_empty() {
-        return Err(invalid(USAGE));
-    }
-    if args.len() > options::Options::MAX_OS_MATCH_SUBJECTS {
-        return Err(invalid(format!(
-            "match-os accepts up to {} fingerprints",
-            options::Options::MAX_OS_MATCH_SUBJECTS
-        )));
-    }
-    if args.iter().filter(|path| *path == "-").count() > 1 {
-        return Err(invalid("match-os accepts stdin once"));
-    }
-    let subjects = args
-        .iter()
-        .map(|path| read_os_subject(path))
-        .collect::<io::Result<Vec<_>>>()?;
-    if let [subject] = subjects.as_slice() {
-        write_json(&options::Options::match_os_fingerprint(subject)?)
-    } else {
-        write_json(&options::Options::match_os_fingerprints(&subjects)?)
-    }
-}
-
-fn read_os_subject(path: &OsStr) -> io::Result<String> {
-    const MAX_SUBJECT_BYTES: usize = options::Options::MAX_OS_SUBJECT_BYTES;
-    let input: Box<dyn Read> = if path == "-" {
-        Box::new(io::stdin().lock())
-    } else {
-        Box::new(std::fs::File::open(path)?)
-    };
-    let mut subject = String::new();
-    input
-        .take(MAX_SUBJECT_BYTES as u64 + 1)
-        .read_to_string(&mut subject)?;
-    if subject.len() > MAX_SUBJECT_BYTES {
-        return Err(invalid("OS fingerprint exceeds 64 KiB"));
-    }
-    Ok(subject)
-}
-
-fn write_json(value: &impl serde::Serialize) -> io::Result<()> {
-    let mut output = io::stdout().lock();
-    serde_json::to_writer(&mut output, value)?;
-    writeln!(output)
-}
-
 fn update_cache(args: &[OsString]) -> io::Result<()> {
-    const USAGE: &str = "Usage: port update [--verbose]";
     let verbose = match args {
         [help] if matches!(help.to_str(), Some("-h" | "--help")) => {
-            println!("{USAGE}\n\n  --verbose  Show the coverage report path");
-            return Ok(());
+            return tui::show_help(tui::Help::Update);
         }
         [flag] if flag == "--verbose" => true,
         [] => false,
-        _ => return Err(invalid(USAGE)),
+        _ => return Err(invalid(format!("Usage: {}", tui::Help::Update.usage()))),
     };
     let update = tui::with_update_spinner(options::Options::update_catalogs_with_summary)?;
     let status = if update.files_changed == 0 {
@@ -257,12 +159,7 @@ async fn scan_command(args: &[OsString]) -> io::Result<ExitCode> {
         ));
         (done.drop_guard(), task)
     });
-    let performance = if !stdout_is_json || command.text_file.is_some() {
-        Some(scan::run_with_performance(request, state.clone(), cancel).await)
-    } else {
-        scan::run(request, state.clone(), cancel).await;
-        None
-    };
+    let performance = scan::run_with_performance(request, state.clone(), cancel).await;
     if let Some((done, task)) = display {
         drop(done);
         let _ = task.await;
@@ -276,7 +173,7 @@ async fn scan_command(args: &[OsString]) -> io::Result<ExitCode> {
                 &path,
                 json,
                 command.show_reasons,
-                performance.as_ref(),
+                Some(&performance),
             )?;
         }
     }
@@ -285,7 +182,7 @@ async fn scan_command(args: &[OsString]) -> io::Result<ExitCode> {
         &mut stdout,
         stdout_is_json,
         command.show_reasons,
-        performance.as_ref(),
+        Some(&performance),
     )?;
     std::io::Write::flush(&mut stdout)?;
     Ok(match report.status {

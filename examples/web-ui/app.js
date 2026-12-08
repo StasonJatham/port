@@ -133,7 +133,7 @@ function renderHosts(diagnostics = []) {
     renderedHosts = snapshot;
     const expanded = new Set(Array.from(hosts.querySelectorAll("details[open]"), node => node.dataset.address));
     const body = document.createDocumentFragment();
-    for (const { address, os, nmap_os_reference: reference, tcp_fingerprint: tcp, route } of diagnostics) {
+    for (const { address, os, nmap_os_reference: reference, route } of diagnostics) {
         const panel = document.createElement("details");
         panel.dataset.address = address;
         panel.open = expanded.has(address);
@@ -144,11 +144,6 @@ function renderHosts(diagnostics = []) {
             ["Nmap reference family", reference?.family],
             ["Reference vendors", reference?.vendors?.join(", ")],
             ["Reference device types", reference?.device_types?.join(", ")],
-            ["TCP sample port", tcp?.port],
-            ["TCP send MSS", tcp ? `${tcp.send_mss} B` : null],
-            ["TCP timestamps", tcp?.timestamps],
-            ["TCP SACK", tcp?.sack],
-            ["TCP window scale", tcp?.window_scale],
         ]);
         if (route) {
             addText(panel, "h4", "Route").className = "detail-heading";

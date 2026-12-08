@@ -1,14 +1,14 @@
 # Port performance audit
 
-The audit compared release commit `3d560b8` with the optimized build on Apple M4 using Rust 1.96.0. It covered TCP discovery, HTTP inventory, the saved OS matcher, and its REST endpoint. The same pinned catalog and six saved IPv4 captures were used on both sides. The 16-subject workload cycles through those six captures.
+The audit compared release commit `3d560b8` with the optimized build on Apple M4 using Rust 1.96.0. It covered TCP discovery, HTTP inventory, and the former saved OS matching workflow. The same pinned catalog and six saved IPv4 captures were used on both sides. The 16-subject workload cycled through those six captures.
 
 The named-port selection audit has its own fixture and results. [Named port selection measurements and reproduction](PORT-SELECTION-PERFORMANCE.md)
 
 ## What changed
 
-The macOS sampling profile showed that saved IPv4 matching repeatedly parsed the catalog and spent substantial CPU time inserting fields into B-trees. Port now indexes upstream MatchPoints by group and field once per batch, parses each reference once, and reuses bounded arrays for field and group accounting. Candidate keys reuse their normalized spelling across references. Catalog reads size their initial buffer from the file length while retaining the existing byte limit.
+The macOS sampling profile showed that saved IPv4 matching repeatedly parsed the catalog and spent substantial CPU time inserting fields into B-trees. The optimized build indexed upstream MatchPoints by group and field once per batch, parsed each reference once, and reused bounded arrays for field and group accounting. Candidate keys reused their normalized spelling across references. Catalog reads sized their initial buffer from the file length while retaining the existing byte limit.
 
-The matcher retains the upstream weights, candidate ordering, confidence thresholds, and duplicate-field checks. Mixed IPv4, IPv6, and sparse batches keep their original result order. Target admission, dial schedules, probe payloads, and report schemas retain their existing behavior.
+The matcher retained the upstream weights, candidate ordering, confidence thresholds, and duplicate-field checks. Mixed IPv4, IPv6, and sparse batches kept their original result order. Target admission, dial schedules, probe payloads, and report schemas kept their existing behavior during the audit.
 
 ## Measured iterations
 
@@ -39,9 +39,9 @@ The table gives five alternating trials for each completed workload. Values are 
 
 Discovery covered every requested port and returned identical findings after excluding elapsed time. The HTTP fixture returned the expected titles and test headers in both builds. The fixture server also supplied a changing Date header. All-state discovery wrote approximately 6.61 MB of JSON in both builds. I/O block counters were zero on the RAM volume. Discovery CPU time stayed close while wall times varied. Separate checks of the final binary returned byte-identical JSON against the baseline for six and sixteen saved subjects.
 
-Forty serial API requests for the same saved subject produced a p50 of 218.79 → 98.82 ms, p95 of 290.19 → 142.42 ms, and p99 of 329.82 → 180.28 ms. The API still reads the cached catalog once per match request. Saved OS matching is CPU-bound on its worker. Detailed service inventory also pays for rule preparation and network response waits.
+Forty serial API requests for the same saved subject produced a p50 of 218.79 → 98.82 ms, p95 of 290.19 → 142.42 ms, and p99 of 329.82 → 180.28 ms. The API at the tested revisions read the cached catalog once per match request. Saved OS matching is CPU-bound on its worker. Detailed service inventory also pays for rule preparation and network response waits.
 
-## How to reproduce
+## Reproduce discovery and service inventory
 
 1. Build the baseline and the candidate on the same Mac with `cargo build --release --locked`. Copy each executable to a separate path. Run `port update` once with an isolated `PORT_CACHE_DIR` and use the same directory for both binaries.
 2. Start four HTTP listeners on an owned fixture at TCP ports 39440 through 39443. Use the same response status, headers, and title for both builds. Ensure both discover the same open set. These are the timed scan commands, with `BIN` set to the executable under test.
@@ -56,9 +56,7 @@ Forty serial API requests for the same saved subject produced a p50 of 218.79 �
      --script http-headers 127.0.0.1
    ```
 
-3. Keep the saved captures fixed across runs. Supply one, six, or sixteen plain-text fingerprint paths to `"$BIN" match-os "$@"`. Compare the complete result JSON. Scan coverage, open sets, and inventory findings must agree after excluding runtime fields.
-4. Warm up each workload once and alternate the executable order between rounds. On macOS, collect wall time and process resource counters with `os.wait4` or `/usr/bin/time -lp`. Derive throughput from completed ports or subjects divided by median elapsed time. The p95 and p99 are nearest-rank observations from the recorded sample.
-5. To repeat CPU and allocation attribution, start a separate local `port serve` process and POST the same saved subject to `/v1/os/match`. Use `sample <pid> 3 1` during serial requests for CPU stacks. Start a fresh server with `MallocStackLogging=full MallocStackLoggingNoCompact=1`, submit three serial requests, and count lines starting with `ALLOC ` from `malloc_history <pid> -allEvents -noContent`. Keep allocation instrumentation out of timed runs. [Apple malloc history documentation](https://developer.apple.com/library/archive/documentation/Performance/Conceptual/ManagingMemory/Articles/FindingPatterns.html)
+3. Warm up each workload once and alternate the executable order between rounds. On macOS, collect wall time and process resource counters with `os.wait4` or `/usr/bin/time -lp`. Derive throughput from completed ports or subjects divided by median elapsed time. The p95 and p99 are nearest-rank observations from the recorded sample.
 
 ## Verification scope
 

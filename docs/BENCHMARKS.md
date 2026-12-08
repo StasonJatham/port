@@ -1,6 +1,6 @@
 # Benchmark methods and results
 
-The [performance audit](PERFORMANCE.md) records the release baseline, optimization trials, and reproduction steps for saved OS matching.
+The [performance audit](PERFORMANCE.md) records the release baseline, optimization trials, and historical OS matching results.
 
 ## Inventory and cache lifecycle verification
 
