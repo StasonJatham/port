@@ -1,4 +1,8 @@
-use port::{api, options, report::ScanReport, report::Status, scan, tui};
+use port::{
+    api, options,
+    report::{ScanReport, Status, TextOutput},
+    scan, tui,
+};
 use std::ffi::{OsStr, OsString};
 use std::io::{self, IsTerminal, Write};
 use std::net::{IpAddr, SocketAddr};
@@ -169,19 +173,14 @@ async fn scan_command(args: &[OsString]) -> io::Result<ExitCode> {
     let report = state.lock().unwrap_or_else(|e| e.into_inner());
     for (path, json) in [(command.text_file, false), (command.json_file, true)] {
         if let Some(path) = path.filter(|p| p.as_os_str() != "-") {
-            report.write_file_with_performance(
-                &path,
-                json,
-                command.show_reasons,
-                Some(&performance),
-            )?;
+            report.write_file_with_options(&path, json, command.text, Some(&performance))?;
         }
     }
     let mut stdout = io::BufWriter::new(io::stdout().lock());
-    report.write_with_performance(
+    report.write_with_options(
         &mut stdout,
         stdout_is_json,
-        command.show_reasons,
+        command.text,
         Some(&performance),
     )?;
     std::io::Write::flush(&mut stdout)?;
@@ -197,7 +196,7 @@ struct ScanCommand {
     flags: Vec<String>,
     plain: bool,
     json: bool,
-    show_reasons: bool,
+    text: TextOutput,
     text_file: Option<PathBuf>,
     json_file: Option<PathBuf>,
 }
@@ -209,7 +208,10 @@ impl ScanCommand {
             flags: Vec::new(),
             plain: false,
             json: false,
-            show_reasons: false,
+            text: TextOutput {
+                show_reasons: false,
+                verbose: false,
+            },
             text_file: None,
             json_file: None,
         };
@@ -218,7 +220,8 @@ impl ScanCommand {
             let arg = arg_text(arg)?;
             match arg {
                 "--json" => command.json = true,
-                "--reason" => command.show_reasons = true,
+                "--reason" => command.text.show_reasons = true,
+                "--verbose" => command.text.verbose = true,
                 "--plain" => command.plain = true,
                 "-oN" | "-oJ" => {
                     let path = args

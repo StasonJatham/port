@@ -20,9 +20,9 @@ port --json -sT -sU -sV -p T:8080,U:53 127.0.0.1
 - Use `-sC` or `--script http-title` for the reviewed title script. Use `--script http-headers` for the captured GET headers in wire order. Read the selected entry in `service.fingerprint.scripts`. For `-O`, read `host_diagnostics[].os.evidence` for the upstream OS labels, CPEs, and source ports, and `nmap_os_reference` for the matching family when present.
 - Use `--scan-delay <time>` to space discovery attempts. Use `--host-timeout <time>` to cap work on the resolved target. A timeout ends with a `failed` report and retains partial findings. Both options accept seconds by default or `ms`, `s`, `m`, and `h` suffixes.
 - If a hostname fails to resolve or the DNS lookup times out, Port names the hostname in the error and exits before scanning. Check the hostname and the DNS settings for your network.
-- Use `--traceroute` for native ICMP route diagnostics. Read `host_diagnostics[].route.notice` when the route is incomplete or ICMP is restricted.
+- Use `--traceroute` for native ICMP route diagnostics. Add `--verbose` to print the route in text. In JSON, read `host_diagnostics[].route.notice` when the route is incomplete or ICMP is restricted.
 - The live view and default text report show confirmed open and closed ports. Add `--open` to show only confirmed open ports or `--reason` to include uncertain states and reasons in the text report. JSON and API results include uncertain states by default. Use `-oJ <file>` or `-oN <file>` to save a JSON or text report.
-- The text footer shows total outcomes, discovery rate, CPU time, and peak RSS when available. Host diagnostics appear below it. Use `--reason` to show the observations behind an OS hint.
+- The text footer shows total outcomes, discovery rate, CPU time, and peak RSS when available. Add `--verbose` to show collected host diagnostics in terminal output and `-oN` reports. Use `-O --verbose` for the OS hint and add `--reason` for the underlying observations. JSON includes collected diagnostics regardless of verbosity.
 - CLI JSON includes aggregate `stats` with outcomes, discovery time and rate, process CPU time, and peak RSS. The same fields appear in JSON files written with `-oJ`.
 
 ## REST API

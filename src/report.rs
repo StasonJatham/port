@@ -196,6 +196,12 @@ pub struct ScanPerformance {
     pub(crate) peak_rss_bytes: Option<u64>,
 }
 
+#[derive(Clone, Copy)]
+pub struct TextOutput {
+    pub show_reasons: bool,
+    pub verbose: bool,
+}
+
 #[derive(Serialize)]
 struct CliStats {
     outcomes: Outcomes,
@@ -264,9 +270,27 @@ impl ScanReport {
 
     pub fn write_with_performance(
         &self,
-        mut out: impl Write,
+        out: impl Write,
         json: bool,
         show_reasons: bool,
+        performance: Option<&ScanPerformance>,
+    ) -> io::Result<()> {
+        self.write_with_options(
+            out,
+            json,
+            TextOutput {
+                show_reasons,
+                verbose: true,
+            },
+            performance,
+        )
+    }
+
+    pub fn write_with_options(
+        &self,
+        mut out: impl Write,
+        json: bool,
+        text: TextOutput,
         performance: Option<&ScanPerformance>,
     ) -> io::Result<()> {
         if json {
@@ -291,11 +315,10 @@ impl ScanReport {
         }
 
         writeln!(out, "Scan for {}", self.target)?;
-        let visible = self
-            .findings
-            .iter()
-            .filter(|row| show_reasons || matches!(row.state, PortState::Open | PortState::Closed));
-        let reason_width = show_reasons.then(|| {
+        let visible = self.findings.iter().filter(|row| {
+            text.show_reasons || matches!(row.state, PortState::Open | PortState::Closed)
+        });
+        let reason_width = text.show_reasons.then(|| {
             visible
                 .clone()
                 .map(|row| row.reason.len())
@@ -388,13 +411,13 @@ impl ScanReport {
                 }
             }
         }
-        self.write_footer(&mut out, show_reasons, performance)
+        self.write_footer(&mut out, text, performance)
     }
 
     fn write_footer(
         &self,
         out: &mut impl Write,
-        show_reasons: bool,
+        text: TextOutput,
         performance: Option<&ScanPerformance>,
     ) -> io::Result<()> {
         let open = performance.map_or_else(
@@ -449,6 +472,9 @@ impl ScanReport {
         if let Some(error) = &self.error {
             writeln!(out, "  {}", display_safe(&error.message))?;
         }
+        if !text.verbose {
+            return Ok(());
+        }
 
         for diagnostic in &self.host_diagnostics {
             if diagnostic.os.is_none()
@@ -467,7 +493,7 @@ impl ScanReport {
                     display_safe(&os.family),
                     display_safe(evidence.next().unwrap_or_default()),
                 )?;
-                if show_reasons {
+                if text.show_reasons {
                     for observation in evidence {
                         writeln!(out, "    {}", display_safe(observation))?;
                     }
@@ -543,13 +569,31 @@ impl ScanReport {
         show_reasons: bool,
         performance: Option<&ScanPerformance>,
     ) -> io::Result<()> {
+        self.write_file_with_options(
+            path,
+            json,
+            TextOutput {
+                show_reasons,
+                verbose: true,
+            },
+            performance,
+        )
+    }
+
+    pub fn write_file_with_options(
+        &self,
+        path: &Path,
+        json: bool,
+        text: TextOutput,
+        performance: Option<&ScanPerformance>,
+    ) -> io::Result<()> {
         let parent = path
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
             .unwrap_or_else(|| Path::new("."));
         let mut temp = tempfile::NamedTempFile::new_in(parent)?;
         let mut out = io::BufWriter::new(temp.as_file_mut());
-        self.write_with_performance(&mut out, json, show_reasons, performance)?;
+        self.write_with_options(&mut out, json, text, performance)?;
         out.flush()?;
         drop(out);
         temp.persist(path)?;
@@ -613,7 +657,14 @@ mod tests {
                 sack: Some(true),
                 window_scale: Some(9),
             }),
-            route: None,
+            route: Some(TraceRoute {
+                hops: vec![TraceHop {
+                    number: 1,
+                    address: Some(address),
+                    rtt_ms: Some(0.5),
+                }],
+                notice: None,
+            }),
         });
         let performance = ScanPerformance {
             outcomes: Outcomes {
@@ -626,23 +677,41 @@ mod tests {
             cpu_us: Some(127_000),
             peak_rss_bytes: Some(6 * 1024 * 1024),
         };
-        let render = |json, reasons| {
+        let render = |json, show_reasons, verbose| {
             let mut output = Vec::new();
             report
-                .write_with_performance(&mut output, json, reasons, Some(&performance))
+                .write_with_options(
+                    &mut output,
+                    json,
+                    TextOutput {
+                        show_reasons,
+                        verbose,
+                    },
+                    Some(&performance),
+                )
                 .unwrap();
             String::from_utf8(output).unwrap()
         };
-        let text = render(false, false);
-        assert!(text.contains(concat!(
+        let footer = concat!(
             "\nCompleted · 4.824 s · 34/34 ports checked · 2 open · 32 closed\n",
-            "Performance · 8.5 ports/s discovery · CPU 127 ms · Peak RSS 6.0 MiB\n",
+            "Performance · 8.5 ports/s discovery · CPU 127 ms · Peak RSS 6.0 MiB\n"
+        );
+        assert!(render(false, false, false).ends_with(footer));
+        let verbose = render(false, false, true);
+        assert!(verbose.contains(footer));
+        assert!(verbose.contains(concat!(
             "\nHost 127.0.0.1\n",
             "  OS hint          Linux · OS metadata from Nmap service fingerprints\n",
-            "  TCP fingerprint  22/tcp · send MSS 1440 · timestamps on · SACK on · scale 9\n"
+            "  TCP fingerprint  22/tcp · send MSS 1440 · timestamps on · SACK on · scale 9\n",
+            "  Route\n",
+            "     1  127.0.0.1  0.500 ms\n"
         )));
-        assert!(render(false, true).contains("\n    22/tcp reported Linux\n"));
-        let json: serde_json::Value = serde_json::from_str(&render(true, false)).unwrap();
+        assert!(render(false, true, true).contains("\n    22/tcp reported Linux\n"));
+        let json: serde_json::Value = serde_json::from_str(&render(true, false, false)).unwrap();
+        assert_eq!(
+            json["host_diagnostics"][0]["route"]["hops"][0]["address"],
+            "127.0.0.1"
+        );
         assert_eq!(json["host_diagnostics"][0]["os"]["evidence"], evidence);
         assert!(json["host_diagnostics"][0].get("tcp_fingerprint").is_none());
         assert_eq!(json["stats"]["outcomes"]["closed"], 32);

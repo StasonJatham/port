@@ -23,6 +23,10 @@ const SCAN_SECTIONS: &[Section] = &[
             ("-V, --version", "Show version"),
             ("--json, -oJ <file>", "Write JSON to stdout or a file"),
             ("--plain", "Disable the live display"),
+            (
+                "--verbose",
+                "Show collected host diagnostics in text output",
+            ),
             ("--http-ports <ports>", "Probe HTTP on selected TCP ports"),
             ("--https-ports <ports>", "Probe HTTPS on selected TCP ports"),
             ("--tcp-timeout <time>", "TCP deadline per attempt"),
@@ -67,8 +71,8 @@ const SCAN_SECTIONS: &[Section] = &[
                 "Set probe intensity to 2 or 9",
             ),
             ("--allports", "Override service-probe port exclusions"),
-            ("-O", "Show OS evidence and Nmap family references"),
-            ("--traceroute", "Trace the network route with ICMP"),
+            ("-O", "Collect OS evidence and Nmap family references"),
+            ("--traceroute", "Collect an ICMP route trace"),
             (
                 "-sC, --script http-title",
                 "Show titles from captured HTTP responses",

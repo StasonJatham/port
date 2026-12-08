@@ -223,6 +223,18 @@ fn cli_text_displays_confirmed_states_and_can_show_uncertain_results() {
     assert!(text.contains("3/3 ports checked · 1 open · 1 closed · 1 uncertain"));
     assert!(text.contains("Performance ·") && text.contains("ports/s discovery"));
 
+    let compact = scan(&["--traceroute"]);
+    assert!(compact.lines().last().unwrap().starts_with("Performance ·"));
+    let verbose_file = directory.path().join("verbose.txt");
+    let verbose = scan(&[
+        "--traceroute",
+        "--verbose",
+        "-oN",
+        verbose_file.to_str().unwrap(),
+    ]);
+    assert!(verbose.contains("\nHost 127.0.0.1\n  Route\n"));
+    assert_eq!(verbose, std::fs::read_to_string(verbose_file).unwrap());
+
     let reasons = scan(&["--reason"]);
     assert!(reasons.contains("open|filtered") && reasons.contains("no matching reply"));
     let open_only = scan(&["--open", "--reason"]);

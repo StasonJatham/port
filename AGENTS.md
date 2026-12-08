@@ -1,23 +1,55 @@
-# Agent instructions for port
+# Agent instructions for Port
 
-Read the [port usage skill](.agents/skills/port/SKILL.md) before changing public behavior. The order of priorities is discovery speed, resource usage, and feature depth. Correct port states and scan coverage are required for every performance comparison.
+Port is a cross-platform TCP and UDP service inventory tool written in Rust. Correctness, security, and complete coverage are prerequisites. Optimize discovery speed first, resource efficiency second, and feature depth third. Keep the implementation maintainable.
 
-- Keep the scanner in Rust with one shared library and one `port` executable. Keep terminal formatting and HTTP out of the scan engine. Reuse code and prefer stable, maintained Rust libraries when they solve the problem. Keep custom implementations where measurements justify them. Review licensing, dependency features, and advisory status before adding a library.
-- Keep code free of comments, including doc comments.
-- Use one full build and the same scanner on macOS, Windows, and Linux. Embed runtime assets in the executable. Benchmark on macOS ARM and verify compilation for the Windows and Linux targets.
-- Keep work and memory bounded. Treat local socket exhaustion as a scan error. Preserve uncertainty when TCP times out or UDP is silent. Cancel and release resources from every entry point.
-- Keep interactive banners and progress on stderr. Preserve parseable JSON on stdout and use a shared, versioned result model for files and the HTTP API. Cap terminal update frequency and restore terminal state on exit.
-- Support Nmap flag semantics where documented. Record supported behavior in the [usage guide](docs/USAGE.md). Use upstream code as a reference and keep local checkouts in the ignored `.references/` directory. Review licensing before integrating Nmap data, scripts, or subprocess output.
-- Keep `port` scans standalone. The Rust executable performs CLI and API scans and writes its own results. Use Nmap as the upstream source of rule data. Run RustScan's own Nmap follow-up in service benchmarks.
-- Use upstream Nmap fingerprints as the native service-identification source for CLI scans and the HTTP API. Use Nmap's service table for named and ranked port selection. Keep catalog references distinct from live service-derived OS evidence and preserve uncertainty. Never substitute independently authored fingerprints or scripts.
-- Run the reviewed upstream `http-title.nse` and `http-headers.nse` on captured HTTP responses in a bounded Lua environment. Verify each pinned SHA-256 digest before loading. Keep script access limited to the captured response.
-- Keep fingerprints, port frequencies, OS reference data, and upstream scripts outside the repository. Use one cache directory with first-use fetch, seven-day refresh, and an immediate `port update`. Validate each replacement and retain the last valid file on a failed refresh.
-- Keep the complete upstream Nmap catalog snapshot with revision, digests, and record counts. Pin one generation for every scan that uses these catalogs. Report live inventory omissions without enabling unreviewed traffic.
-- Use the full upstream TCP and UDP service-name catalog. Treat port registrations as hints and use upstream response matches for versions. Validate additional reviewed TCP requests by digest and respect upstream registration, rarity, and fallback metadata.
-- Keep inventory bounded. Use reviewed upstream `GetRequest`, `redis-server`, `DNSVersionBindReq`, `NTPRequest`, `SIPOptions`, `coap-request`, `RPCCheck`, `xdmcp`, and `AFSVersionRequest` payloads on their supported ports. Allow explicit HTTP and HTTPS protocol choices only on selected TCP ports. Keep linear regex matching as the default and cap PCRE2 fallback work and memory. Collect metadata and native ICMP diagnostics on the pinned endpoint. Keep the inventory TLS context isolated from authenticated downloads. Keep the HTTP API loopback-only. Let each request specify its target and enforce an IP allowlist when configured. Validate all target addresses before a scan and hold them fixed for the job.
-- Keep [the OpenAPI contract](docs/openapi.yaml) in sync with HTTP behavior. Resolve equivalent submissions to one job ID before starting work, including during cancellation.
-- Use loopback and isolated fixtures for routine testing and performance work. Keep private test targets outside public commits, docs, fixtures, and CI. Run only on assets you are authorized to test.
-- Preserve public Rust, CLI, and HTTP contracts. Keep authorization, coverage, deadlines, and validation in place when optimizing.
-- Capture a release baseline before optimizing. Profile first and compare equivalent workloads after each candidate. Keep changes supported by reproducible measurements in the [benchmark report](docs/BENCHMARKS.md). Record coverage, latency percentiles, throughput, CPU time, peak RSS, and available allocation and I/O evidence.
-- Run `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets --all-features -- -D warnings`, `cargo test --workspace --all-features`, `cargo build --workspace --release`, and `cargo audit`.
-- Commit and push small, verified milestones frequently.
+Before changing public behavior, read the [Port skill](.agents/skills/port/SKILL.md), the [usage guide](docs/USAGE.md), and the applicable contracts.
+
+## Architecture and Rust
+
+- Maintain one shared Rust library and one standalone executable. Separate the scan engine, service identification, terminal rendering, and HTTP transport. Share scan and result logic across CLI and API.
+- Keep one full build on macOS, Linux, and Windows. Embed runtime assets in the executable and handle platform differences explicitly.
+- Use stable Rust 2024 and standard Cargo conventions. Keep modules cohesive and private where possible. Reuse parsing, validation, and state transitions. Prefer clear types and ownership to additional allocation, shared state, or abstraction.
+- Prefer safe Rust and maintained dependencies. Keep necessary unsafe code small and validate its invariants. Review maintenance, features, security advisories, and licenses before adding dependencies. Keep custom implementations where measurements justify them.
+- Report recoverable errors with context. Use checked conversions at input boundaries. Keep code free of comments and doc comments. Express intent through names, types, and structure.
+- Preserve public Rust APIs, CLI flags and exit codes, JSON schemas, and HTTP behavior unless the task explicitly changes them.
+
+## Scan safety and correctness
+
+- Treat arguments, requests, network responses, catalogs, and scripts as untrusted. Validate sizes, counts, timeouts, redirects, memory, and computational work. Sanitize output and paths. Keep untrusted data out of shell commands.
+- Validate every resolved target address before admitting a job. Enforce configured IP allowlists and pin approved addresses. Keep the API loopback-only. Isolate scan-target TLS from authenticated downloads and preserve download certificate and hostname verification.
+- Bound sockets, tasks, queues, retries, buffers, and in-flight work. Preserve admission control, deadlines, cancellation, partial findings, and coverage from every entry point. Release resources on success, error, timeout, and cancellation.
+- Preserve state and uncertainty. TCP timeouts and silent UDP responses are inconclusive without confirming evidence. Treat local socket exhaustion and resource failures as scan errors.
+- Test on loopback or isolated fixtures by default. Scan only authorized assets. Keep private targets and captured data out of public commits, docs, fixtures, logs, and CI.
+
+## Upstream inventory and cache
+
+- Follow documented Nmap flag semantics. Use upstream Nmap service fingerprints, full TCP and UDP service tables, port frequencies, OS references, and reviewed scripts. Keep registration hints, response-derived evidence, and OS references distinct.
+- Keep Port scans standalone. Use upstream data directly in Rust, without Nmap subprocesses. Run RustScan's actual Nmap follow-up in service benchmarks. Keep reference checkouts in ignored `.references/` and review licensing and provenance before integrating upstream material.
+- Preserve upstream probe registration, rarity, and fallback semantics. Keep linear regex matching as the default. Bound PCRE2 fallback work and memory.
+- Use only reviewed, digest-validated inventory probes on their approved ports. The reviewed probes are `GetRequest`, `redis-server`, `DNSVersionBindReq`, `NTPRequest`, `SIPOptions`, `coap-request`, `RPCCheck`, `xdmcp`, and `AFSVersionRequest`. Restrict explicit HTTP and HTTPS probes to selected TCP ports.
+- Run only the reviewed upstream `http-title.nse` and `http-headers.nse`. Verify each pinned SHA-256 digest and give the bounded Lua environment access only to the captured response.
+- Keep upstream fingerprints, catalogs, and scripts out of Git. Use one managed cache with first-use retrieval, seven-day refresh, and immediate `port update`. Validate replacements and retain the last valid data after failure.
+- Pin one complete catalog generation per applicable scan, with source revisions, digests, and record counts. Report live inventory omissions while keeping probe traffic within the reviewed set.
+
+## CLI, API, and reports
+
+- Use Ratatui for terminal presentation. Keep banners and live progress on stderr and JSON on stdout. Cap updates and restore terminal state on every exit.
+- Keep the standard text footer concise. Show collected host diagnostics in verbose text output. Preserve a shared, versioned result model for CLI files and the HTTP API.
+- Keep the [OpenAPI contract](docs/openapi.yaml) and [usage guide](docs/USAGE.md) in sync with public behavior.
+- Resolve equivalent API submissions to one job ID before execution, including concurrent submissions and cancellation races.
+
+## Performance and verification
+
+- Capture a release baseline before optimizing and profile first. Compare equivalent targets, protocols, port ranges, settings, and completed coverage. Preserve authorization, deadlines, scan states, and resource limits.
+- Benchmark on macOS ARM and verify Windows and Linux builds. Record latency percentiles, throughput, CPU time, peak RSS, coverage, and available allocation and I/O evidence in [the benchmark report](docs/BENCHMARKS.md).
+- Test changed behavior and relevant failure paths. Exercise parsing, timeouts, state transitions, cancellation, and report compatibility where affected. Run the required checks and any applicable cross-target, package, and loopback checks.
+
+```sh
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
+cargo test --workspace --all-features --locked
+cargo build --workspace --release --locked
+cargo audit
+```
+
+Review the diff, report verification and any limitations, and commit and push small, verified milestones.
