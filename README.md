@@ -15,13 +15,13 @@ Run the examples on loopback or use a target you have permission to scan.
 **macOS and Linux (zsh, Bash, or sh)**
 
 ```sh
-port_installer=$(curl -fsSL https://raw.githubusercontent.com/StasonJatham/port/main/install.sh) && eval "$port_installer"
+port_installer=$(curl -fsSL https://raw.githubusercontent.com/StasonJatham/port/main/scripts/install.sh) && eval "$port_installer"
 ```
 
 **Windows PowerShell**
 
 ```powershell
-& ([scriptblock]::Create((irm https://raw.githubusercontent.com/StasonJatham/port/main/install.ps1)))
+& ([scriptblock]::Create((irm https://raw.githubusercontent.com/StasonJatham/port/main/scripts/install.ps1)))
 ```
 
 `port` is available immediately in the same shell and in new terminals. Use the same installer to upgrade. [GitHub releases](https://github.com/StasonJatham/port/releases)

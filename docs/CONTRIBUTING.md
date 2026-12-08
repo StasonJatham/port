@@ -9,14 +9,14 @@
 ├── assets/               Shared logo and terminal banner
 ├── docs/                 Usage, OpenAPI, benchmarks, and project policies
 ├── examples/web-ui/      Standalone Axum example with its own lockfile
-├── scripts/              Release verification
+├── scripts/              Installers and release verification
 ├── src/                  Rust library and port executable
 └── tests/                CLI and REST integration tests
 ```
 
 `src/main.rs` runs the CLI and `src/api.rs` serves the loopback HTTP API. Both use the shared options, scan engine, and report types. Port selection lives in `src/options/port_selection.rs`. Service inventory lives in `src/service/`. Fingerprint matching and upstream catalogs live in `src/service_rules/`. The standalone web example proxies the API and builds separately. [Usage guide](USAGE.md) · [OpenAPI contract](openapi.yaml)
 
-The root Cargo manifest builds the Rust library and the `port` binary. The root installers are public entry points used by the README and release checks. Keep generated output in Cargo's `target/` directories and local benchmark work in `benchmarks/`. Keep upstream reference checkouts under `.references/`.
+The root Cargo manifest builds the Rust library and the `port` binary. The public installers in `scripts/` are used by the README and release checks. Keep generated output in Cargo's `target/` directories and local benchmark work in `benchmarks/`. Keep upstream reference checkouts under `.references/`.
 
 ## Local checks
 

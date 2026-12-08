@@ -33,7 +33,7 @@ jobs:
         timeout-minutes: 2
         run: |
           python3 scripts/release_smoke.py target/release/port
-          sh -n install.sh
+          sh -n scripts/install.sh
       - name: Audit locked dependencies
         if: ${{ !cancelled() }}
         working-directory: ${{ runner.temp }}
