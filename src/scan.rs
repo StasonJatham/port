@@ -157,6 +157,7 @@ pub async fn run_with_performance(
     let progress = metrics.progress();
     ScanPerformance {
         outcomes: progress.outcomes,
+        elapsed_us: progress.elapsed_us,
         discovery_us: progress.discovery_us,
         cpu_us: usage
             .cpu_us

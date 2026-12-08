@@ -190,6 +190,7 @@ pub struct ScanReport {
 
 pub struct ScanPerformance {
     pub(crate) outcomes: Outcomes,
+    pub(crate) elapsed_us: Option<u64>,
     pub(crate) discovery_us: Option<u64>,
     pub(crate) cpu_us: Option<u64>,
     pub(crate) peak_rss_bytes: Option<u64>,
@@ -373,11 +374,15 @@ impl ScanReport {
             },
             |stats| stats.outcomes.open,
         );
+        let elapsed = performance
+            .and_then(|stats| stats.elapsed_us)
+            .map(Duration::from_micros)
+            .unwrap_or_else(|| Duration::from_millis(self.elapsed_ms));
         write!(
             out,
             "\n{:?} · {} · {}/{} ports checked · {open} open",
             self.status,
-            compact_duration(Duration::from_millis(self.elapsed_ms)),
+            compact_duration(elapsed),
             self.coverage.completed,
             self.coverage.total,
         )?;
@@ -580,6 +585,7 @@ mod tests {
                 closed: 32,
                 uncertain: 0,
             },
+            elapsed_us: Some(4_824_000),
             discovery_us: Some(4_000_000),
             cpu_us: Some(127_000),
             peak_rss_bytes: Some(6 * 1024 * 1024),
@@ -603,5 +609,19 @@ mod tests {
         let json: serde_json::Value = serde_json::from_str(&render(true, false)).unwrap();
         assert_eq!(json["host_diagnostics"][0]["os"]["evidence"], evidence);
         assert!(json.get("performance").is_none());
+        let fast = ScanPerformance {
+            elapsed_us: Some(419),
+            discovery_us: Some(376),
+            ..performance
+        };
+        let mut output = Vec::new();
+        report
+            .write_with_performance(&mut output, false, false, Some(&fast))
+            .unwrap();
+        assert!(
+            String::from_utf8(output)
+                .unwrap()
+                .contains("\nCompleted · 419 µs")
+        );
     }
 }
