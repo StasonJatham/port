@@ -6,6 +6,7 @@ use crate::options::{DEFAULT_VERSION_INTENSITY, Options};
 use crate::report::{
     Confidence, Finding, PortState, Protocol, ScanPerformance, ScanReport, Service,
 };
+use crate::request::MAX_DNS_ADDRESSES;
 use crate::service;
 use crate::service_rules::{RuleSet, catalog::Snapshot, ports, udp::Inventory as UdpInventory};
 use futures_util::{StreamExt, stream};
@@ -38,6 +39,7 @@ pub async fn resolve(input: &str, options: Options) -> Result<ScanRequest, Strin
         .resolve_ports()
         .await
         .map_err(|error| error.to_string())?;
+    request.validate_scope()?;
     request
         .options
         .prepare_inventory()
@@ -62,14 +64,27 @@ pub async fn resolve(input: &str, options: Options) -> Result<ScanRequest, Strin
 
 pub(crate) async fn resolve_target(input: &str, options: Options) -> Result<ScanRequest, String> {
     let literal = input.parse::<IpAddr>().ok();
-    let target = match literal {
-        Some(ip) => ip.to_string(),
-        None => hostname(input)?,
-    };
-    let mut addresses = if let Some(ip) = literal {
-        vec![ip]
+    let range = if literal.is_none() {
+        ipv4_range(input)?
     } else {
-        timeout(Duration::from_secs(3), lookup_host((input, 0)))
+        None
+    };
+    let (target, mut addresses) = if let Some(ip) = literal {
+        (ip.to_string(), vec![ip])
+    } else if let Some((first, end)) = range {
+        let [a, b, c, start] = first.octets();
+        let target = if start == end {
+            first.to_string()
+        } else {
+            format!("{first}-{end}")
+        };
+        let addresses = (start..=end)
+            .map(|last| IpAddr::V4(Ipv4Addr::new(a, b, c, last)))
+            .collect();
+        (target, addresses)
+    } else {
+        let target = hostname(input)?;
+        let addresses = timeout(Duration::from_secs(3), lookup_host((input, 0)))
             .await
             .map_err(|_| format!("DNS lookup for {input:?} timed out. Check your DNS connection."))?
             .map_err(|_| {
@@ -78,7 +93,8 @@ pub(crate) async fn resolve_target(input: &str, options: Options) -> Result<Scan
                 )
             })?
             .map(|addr| addr.ip())
-            .collect::<Vec<_>>()
+            .collect();
+        (target, addresses)
     };
     addresses.retain(|ip| ip.is_ipv6() == options.ipv6);
     addresses.sort_unstable();
@@ -87,7 +103,7 @@ pub(crate) async fn resolve_target(input: &str, options: Options) -> Result<Scan
         let family = if options.ipv6 { "IPv6" } else { "IPv4" };
         return Err(format!("target has no {family} address"));
     }
-    if addresses.len() > 8 {
+    if literal.is_none() && range.is_none() && addresses.len() > MAX_DNS_ADDRESSES {
         return Err("target resolves to more than eight addresses. Select one IP address.".into());
     }
     if addresses.iter().any(|ip| {
@@ -103,6 +119,27 @@ pub(crate) async fn resolve_target(input: &str, options: Options) -> Result<Scan
         addresses,
         options,
     })
+}
+
+fn ipv4_range(input: &str) -> Result<Option<(Ipv4Addr, u8)>, String> {
+    let Some((first, end)) = input.split_once('-') else {
+        return Ok(None);
+    };
+    let Ok(first) = first.parse::<Ipv4Addr>() else {
+        return Ok(None);
+    };
+    if !end
+        .bytes()
+        .all(|byte| byte.is_ascii_digit() || byte == b'-')
+    {
+        return Ok(None);
+    }
+    let end = end
+        .parse::<u8>()
+        .ok()
+        .filter(|&end| end >= first.octets()[3])
+        .ok_or("invalid IPv4 range. Use an end octet from the start through 255.")?;
+    Ok(Some((first, end)))
 }
 
 pub(crate) fn normalize_options(options: &mut Options) {
@@ -127,7 +164,7 @@ fn hostname(value: &str) -> Result<String, String> {
                     .all(|b| b.is_ascii_alphanumeric() || b == b'-')
         })
     {
-        return Err("provide a single hostname or IP address".into());
+        return Err("provide a hostname, IP address, or IPv4 range".into());
     }
     Ok(name.to_ascii_lowercase())
 }
@@ -704,6 +741,7 @@ async fn enrich(
 ) -> Result<(), String> {
     let metrics = metrics.filter(|metrics| !metrics.summary_only);
     let target = request.target.as_str();
+    let range_target = ipv4_range(target).is_ok_and(|range| range.is_some());
     let open = {
         let report = state.lock().unwrap_or_else(|e| e.into_inner());
         report
@@ -722,9 +760,10 @@ async fn enrich(
         stream::iter(open)
             .map(|(index, address)| async move {
                 let phase_start = metrics.map(|_| Instant::now());
+                let endpoint_target = range_target.then(|| address.ip().to_string());
                 let identification = service::identify(
                     address,
-                    target,
+                    endpoint_target.as_deref().unwrap_or(target),
                     rules,
                     request.options.explicit_http(address.port()),
                     &request.options.http_scripts,
@@ -771,6 +810,38 @@ mod tests {
     use super::*;
     use crate::report::Status;
     use tokio::net::TcpListener;
+
+    #[tokio::test]
+    async fn resolves_ipv4_ranges_and_keeps_scan_limits() {
+        let options = Options::parse(&[]).unwrap();
+        let range = resolve_target("192.0.2.10-23", options.clone())
+            .await
+            .unwrap();
+        let expected: Vec<_> = (10..=23)
+            .map(|octet| IpAddr::from([192, 0, 2, octet]))
+            .collect();
+        assert_eq!(range.addresses, expected);
+        assert_eq!(
+            resolve_target("192.0.2.10-10", options.clone())
+                .await
+                .unwrap(),
+            resolve_target("192.0.2.10", options.clone()).await.unwrap()
+        );
+        for invalid in [
+            "192.0.2.10-9",
+            "192.0.2.10-256",
+            "192.0.2.10-12-13",
+            "0.0.0.0-1",
+        ] {
+            assert!(resolve_target(invalid, options.clone()).await.is_err());
+        }
+        assert_eq!(ipv4_range("192.0.2.10-backup"), Ok(None));
+        let ipv6 = Options::parse(&["-6".into()]).unwrap();
+        assert!(resolve_target("192.0.2.10-23", ipv6).await.is_err());
+        let full = Options::parse(&["-sT".into(), "-sU".into(), "-p-".into()]).unwrap();
+        let large_scan = resolve_target("192.0.2.10-23", full).await.unwrap();
+        assert!(large_scan.validate_scope().is_err());
+    }
 
     #[test]
     fn udp_only_inventory_keeps_catalog_lookup_without_probe_rules() {

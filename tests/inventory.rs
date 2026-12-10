@@ -64,6 +64,56 @@ fn finished_snapshot(agent: &ureq::Agent, url: &str) -> Value {
 }
 
 #[test]
+fn ipv4_ranges_work_through_the_cli_and_api() {
+    let binary = env!("CARGO_BIN_EXE_port");
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let port_flag = port.to_string();
+    let flags = ["--open", "-p", port_flag.as_str()];
+    let target = "127.0.0.1-14";
+    let addresses: Vec<_> = (1..=14).map(|octet| format!("127.0.0.{octet}")).collect();
+    let output = Command::new(binary)
+        .args(["--json", target])
+        .args(flags)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let cli: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(cli["coverage"]["completed"], addresses.len());
+    assert_eq!(cli["addresses"], json!(addresses));
+    assert_eq!(cli["findings"][0]["port"], port);
+    assert_eq!(cli["findings"][0]["address"], "127.0.0.1");
+
+    let mut server = Command::new(binary);
+    server.args(["serve", "--bind", "127.0.0.1:0"]);
+    for address in &addresses {
+        server.args(["--allow", address]);
+    }
+    let (_server, scans) = Server::start(&mut server);
+    let agent = ureq::Agent::config_builder()
+        .proxy(None)
+        .http_status_as_error(false)
+        .timeout_global(Some(Duration::from_secs(3)))
+        .build()
+        .new_agent();
+    let denied = json!({"target": "127.0.0.1-15", "flags": flags});
+    assert_eq!(request(&agent, "POST", &scans, denied).0, 403);
+    let scan = json!({"target": target, "flags": flags});
+    let (status, accepted) = request(&agent, "POST", &scans, scan);
+    assert_eq!(status, 202);
+    let id = accepted["id"].as_str().unwrap();
+    let report = finished(&agent, &format!("{scans}/{id}"));
+    assert_eq!(report["status"], "completed");
+    for key in ["target", "addresses", "coverage", "findings"] {
+        assert_eq!(report[key], cli[key], "{key}");
+    }
+}
+
+#[test]
 fn local_api_accepts_a_target_without_a_startup_allowlist() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();

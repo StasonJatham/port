@@ -11,7 +11,10 @@ const SCAN_SECTIONS: &[Section] = &[
     (
         "Usage",
         &[
-            ("port [options] <host>", "Scan a host"),
+            (
+                "port [options] <target>",
+                "Scan a hostname, IP address, or IPv4 range such as 127.0.0.1-14",
+            ),
             ("port serve", "Start the local REST API"),
             ("port update", "Update Port and its catalogs"),
         ],
@@ -115,7 +118,7 @@ pub enum Help {
 impl Help {
     pub fn usage(self) -> &'static str {
         match self {
-            Self::Scan => "port [options] <host>",
+            Self::Scan => "port [options] <target>",
             Self::Serve => "port serve [--bind <loopback:port>] [--allow <ip> ...]",
             Self::Update => "port update [--verbose] [--no-progress]",
         }

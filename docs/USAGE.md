@@ -24,6 +24,14 @@ port -sT -sU -p T:8000,U:53 --reason 127.0.0.1
 
 While the HTTP server is running, the first command shows `8000/tcp` as open.
 
+To scan several IPv4 addresses with one target, give the last octet as an inclusive range. Keep the port selection the same across all addresses.
+
+```sh
+port -p 8000 127.0.0.1-14
+```
+
+Port checks both endpoints and every address between them. The REST API accepts the same string in `target` and applies any configured allowlist to every address. A scan can select up to 1,048,560 address, protocol, and port combinations.
+
 TCP is the default. Use `-sU` for UDP alone, `-6` for IPv6, or `--top-ports 20` for a ranked TCP selection. `--open` filters the report. Coverage still counts all selected ports. `--reason` shows uncertain states and their reasons in text. See `port --help` for the full flag list.
 
 ### Identify services and save reports

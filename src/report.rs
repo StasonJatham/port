@@ -227,8 +227,7 @@ impl ScanReport {
             status: Status::Running,
             elapsed_ms: 0,
             coverage: Coverage {
-                total: request.addresses.len()
-                    * (request.options.tcp.len() + request.options.udp.len()),
+                total: request.endpoint_count(),
                 ..Coverage::default()
             },
             findings: Vec::new(),

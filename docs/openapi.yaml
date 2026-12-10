@@ -3,7 +3,7 @@ info:
   title: port local HTTP API
   version: 1.0.0
   description: |
-    Local API for authorized inventory of one target per scan. Use the optional startup IP allowlist to restrict targets.
+    Local API for authorized inventory. Use the optional startup IP allowlist to restrict targets.
     Bind to loopback and pin the validated addresses for the duration of a scan.
     Version scans, named or ranked port selections, OS reference lookups, and reviewed script runs fetch upstream data on first use and refresh it after seven days. Each job keeps one Nmap catalog revision. Cache updates apply to new jobs.
 servers:
@@ -170,7 +170,7 @@ components:
         target:
           type: string
           minLength: 1
-          description: One hostname or IP address. If an IP allowlist is configured, all resolved addresses must be on it.
+          description: A hostname, an IP address, or an inclusive last-octet IPv4 range such as 127.0.0.1-14. If an IP allowlist is configured, all addresses must be on it. A scan can select up to 1,048,560 address, protocol, and port combinations.
         ignore_cache:
           type: boolean
           default: false
